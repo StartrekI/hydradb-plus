@@ -31,24 +31,16 @@ both engines on the same 10-core laptop, runs alternating, every answer's row co
 | Queries upstream refuses | answered: untyped relationships, whole nodes, `WITH` grouping, functions in `WHERE`, unbounded `*` within the memory budget, `properties()` |
 | openCypher TCK | 3,840 scenarios pass, on the fast paths and with them all off |
 
-Against the published [graph-benchmark.hydradb.com](https://graph-benchmark.hydradb.com/) numbers
-(the same `bench/` harness and MinIO setup, 4 runs, median; the published run used a
-15-core machine, so "upstream" is upstream re-run on this machine):
+Against the published [graph-benchmark.hydradb.com](https://graph-benchmark.hydradb.com/) run
+(same `bench/` harness and MinIO; the published run used a 15-core machine):
 
-| Card | Published | Upstream (same machine) | hydradb-plus |
+| Card | Published | Upstream, this machine | hydradb-plus |
 |---|---|---|---|
-| Fastest 1-hop, rows (hot) | 408 µs | 504 µs | **64 µs** |
-| 20 hops, rows, fanout 10,000 (hot) | 11.1 ms | 18.5 ms | **5.7 ms** |
-| Peak throughput (32 workers, 1 hop) | 16,805 q/s | 16,929 q/s | **91,217 q/s** |
-| Scaling at 20 hops, fanout 10,000 (32 vs 1 worker) | 2.0× | 2.3× | **3.6×** |
-| 20 hops, fanout 10,000, 32 workers (p50) | 199.6 ms | 322.7 ms | **55.1 ms** |
-| CREATE, 1 → 32 writers (writes/s) | 194 → 229 | 88 → 1,399 | **336 → 4,664** (p50 2.2 → 6.0 ms) |
-| Hot cells (50, rows and counts) vs upstream | — | 1× | **3–19× faster** |
-| First query after a cache wipe, fanout 50–1,000 | 11–19 ms | 4–11 ms | 12–15 ms (slower than upstream, see below) |
-
-On a 3M-relationship graph (`scripts/scale_neo4j.py`, 116 queries, every answer equal to
-Neo4j 5.26) the whole query set runs ~8% faster than before the last round of changes,
-with a whole-graph `WHERE` filter 7.3× faster and a group-by 1.5× faster.
+| Fastest 1 hop, rows | 408 µs | 504 µs | **64 µs** |
+| 20 hops, fanout 10,000 | 11.1 ms | 18.5 ms | **5.7 ms** |
+| Peak throughput (32 workers) | 16,805 q/s | 16,929 q/s | **91,217 q/s** |
+| 20 hops, 32 vs 1 worker | 2.0× | 2.3× | **3.6×** |
+| CREATE, 1 → 32 writers | 194 → 229/s | 88 → 1,399/s | **336 → 4,664/s** |
 
 ### Speed changes, and why each helps
 
@@ -67,7 +59,7 @@ Every fast path below falls back to the general path when it cannot prove its an
 | Yield before inline kernel work | Queries woken onto one worker's LIFO slot ran serially; yielding lets idle workers take them (8 workers: 4,785 → 17,477 q/s). |
 | Smaller async futures | Large futures were copied at every wrapper; boxing at the right place removed the copies (cached page 12.2 → 7 µs). |
 | Memos per storage sequence | Label scans, degree scans, edge-index scans and property seeks repeated within a sequence are read once (a 50k-node label scan cost ~40 ms each time). |
-| Vertex records memo sized in bytes | Decoded vertex records shared by the queries of one storage sequence were capped at 131,072 entries, which held under half of a 300k-vertex graph; capped at 128 MiB instead, it holds all of it (112 MB): a whole-graph `WHERE` filter 454 → 62 ms, a group-by 849 → 594 ms. |
+| Vertex records memo sized in bytes | A 131,072-entry cap held under half of a 300k-vertex graph; a 128 MiB cap holds all of it (whole-graph `WHERE` 454 → 62 ms). |
 | Selectivity-based seek planning | An `IN` list anchors before an open range, so `e.id IN $ids AND c.t <= $t` stops scanning every chunk (607 → 4.4 ms on a FinanceBench query). |
 | One-row UNWIND batches seek by value | A batch of one row scanned the whole label (511–870 → 2 ms). |
 | Metadata cache shards sized for large filters | Filters of large SSTs did not fit a core-sized shard and were reloaded on every lookup (62.7 → 0.55 ms per hop at 1.15M entities). |
@@ -79,12 +71,12 @@ Every fast path below falls back to the general path when it cannot prove its an
 | Empty segment scans skipped | Graphs without segment adjacency no longer open segment and tombstone cursors (23 → 16.7 ms). |
 | Early lock release for writes | The next write starts while the previous one's WAL flush runs, and each write is acknowledged only once durable (writes 3.2×). |
 | Lock-free early-release check | Every read checked a lock-guarded list while writes were in flight (~2,100 → 2 ns). |
-| Byte-bounded memos | Memos held whole labels without a byte limit (peak read RSS 716 → 367 MiB); every memo of the process now shares one 640 MiB budget (`graph_query_memo_bytes`), however many graphs are open. |
+| Byte-bounded memos | Memos held whole labels without a byte limit (peak read RSS 716 → 367 MiB). |
 | Lock-free per-query id check | A cache every query read and rewrote under one mutex serialised small queries across cores; now read without a lock and written only when it changes (`RETURN 1` at 32 tasks +23%, one-hop at 4 tasks +42%). |
 | Storage status read without copying | Each query copied SlateDB's whole status, manifest included, under a lock, several times, to read one number. |
-| Path proof skipped where it keeps failing | On a relationship type with cycles the kernel ran and then failed its path proof on every query. After 8 failures in a row for a type and hop range, those queries go straight to the path enumerator, 1 in 16 still tries the kernel, and one success resumes it (3-hop count on a cyclic graph 0.73 → 0.50 ms; `graph_query_kernel_trail_skips`). Kept per hop range, so failing 3-hop queries never send 2-hop ones away from the kernel. |
-| Topology rebuilds back off when writes outpace them | A type written once per read was recompiled back to back (7 builds of ~200 ms in 1.6 s, each stale before it landed). A build that lands stale doubles the wait before the next, up to 64 s; a generation no write has moved for max(1 s, 2× the last build) is built at once, so reads after a write burst get their topology back within ~1 s (CPU of a write-per-read loop 2.9 → 1.4 s; `graph_topology_builds`, `graph_topology_builds_stale`). |
-| Shared-id mark removed when the last shared id goes | Two nodes with the same integer `id` switch a graph to general-path id lookups. Before, that lasted forever; now deleting the last such node lets a background check put the graph back on the fast paths (one-hop 0.67 → 0.42 ms, 3-hop ids 0.59 → 0.26 ms; `graph_shared_id_unmarks`). |
+| Path proof skipped where it keeps failing | On types with cycles the kernel ran and then failed its proof every time; after 8 failures in a row per type and hop range it is skipped, 1 query in 16 still tries it (3-hop count 0.73 → 0.50 ms). |
+| Topology rebuilds back off | A type written once per read was recompiled back to back, each build stale before it landed; a stale build now doubles the wait, and a type unchanged for ~1 s is rebuilt at once (CPU 2.9 → 1.4 s). |
+| Shared ids stop slowing a graph | Two nodes with one integer `id` sent the graph to slower id lookups forever; deleting the last such node now puts it back on the fast paths (one-hop 0.67 → 0.42 ms). |
 
 ### Correctness and robustness changes, and why
 
@@ -103,13 +95,13 @@ Every fast path below falls back to the general path when it cannot prove its an
 | Fast paths prove their inputs | Kernel, page and top-k pair walks hand nodes without an integer `id` (strings, nulls) to the general path, which orders and shows them as Neo4j does. Checked by a randomized differential against Neo4j (19,640 checks, fast paths on and off, 0 differences). |
 | Real conflicts only are retried | Permanent storage errors were retried and reported as deadlocks, which drivers retry forever. |
 | Stores written by upstream v0.6.0+ | Counters upstream stores as merge operands are read as upstream folds them. |
-| Explicit transactions never commit on a lost write | A statement inside `BEGIN … COMMIT` can see another write that is committed but not yet durable (early lock release). Its `COMMIT` waits for its own commit, which comes after that write, so if the write is lost the `COMMIT` fails and nothing the transaction wrote remains. Rows returned before `COMMIT` belong to an uncommitted transaction, as in any database. |
-| Kernel id answers need a proof value | Fast paths that return vertex numbers as `id` values only accept a list already checked to hold no automatic-range vertex, so a new fast path cannot skip the check. |
-| Every edge write moves the topology generation | A test runs each edge-writing API and Cypher form and checks that whenever stored adjacency changes, the generation the compiled topologies are keyed by changes too. |
-| Shared-id mark removed only when verified | The mark is not reference-counted (one missed decrement would drop it under a remaining shared id). A node's `id` never changes, so shared ids only go by deletion; one transaction checks the `id` index for any left and deletes the mark at `snapshot + 1`, so a write landing in between fails the delete and the mark stays. |
-| Memory of query memos bounded | Each graph's memos were bounded on their own (32 open graphs could hold 32 × 640 MiB), and point reads went past the vertex memo's entry cap. All memos now draw on one 640 MiB process budget with exact accounting; a memo that cannot reserve room reads storage, with the same answer. |
-| Adaptive fast-path state cannot grow without bound | Path-proof feedback is recorded only when the kernel ran and failed, i.e. per real relationship type with cycles and hop range, never per type name a query spells. |
-| Ignored cache sizes are reported | The process shares one block and metadata cache sized by the first graph opened; a later graph asking for other sizes now logs a warning instead of being silently ignored. |
+| Explicit transactions never commit on a lost write | A transaction may read a write that is not yet durable; its `COMMIT` waits for its own commit, which comes after it, so a lost write fails the `COMMIT`. |
+| Fast-path ids need a proof | Code that returns vertex numbers as `id` values only accepts a list checked to hold none from the automatic range, so a new fast path cannot skip the check. |
+| Every edge write moves the topology generation | Tested for every edge-writing API and Cypher form, so a compiled topology never misses a change. |
+| Shared-id mark removed only when verified | Checked in one transaction, not counted: a write landing in between fails the removal and the mark stays. |
+| One memory budget for all memos | 32 open graphs could hold 32 × 640 MiB of memos; all of them now share 640 MiB, and a memo without room reads storage instead. |
+| Fast-path feedback stays bounded | Kept only for relationship types the kernel actually refused, never per type name a query sends. |
+| Ignored cache sizes are reported | The shared cache takes the first graph's sizes; a later graph asking for others now logs a warning. |
 
 ### Storage feature levels
 
@@ -130,31 +122,24 @@ store recorded at a level it does not know.
 
 ### Where it is not better yet
 
-- The first query after a cache wipe runs at 0.3–0.8× upstream's speed on small graphs
-  (fanout 50–1,000; 12–15 ms against 4–11 ms): the pinned SlateDB fsyncs each disk-cache
-  part (a fix exists as a patch for the SlateDB fork).
-- For about a second after a write burst stops, traversals of the written type read
-  storage until its topology is rebuilt (1.4 ms against 0.6 ms in that second); the price
-  of not rebuilding it on every write.
-- The vertex records memo may use up to 128 MiB per graph (112 MB on a 300k-vertex graph),
-  within the 640 MiB process budget, which graphs share first come, first served.
+- The first query after a cache wipe runs at 0.3–0.8× upstream's speed on small graphs: the
+  pinned SlateDB fsyncs each disk-cache part (a fix exists as a patch for the SlateDB fork).
+- For ~1 s after a write burst stops, traversals of that type read storage until its
+  topology is rebuilt (1.4 ms instead of 0.6 ms).
+- The vertex records memo may use up to 128 MiB per graph.
 - The smallest one-hop query costs ~0.08 ms more.
 - Very small traversal queries stop scaling past ~4 workers (~110–140k q/s, still ~6×
   upstream there). The test machine has 4 performance cores; the rest is per-query work on
   shared reference counts.
-- After 8 path-proof failures in a row for a type and hop range, a query of that type and
-  range the kernel could have proved takes the path enumerator (same answer, slower)
-  until one of the 1-in-16 probes succeeds.
-- A graph process that read the shared-id mark keeps treating that graph as shared until
-  it restarts. The writer that removes the mark stops at once, and the answers are the
-  same either way.
+- After 8 proof failures in a row, a query the kernel could have answered may take the
+  path enumerator (same answer, slower) until a probe succeeds.
+- Other processes keep treating a graph as having shared ids until they restart (same
+  answers, slower).
 
 ### Verification
 
-Latest full run: `just ci` 3,763 passed, 0 failed; openCypher TCK 3,840 pass with fast
-paths on and off, identical scenario by scenario; Neo4j differentials, fuzzer (~13,200
-statements) and a randomized differential (19,640 checks) with 0 differences; ACID and
-list-append isolation checks with 0 anomalies; kill -9 crash cycles with 0 lost writes.
+Latest run: 3,763 tests pass; TCK 3,840 pass with fast paths on and off; 19,640
+randomized checks against Neo4j, 0 differences; ACID, isolation and kill -9 checks, 0 failures.
 
 `just ci` runs the library and integration tests. The scripts under `scripts/` compare
 answers with Neo4j (`differential_neo4j.sh`, `fuzz_unwind_neo4j.py`, `scale_neo4j.py`,
