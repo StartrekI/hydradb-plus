@@ -23366,6 +23366,76 @@ async fn compaction_counts_edges_committed_before_it_but_not_yet_durable_task() 
     shard.close().await.unwrap();
 }
 
+/// Measures (does not assert) the blast radius of a WAL failure with early lock
+/// release on and off, for writes made as statements make them
+/// (`with_durable_ack`, the lane released before the durable wait): writes begun before the failure that end without an
+/// acknowledgement, out of those begun before it. Run with `--ignored
+/// --nocapture`.
+#[cfg(feature = "opencypher")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement, prints numbers"]
+async fn measure_wal_failure_blast_radius_with_and_without_early_release() {
+    for early in [false, true] {
+        let mut failed_before = 0_u64;
+        let mut acked_before = 0_u64;
+        for round in 0..5_u64 {
+            let store = faulty_wal::FaultyWal::new();
+            let shard = Arc::new(
+                GraphShard::open_standalone_writer_with_options(
+                    format!("graph/blast-{early}-{round}"),
+                    Arc::clone(&store) as Arc<dyn ObjectStore>,
+                    GraphOpenOptions {
+                        durability: GraphDurabilityConfig::default().with_early_lock_release(early),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+            let failed_at = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+            let mut writers = Vec::new();
+            for worker in 0..8_u64 {
+                let (shard, failed_at) = (Arc::clone(&shard), Arc::clone(&failed_at));
+                writers.push(tokio::spawn(async move {
+                    let (mut acked, mut failed) = (0_u64, 0_u64);
+                    for i in 0..2_000_u64 {
+                        let started = std::time::Instant::now();
+                        if failed_at.lock().unwrap().is_some_and(|at| started >= at) {
+                            break;
+                        }
+                        let write = shard.with_durable_ack(shard.write_edge(typed_mutation(
+                            "reddit-home",
+                            "T",
+                            worker,
+                            1_000_000 + worker * 10_000 + i,
+                            &format!("blast-{worker}-{i}"),
+                        )));
+                        match tokio::time::timeout(std::time::Duration::from_secs(2), write).await {
+                            Ok(Ok(_)) => acked += 1,
+                            _ => failed += 1,
+                        }
+                    }
+                    (acked, failed)
+                }));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            store.fail_wal_writes();
+            *failed_at.lock().unwrap() = Some(std::time::Instant::now());
+            for writer in writers {
+                let (acked, failed) = writer.await.unwrap();
+                acked_before += acked;
+                failed_before += failed;
+            }
+        }
+        eprintln!(
+            "BLAST early_lock_release={early}: writes begun before the failure: {} acknowledged, {} failed ({:.1} failed per failure)",
+            acked_before,
+            failed_before,
+            failed_before as f64 / 5.0
+        );
+    }
+}
+
 /// With the write guard released early and WAL writes failing mid-run, no
 /// write is acknowledged that a healthy writer reopening the store cannot
 /// find: an acknowledgement still means durable. Writes after the failure
@@ -26126,6 +26196,97 @@ async fn fast_paths_answer_ids_that_are_not_vertex_numbers_as_neo4j_does() {
         pages("MATCH (u {id: 1})-[:T]->(v) RETURN v.ID ORDER BY v.ID").await,
         vec!["null", "null", "null"]
     );
+}
+
+/// The ordered-pair top-k stops once it has the rows a `LIMIT` keeps, walking
+/// `e` and `x` in vertex order: right only where vertex order is `id` order.
+/// A node without an integer `id` (a string here) has a vertex numbered from
+/// `AUTO_VERTEX_ID_BASE`, last in vertex order, but Cypher sorts strings
+/// before numbers, so its rows come first.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn ordered_pair_top_k_orders_ids_that_are_not_vertex_numbers_as_neo4j_does() {
+    let shard = open_test_shard("graph/ordered-pair-odd-ids", Arc::new(InMemory::new())).await;
+    let cell = "reddit-home";
+    // Chunk 1000 mentions entities 1 and 'a'; each has more relationships
+    // than one batch of seeds, so the walk can stop before the last `e`.
+    // Built as the other ordered-pair test builds its graph, so integer ids
+    // stay pinned and the walk runs.
+    for statement in [
+        "UNWIND [1] + range(2000, 2079) + range(3000, 3079) AS i CREATE (:Entity {id: i})",
+        "CREATE (:Entity {id: 'a'})",
+        "CREATE (:Chunk {id: 1000})",
+        "UNWIND [1, 'a'] AS e MATCH (c:Chunk {id: 1000}), (n:Entity {id: e}) \
+         CREATE (c)-[:MENTIONS]->(n)",
+        "UNWIND range(0, 79) AS x MATCH (a:Entity {id: 1}), (b:Entity {id: 2000 + x}) \
+         CREATE (a)-[:REL {cid: x, t_commit: 1}]->(b)",
+        "UNWIND range(0, 79) AS x MATCH (a:Entity {id: 'a'}), (b:Entity {id: 3000 + x}) \
+         CREATE (a)-[:REL {cid: x, t_commit: 1}]->(b)",
+        // Chunk 1001 mentions only entity 5, one of whose `x` has a string id
+        // (entity 1's are all integers, so each guard is tested alone).
+        "UNWIND [5] + range(4000, 4079) AS i CREATE (:Entity {id: i})",
+        "CREATE (:Chunk {id: 1001})",
+        "MATCH (c:Chunk {id: 1001}), (n:Entity {id: 5}) CREATE (c)-[:MENTIONS]->(n)",
+        "UNWIND range(0, 79) AS x MATCH (a:Entity {id: 5}), (b:Entity {id: 4000 + x}) \
+         CREATE (a)-[:REL {cid: x, t_commit: 1}]->(b)",
+        "MATCH (a:Entity {id: 5}) CREATE (a)-[:REL {cid: 99, t_commit: 1}]->(:Entity {id: 'q'})",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        shard
+            .execute_cypher(
+                QueryContext::new(cell, format!("ordered-pair-odd-ids-{}", statement.0)),
+                statement.1,
+            )
+            .await
+            .unwrap();
+    }
+    let query = "MATCH (c:Chunk {id: 1000})-[:MENTIONS]->(e)-[r:REL]->(x) WHERE r.t_commit <= 50 \
+                 RETURN e.id AS e, x.id AS x, r.cid AS cid ORDER BY e, x, cid";
+    let rows = |query: String| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(
+                    QueryContext::new(cell, "ordered-pair-odd-ids-query"),
+                    &query,
+                )
+                .await
+                .unwrap()
+                .rows
+                .iter()
+                .map(|row| format!("{:?}", row.values))
+                .collect::<Vec<_>>()
+        }
+    };
+    let full = rows(query.to_string()).await;
+    assert!(
+        full[0].contains("String(\"a\")"),
+        "strings sort first: {:?}",
+        &full[..2]
+    );
+    for limit in [1, 2, 70] {
+        assert_eq!(
+            rows(format!("{query} LIMIT {limit}")).await,
+            full[..limit].to_vec(),
+            "LIMIT {limit}"
+        );
+    }
+    let query = query.replace("{id: 1000}", "{id: 1001}");
+    let full = rows(query.clone()).await;
+    assert!(
+        full[0].contains("String(\"q\")"),
+        "strings sort first: {:?}",
+        &full[..2]
+    );
+    for limit in [1, 2] {
+        assert_eq!(
+            rows(format!("{query} LIMIT {limit}")).await,
+            full[..limit].to_vec(),
+            "x LIMIT {limit}"
+        );
+    }
 }
 
 /// Variable-length patterns return one row per trail, as Neo4j does: parallel

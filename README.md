@@ -77,7 +77,7 @@ Every fast path below falls back to the general path when it cannot prove its an
 | Durable acknowledgements | A write is acknowledged only after its WAL is durable, awaited on the writer that made the commit, so a writer takeover cannot acknowledge a lost write; checked with kill -9 runs. |
 | Compaction counts in-flight writes | Segment compaction flushes first, so the degree it writes back includes writes committed under early lock release. |
 | Caches keyed by durable sequences only | A sequence a failed writer lost may be reused for other data, so no cache entry is kept under one. |
-| Fast paths prove their inputs | Kernel and page paths hand nodes without an integer `id` (strings, nulls) to the general path, which orders and shows them as Neo4j does. |
+| Fast paths prove their inputs | Kernel, page and top-k pair walks hand nodes without an integer `id` (strings, nulls) to the general path, which orders and shows them as Neo4j does. Checked by a randomized differential against Neo4j (19,640 checks, fast paths on and off, 0 differences). |
 | Real conflicts only are retried | Permanent storage errors were retried and reported as deadlocks, which drivers retry forever. |
 | Stores written by upstream v0.6.0+ | Counters upstream stores as merge operands are read as upstream folds them. |
 

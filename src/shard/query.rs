@@ -14790,6 +14790,14 @@ impl GraphShard {
         // front, a hub's first `e` (which usually fills the limit) would wait
         // on every other hub's list. Doubling reads at most twice the lists
         // the rows need.
+        // The walk takes `e` and each `x` list in vertex order and stops once
+        // the limit is reached: right only while vertex order is `id` order. A
+        // vertex numbered from `AUTO_VERTEX_ID_BASE` has no integer `id`
+        // naming it (a string sorts before numbers, a null after them), so
+        // the general path answers (`graph_kernel_ids_are_vertices`).
+        if !graph_kernel_sorted_ids_are_vertices(&by_e.keys().copied().collect::<Vec<_>>()) {
+            return Ok(None);
+        }
         let by_e: Vec<_> = by_e.into_iter().collect();
         let (mut start, mut width) = (0, 1);
         'pairs: while start < by_e.len() {
@@ -14818,6 +14826,13 @@ impl GraphShard {
                 .buffered(STORAGE_FRONTIER_READ_CONCURRENCY)
                 .try_collect()
                 .await?;
+            if lists.iter().any(|candidates| {
+                candidates
+                    .last()
+                    .is_some_and(|x| *x >= crate::query::opencypher::AUTO_VERTEX_ID_BASE)
+            }) {
+                return Ok(None);
+            }
             for ((_, tuples), candidates) in window.iter().zip(lists) {
                 for x in candidates {
                     // Whole `(e, x)` groups only: a match ends at a group boundary.
