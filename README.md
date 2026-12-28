@@ -1,10 +1,100 @@
-# HydraDB
+# hydradb-plus (a HydraDB fork)
 
 [![Container image](https://github.com/hydra-db/hydradb/actions/workflows/container.yml/badge.svg)](https://github.com/hydra-db/hydradb/actions/workflows/container.yml)
 [![OpenCypher TCK](https://github.com/hydra-db/hydradb/actions/workflows/opencypher-tck.yml/badge.svg)](https://github.com/hydra-db/hydradb/actions/workflows/opencypher-tck.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Rust 1.91+](https://img.shields.io/badge/rust-1.91%2B-orange.svg)](rust-toolchain.toml)
 [![Benchmarks](https://img.shields.io/badge/benchmarks-live-brightgreen.svg)](https://hydra-db.github.io/benchmark/)
+
+> **This is hydradb-plus**, a fork of [hydra-db/hydradb](https://github.com/hydra-db/hydradb)
+> maintained by Sachin Gautam ([@StartrekI](https://github.com/StartrekI)), based on upstream
+> `6a2fbb1` and distributed under the same AGPL-3.0 license. Files under `src/`, `crates/`,
+> `scripts/`, `examples/`, `charts/`, the `justfile`, `Cargo.toml`, `Cargo.lock` and
+> `.github/workflows/ci.yml` were modified in 2026. What changed, and why it is faster and
+> more correct, is below; the upstream documentation follows it unchanged.
+
+## hydradb-plus compared with upstream HydraDB
+
+Measured with upstream's own benchmark ([hydra-db/benchmark](https://github.com/hydra-db/benchmark)),
+both engines on the same 10-core laptop, runs alternating, every answer's row count identical.
+"Upstream" is `main` a6b227a (in-process) or the official v0.6.0 image (over Bolt).
+
+| What | hydradb-plus vs upstream |
+|---|---|
+| Multi-hop `count(*)` | **15× faster** (1 worker), 13.5× (32 workers) |
+| Multi-hop rows | **5.4× faster** (1 worker), 4.3× (32 workers) |
+| Paged results (`ORDER BY … LIMIT`) | equal at 1 worker, **2.5× faster** at 32 |
+| Writes (CREATE / MERGE / DELETE) | **3.2× more writes/s**, p99 latency 2.5× lower |
+| Deep traversal over Bolt (fanout 1,000 × 10 hops) | **~3,800× faster** than v0.6.0 (1.2 ms vs 4.5 s at 16 clients) |
+| Repo's perf workloads (`scripts/perf`) | 3-hop count 71% faster, OPTIONAL MATCH 88%, ORDER BY LIMIT 88%, 100k-row scans 94–96% |
+| Peak read memory | 367 MiB vs 395 MiB |
+| Queries upstream refuses | answered: untyped relationships, whole nodes, `WITH` grouping, functions in `WHERE`, unbounded `*` within the memory budget, `properties()` |
+| openCypher TCK | 3,840 scenarios pass, on the fast paths and with them all off |
+
+### Speed changes, and why each helps
+
+Every fast path below falls back to the general path when it cannot prove its answer;
+`GRAPH_GENERAL_PATH_ONLY=1` turns them all off to compare.
+
+| Change | Why it is faster |
+|---|---|
+| Kernel answers `*1..h` with a path proof | Cypher returns one row per path; the GraphBLAS kernel computes reachable nodes. When the out-degrees it visits sum to the nodes it reaches, every endpoint has exactly one path, so the kernel's answer is the path answer without enumerating paths (counts 15×, rows 5×). |
+| Parallel relationships checked per walk | A few duplicate edges in a type no longer send every count to the path enumerator (2.9 → 0.3 ms). |
+| Topology compiled on read | Graphs written through Cypher get an in-memory compiled adjacency, built in the background and kept until the next write to the type (Bolt fanout 1,000 × 10 hops: 63 → 0.9 ms). |
+| Reachable sets cached per snapshot | The pages of one query slice one cached sorted set instead of recomputing it. |
+| Absent-key checks skipped while storage is unchanged | Each query read a usually-missing "shared ids" key twice, which asks every L0 file; skipped while the durable sequence has not moved (paged query 18–38 → 8 µs). |
+| Missing graph index remembered | Every traversal paid a 404 request for an index that did not exist (13% of a hot count). |
+| One coarse deadline clock | A timer task per query was replaced by one shared clock (hot queries 1.18×). |
+| Yield before inline kernel work | Queries woken onto one worker's LIFO slot ran serially; yielding lets idle workers take them (8 workers: 4,785 → 17,477 q/s). |
+| Smaller async futures | Large futures were copied at every wrapper; boxing at the right place removed the copies (cached page 12.2 → 7 µs). |
+| Memos per storage sequence | Label scans, degree scans, edge-index scans and property seeks repeated within a sequence are read once (a 50k-node label scan cost ~40 ms each time), bounded at 128 MiB per memo. |
+| Selectivity-based seek planning | An `IN` list anchors before an open range, so `e.id IN $ids AND c.t <= $t` stops scanning every chunk (607 → 4.4 ms on a FinanceBench query). |
+| One-row UNWIND batches seek by value | A batch of one row scanned the whole label (511–870 → 2 ms). |
+| Metadata cache shards sized for large filters | Filters of large SSTs did not fit a core-sized shard and were reloaded on every lookup (62.7 → 0.55 ms per hop at 1.15M entities). |
+| One shared block and metadata cache | Caches were per graph and too small; loading EnterpriseRAG went from 10,313 to 1,599 s. |
+| Disk cache not split across scopes | Each scope got 1/32 of the disk cache and evicted what it had just fetched (cold query 93.8 → 3.0 ms). |
+| Top-k ordering and pair prefetch | `ORDER BY … LIMIT` keeps only the best k rows; `(a)-->(b)` pairs are read together. |
+| Batched topology marks on import | Bulk import checked each edge's endpoints separately (87 → 31 s for 100k Pokec edges). |
+| Faster artifact checksums | xxh3 instead of FNV for compiled matrices (4.9 → 0.37 ms per 200k-edge matrix). |
+| Empty segment scans skipped | Graphs without segment adjacency no longer open segment and tombstone cursors (23 → 16.7 ms). |
+| Early lock release for writes | The next write starts while the previous one's WAL flush runs, and each write is acknowledged only once durable (writes 3.2×). |
+| Lock-free early-release check | Every read checked a lock-guarded list while writes were in flight (~2,100 → 2 ns). |
+| Byte-bounded memos | Memos held whole labels without a byte limit (peak read RSS 716 → 367 MiB). |
+
+### Correctness and robustness changes, and why
+
+| Change | Why |
+|---|---|
+| Neo4j semantics, checked statement by statement | Differential tests against Neo4j 5.26, a fuzzer and the openCypher TCK found wrong answers and refusals, each fixed and kept as a test. |
+| `id` is an ordinary property | Upstream treated `{id: N}` as node identity; two nodes may share an id or have none, as in Neo4j. |
+| Variable-length patterns return one row per path | Upstream returned distinct nodes for `*1..h`. |
+| Uniqueness constraints and indexes | `CREATE CONSTRAINT … IS UNIQUE` is enforced inside the write's serializable transaction, so concurrent duplicates conflict. |
+| Explicit transactions | `BEGIN` … `COMMIT` with reads of the transaction's own writes and a write budget. |
+| Any label or property name | Names outside `[A-Za-z0-9_.-]` (spaces, Unicode) are escaped in keys. |
+| Storage feature levels | A format change only takes effect when the operator raises the level, and an older binary refuses a newer store, so a rollback never misreads data. |
+| Durable acknowledgements | A write is acknowledged only after its WAL is durable, awaited on the writer that made the commit, so a writer takeover cannot acknowledge a lost write; checked with kill -9 runs. |
+| Compaction counts in-flight writes | Segment compaction flushes first, so the degree it writes back includes writes committed under early lock release. |
+| Caches keyed by durable sequences only | A sequence a failed writer lost may be reused for other data, so no cache entry is kept under one. |
+| Fast paths prove their inputs | Kernel and page paths hand nodes without an integer `id` (strings, nulls) to the general path, which orders and shows them as Neo4j does. |
+| Real conflicts only are retried | Permanent storage errors were retried and reported as deadlocks, which drivers retry forever. |
+| Stores written by upstream v0.6.0+ | Counters upstream stores as merge operands are read as upstream folds them. |
+
+### Where it is not better yet
+
+- The first query after a cache wipe runs at ~0.6× upstream's speed: the pinned SlateDB
+  fsyncs each disk-cache part (a fix exists as a patch for the SlateDB fork).
+- The smallest one-hop query costs ~0.08 ms more.
+- Very small queries stop scaling past ~4 workers (~100k q/s, still ~6× upstream there);
+  the cause is being investigated.
+
+### Verification
+
+`just ci` runs the library and integration tests. The scripts under `scripts/` compare
+answers with Neo4j (`differential_neo4j.sh`, `fuzz_unwind_neo4j.py`, `scale_neo4j.py`,
+`counters_neo4j.py`, `lists_neo4j.py`), run the openCypher TCK (`opencypher_tck.py`) and
+check transaction isolation (`list_append_check.py`).
+
+---
 
 HydraDB is an object-store-native distributed graph database written in Rust.
 It combines durable graph storage on SlateDB with snapshot-consistent
