@@ -143,9 +143,17 @@ impl BoltRoutingTableProvider for ObjectStoreBoltRoutingTableProvider {
             }
             None => None,
         };
+        // A lease holder missing from a fresh live set is dead or draining;
+        // the placement owner will take the lease over on its first write
+        // (§9(b)), so naming the holder would route writes into a void until
+        // the lease ran out.
         let owner = lease_owner
             .as_ref()
             .map(|owner| owner.node_id.clone())
+            .filter(|holder| {
+                view.state() != hydradb_placement::liveness::ViewState::Fresh
+                    || view.nodes().iter().any(|node| &node.node_id == holder)
+            })
             .or(placement_owner);
         let ownership = match owner.as_deref() {
             Some(owner) if owner == self.placement.local_node_id() => "local",

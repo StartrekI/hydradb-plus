@@ -4,6 +4,14 @@ pub(crate) mod coordination;
 #[cfg(feature = "opencypher")]
 pub(crate) mod corpus;
 #[cfg(feature = "opencypher")]
+pub(crate) mod cypher_convert;
+#[cfg(feature = "opencypher")]
+pub(crate) mod cypher_regex;
+#[cfg(feature = "opencypher")]
+pub(crate) mod cypher_rewrite;
+#[cfg(feature = "opencypher")]
+pub(crate) mod fdlibm;
+#[cfg(feature = "opencypher")]
 pub(crate) mod opencypher;
 #[cfg(feature = "opencypher")]
 pub(crate) mod path_procedure;

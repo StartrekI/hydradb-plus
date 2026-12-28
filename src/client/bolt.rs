@@ -41,8 +41,8 @@ pub use routing::{
     ObjectStoreBoltRoutingTableProvider,
 };
 use values::{
-    bolt_parameter_to_query_value, explicit_transactions_unsupported, graph_error_to_bolt,
-    highest_matching_bookmark, query_value_to_bolt,
+    bolt_parameter_to_query_value, graph_error_to_bolt, highest_matching_bookmark,
+    query_value_to_bolt,
 };
 use wire::{bolt_server_handshake, read_bolt_messages};
 
@@ -87,6 +87,14 @@ pub struct BoltServerConfig {
     pub max_connection_age: Duration,
     pub write_timeout: Duration,
     pub graceful_shutdown_timeout: Duration,
+    /// An explicit transaction's timeout when BEGIN gives no `tx_timeout`.
+    pub transaction_timeout: Duration,
+    /// The longest `tx_timeout` BEGIN may ask for; longer is cut to it.
+    pub max_transaction_timeout: Duration,
+    /// How long an explicit transaction may hold its store's write lock
+    /// with no statement running before it is ended (PostgreSQL's
+    /// `idle_in_transaction_session_timeout`); zero never ends it for that.
+    pub idle_in_transaction_timeout: Duration,
     pub allow_plaintext: bool,
     pub tls_config_provider: Option<Arc<dyn QueryTransportTlsServerConfigProvider>>,
 }
@@ -109,6 +117,9 @@ impl BoltServerConfig {
             max_connection_age: DEFAULT_BOLT_MAX_CONNECTION_AGE,
             write_timeout: DEFAULT_BOLT_WRITE_TIMEOUT,
             graceful_shutdown_timeout: DEFAULT_BOLT_GRACEFUL_SHUTDOWN,
+            transaction_timeout: DEFAULT_BOLT_TRANSACTION_TIMEOUT,
+            max_transaction_timeout: DEFAULT_BOLT_MAX_TRANSACTION_TIMEOUT,
+            idle_in_transaction_timeout: DEFAULT_BOLT_IDLE_IN_TRANSACTION_TIMEOUT,
             allow_plaintext: false,
             tls_config_provider: None,
         }
@@ -159,6 +170,20 @@ impl BoltServerConfig {
 
     pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
         self.handshake_timeout = timeout;
+        self
+    }
+
+    /// Explicit transactions' default and longest timeouts, and how long one
+    /// may sit idle holding its store's write lock (zero: no idle limit).
+    pub fn with_transaction_timeouts(
+        mut self,
+        default: Duration,
+        max: Duration,
+        idle_in_transaction: Duration,
+    ) -> Self {
+        self.transaction_timeout = default.min(max);
+        self.max_transaction_timeout = max;
+        self.idle_in_transaction_timeout = idle_in_transaction;
         self
     }
 
@@ -566,6 +591,52 @@ struct BoltProtocolSession {
     database: Option<String>,
     next_query: u64,
     pending: Option<PendingBoltResult>,
+    transaction: Option<BoltTransaction>,
+}
+
+/// How long an explicit transaction may stay open without a `tx_timeout`
+/// of its own (`BoltServerConfig::transaction_timeout`): it holds its store's
+/// write lock from its first write.
+const DEFAULT_BOLT_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(60);
+/// The longest `tx_timeout` a client may ask for
+/// (`BoltServerConfig::max_transaction_timeout`).
+const DEFAULT_BOLT_MAX_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long an explicit transaction may hold its store's write lock between
+/// statements (`BoltServerConfig::idle_in_transaction_timeout`). A driver's
+/// unit of work sends them back to back; a client that stalls longer is
+/// ended rather than left blocking every writer of the store.
+const DEFAULT_BOLT_IDLE_IN_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(5);
+const EXPLICIT_TRANSACTION_IDLE_CHECK: Duration = Duration::from_millis(250);
+
+/// An explicit Bolt transaction, BEGIN to COMMIT or ROLLBACK.
+///
+/// Where statements run in this process (`ClientQueryService::executes_locally`)
+/// the transaction is real (`explicit`): any number of reads and writes, the
+/// writes committed once at COMMIT, and nothing written on ROLLBACK, a failed
+/// statement (RESET ends the transaction) or a dropped connection. A driver's
+/// managed transaction (`execute_write`) retries its whole unit of work after
+/// a failure; with the commit deferred that never applies a write twice.
+///
+/// Through a client that runs statements elsewhere each statement commits
+/// where it runs, so a transaction holds any number of reads and at most one
+/// write, which commits when it runs; a second write, and a ROLLBACK after the
+/// write, are refused rather than pretended.
+struct BoltTransaction {
+    /// BEGIN's metadata (db, bookmarks, mode, tx_timeout, tx_metadata), applied
+    /// to every RUN inside the transaction.
+    extra: BoltDict,
+    /// The storage transaction its statements run in, when they run here.
+    explicit: Option<Arc<crate::core::state::ExplicitTransaction>>,
+    wrote: bool,
+    bookmark: Option<ClientBookmark>,
+    /// The target of its last statement: COMMIT's bookmark names it.
+    target: Option<crate::client::service::ClientQueryTarget>,
+}
+
+impl BoltTransaction {
+    fn read_only(&self) -> bool {
+        matches!(self.extra.get("mode"), Some(BoltValue::String(mode)) if mode == "r")
+    }
 }
 
 impl BoltProtocolSession {
@@ -579,6 +650,7 @@ impl BoltProtocolSession {
             database: None,
             next_query: 1,
             pending: None,
+            transaction: None,
         }
     }
 
@@ -619,8 +691,38 @@ struct PendingBoltResult {
     rows: VecDeque<QueryRow>,
     next_cursor: Option<QueryCursorToken>,
     bookmark: Option<ClientBookmark>,
+    /// Set by a write's page: whether the statement changed anything.
+    contains_updates: Option<bool>,
+    /// The statement's `WriteCounters`, reported beside `contains-updates`.
+    write_counters: crate::WriteCounters,
+    /// The explicit transaction the statement runs in; every page it fetches
+    /// runs inside it.
+    explicit: Option<Arc<crate::core::state::ExplicitTransaction>>,
+    /// `EXPLAIN` / `PROFILE`: the plan, reported in the closing summary.
+    plan: Option<crate::client::service::ClientQueryPlan>,
+    /// Rows the statement returned, for `PROFILE`'s root.
+    rows_total: u64,
 }
 
+/// Runs `future` inside `explicit`, when the statement belongs to one.
+async fn in_explicit_transaction<F: std::future::Future>(
+    explicit: Option<Arc<crate::core::state::ExplicitTransaction>>,
+    future: F,
+) -> F::Output {
+    match explicit {
+        Some(explicit) => {
+            let _active = explicit.begin_activity();
+            crate::core::state::EXPLICIT_TRANSACTION
+                .scope(explicit, future)
+                .await
+        }
+        None => future.await,
+    }
+}
+
+// A short-lived return value, matched at once; boxing the page would only add
+// an allocation per page.
+#[allow(clippy::large_enum_variant)]
 enum PageAwaitResult {
     Complete(Result<ClientQueryPage>),
     Reset,
@@ -758,6 +860,7 @@ async fn run_bolt_protocol(
             match message {
                 ClientMessage::Reset => {
                     clear_pending_result(&context, &mut session).await;
+                    session.transaction = None;
                     send_bolt_success(&mut writer, BoltDict::new()).await?;
                     state = if session.authenticated.is_some() {
                         BoltState::Ready
@@ -830,11 +933,13 @@ async fn run_bolt_protocol(
             (BoltState::Ready, ClientMessage::Reset)
             | (BoltState::Streaming, ClientMessage::Reset) => {
                 clear_pending_result(&context, &mut session).await;
+                session.transaction = None;
                 send_bolt_success(&mut writer, BoltDict::new()).await?;
                 state = BoltState::Ready;
             }
             (BoltState::Ready, ClientMessage::Logoff) => {
                 clear_pending_result(&context, &mut session).await;
+                session.transaction = None;
                 session.authenticated = None;
                 session.database = None;
                 authentication_deadline = Instant::now() + config.authentication_timeout;
@@ -853,6 +958,16 @@ async fn run_bolt_protocol(
                 // `tx_metadata` is reported by `prepare_bolt_run` a line later
                 // with the right error; there is nothing useful to say about it
                 // twice.
+                // Inside a transaction a RUN carries no db or bookmarks of its
+                // own; BEGIN's apply.
+                let extra = match &session.transaction {
+                    Some(transaction) => {
+                        let mut merged = transaction.extra.clone();
+                        merged.extend(extra);
+                        merged
+                    }
+                    None => extra,
+                };
                 let inbound_traceparent = bolt_traceparent(&extra).ok().flatten();
                 // Opened before anything can reject the request, and from the
                 // `db` name alone, so that a RUN which never becomes a
@@ -875,11 +990,19 @@ async fn run_bolt_protocol(
                         continue;
                     }
                 };
-                let prepared = match context
-                    .service
-                    .prepare_page_request(&authenticated, request, config.prefetch_rows)
-                    .instrument(run_span.clone())
-                    .await
+                let explicit = session
+                    .transaction
+                    .as_ref()
+                    .and_then(|transaction| transaction.explicit.clone());
+                let target = request.target.clone();
+                let prepared = match in_explicit_transaction(
+                    explicit.clone(),
+                    context
+                        .service
+                        .prepare_page_request(&authenticated, request, config.prefetch_rows)
+                        .instrument(run_span.clone()),
+                )
+                .await
                 {
                     Ok(prepared) => prepared,
                     Err(error) => {
@@ -892,6 +1015,33 @@ async fn run_bolt_protocol(
                         continue;
                     }
                 };
+                if let Some(transaction) = session.transaction.as_mut() {
+                    transaction.target = Some(target);
+                    if prepared.action == QueryTransportAction::Write {
+                        let refusal = if transaction.read_only() {
+                            Some(BoltError::Query {
+                                code: "Neo.ClientError.Statement.AccessMode".to_string(),
+                                message: "writing in read access mode is not allowed".to_string(),
+                            })
+                        } else if transaction.wrote && transaction.explicit.is_none() {
+                            Some(BoltError::Query {
+                                code: "Neo.ClientError.Transaction.ForbiddenDueToTransactionType"
+                                    .to_string(),
+                                message: "a transaction may contain one write statement; \
+                                          each statement commits on its own"
+                                    .to_string(),
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(refusal) = refusal {
+                            send_bolt_failure(&mut writer, &refusal).await?;
+                            state = BoltState::Failed;
+                            continue;
+                        }
+                        transaction.wrote = true;
+                    }
+                }
                 let query_deadline = Instant::now()
                     + Duration::from_millis(
                         prepared
@@ -938,6 +1088,11 @@ async fn run_bolt_protocol(
                     rows: VecDeque::new(),
                     next_cursor: None,
                     bookmark: None,
+                    contains_updates: None,
+                    write_counters: crate::WriteCounters::default(),
+                    explicit,
+                    plan: None,
+                    rows_total: 0,
                 });
                 state = BoltState::Streaming;
             }
@@ -1118,12 +1273,140 @@ async fn run_bolt_protocol(
             (BoltState::Ready, ClientMessage::Telemetry { .. }) => {
                 send_bolt_success(&mut writer, BoltDict::new()).await?;
             }
-            (
-                BoltState::Ready,
-                ClientMessage::Begin { .. } | ClientMessage::Commit | ClientMessage::Rollback,
-            ) => {
-                send_bolt_failure(&mut writer, &explicit_transactions_unsupported()).await?;
-                state = BoltState::Failed;
+            (BoltState::Ready, ClientMessage::Begin { extra }) => {
+                let refusal = if session.transaction.is_some() {
+                    Some(BoltError::Protocol(
+                        "a transaction is already open".to_string(),
+                    ))
+                } else {
+                    validate_bolt_run_extra(&extra).err()
+                };
+                if let Some(refusal) = refusal {
+                    send_bolt_failure(&mut writer, &refusal).await?;
+                    state = BoltState::Failed;
+                    continue;
+                }
+                clear_pending_result(&context, &mut session).await;
+                let read_only =
+                    matches!(extra.get("mode"), Some(BoltValue::String(mode)) if mode == "r");
+                let explicit = context
+                    .service
+                    .executes_locally()
+                    .then(|| Arc::new(crate::core::state::ExplicitTransaction::new(read_only)));
+                if let Some(explicit) = &explicit {
+                    // It holds the store's write lock from its first write:
+                    // end it after `tx_timeout` (default and ceiling from
+                    // the config) so a client cannot hold the store.
+                    let timeout = match extra.get("tx_timeout") {
+                        Some(BoltValue::Integer(ms)) if *ms > 0 => {
+                            Duration::from_millis(u64::try_from(*ms).unwrap_or(u64::MAX))
+                        }
+                        _ => config.transaction_timeout,
+                    }
+                    .min(config.max_transaction_timeout);
+                    // And after `idle_in_transaction_timeout` with its lock
+                    // held and no statement running: an idle client holds
+                    // every writer of the store behind it.
+                    let idle = config.idle_in_transaction_timeout;
+                    let explicit = Arc::downgrade(explicit);
+                    tokio::spawn(async move {
+                        let deadline = tokio::time::Instant::now() + timeout;
+                        loop {
+                            tokio::time::sleep(EXPLICIT_TRANSACTION_IDLE_CHECK).await;
+                            let Some(explicit) = explicit.upgrade() else {
+                                return;
+                            };
+                            if tokio::time::Instant::now() >= deadline
+                                || (!idle.is_zero() && explicit.idle_with_lock_for(idle))
+                            {
+                                explicit.expire();
+                                return;
+                            }
+                        }
+                    });
+                }
+                session.transaction = Some(BoltTransaction {
+                    extra,
+                    explicit,
+                    wrote: false,
+                    bookmark: None,
+                    target: None,
+                });
+                send_bolt_success(&mut writer, BoltDict::new()).await?;
+            }
+            (BoltState::Ready, ClientMessage::Commit) => {
+                if session.transaction.is_none() {
+                    send_bolt_failure(
+                        &mut writer,
+                        &BoltError::Protocol("no transaction is open".to_string()),
+                    )
+                    .await?;
+                    state = BoltState::Failed;
+                    continue;
+                }
+                clear_pending_result(&context, &mut session).await;
+                let transaction = session
+                    .transaction
+                    .take()
+                    .expect("checked above: a transaction is open");
+                let mut bookmark = transaction.bookmark;
+                if let Some(explicit) = &transaction.explicit {
+                    match explicit.commit().await {
+                        // What it wrote is durable at `epoch`: the bookmark
+                        // a causal read after it waits for.
+                        Ok(Some(epoch)) => {
+                            if let Some(target) = transaction
+                                .target
+                                .clone()
+                                .or_else(|| bookmark.as_ref().map(|b| b.target.clone()))
+                            {
+                                bookmark = Some(ClientBookmark::new(target, epoch));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            send_bolt_failure(&mut writer, &graph_error_to_bolt(error)).await?;
+                            state = BoltState::Failed;
+                            continue;
+                        }
+                    }
+                }
+                let mut metadata = BoltDict::new();
+                if let Some(bookmark) = bookmark {
+                    metadata.insert("bookmark".to_string(), BoltValue::String(bookmark.encode()));
+                }
+                send_bolt_success(&mut writer, metadata).await?;
+            }
+            (BoltState::Ready, ClientMessage::Rollback) => {
+                let Some(transaction) = session.transaction.take() else {
+                    send_bolt_failure(
+                        &mut writer,
+                        &BoltError::Protocol("no transaction is open".to_string()),
+                    )
+                    .await?;
+                    state = BoltState::Failed;
+                    continue;
+                };
+                clear_pending_result(&context, &mut session).await;
+                if let Some(explicit) = &transaction.explicit {
+                    explicit.rollback();
+                    send_bolt_success(&mut writer, BoltDict::new()).await?;
+                } else if transaction.wrote {
+                    send_bolt_failure(
+                        &mut writer,
+                        &BoltError::Query {
+                            code: "Neo.DatabaseError.Transaction.TransactionRollbackFailed"
+                                .to_string(),
+                            message: "the transaction's write statement has already committed and \
+                                      cannot be rolled back"
+                                .to_string(),
+                        },
+                    )
+                    .await?;
+                    state = BoltState::Failed;
+                } else {
+                    send_bolt_success(&mut writer, BoltDict::new()).await?;
+                }
             }
             _ => {
                 send_bolt_failure(
@@ -1148,6 +1431,10 @@ async fn clear_pending_result(context: &BoltConnectionContext, session: &mut Bol
     let Some(pending) = session.pending.take() else {
         return;
     };
+    // A transaction answers COMMIT with the bookmark of its last statement.
+    if let (Some(transaction), Some(bookmark)) = (session.transaction.as_mut(), &pending.bookmark) {
+        transaction.bookmark = Some(bookmark.clone());
+    }
     let (Some(authenticated), Some(cursor)) = (session.authenticated.as_ref(), pending.next_cursor)
     else {
         return;
@@ -1714,11 +2001,14 @@ where
         };
         page_span.record("remaining_runtime_ms", remaining_runtime_ms);
         pending.prepared.request.max_runtime_ms = Some(remaining_runtime_ms);
-        let task = context.service.execute_prepared_page(
-            authenticated,
-            pending.prepared.clone(),
-            cursor,
-            fetch_size,
+        let task = in_explicit_transaction(
+            pending.explicit.clone(),
+            context.service.execute_prepared_page(
+                authenticated,
+                pending.prepared.clone(),
+                cursor,
+                fetch_size,
+            ),
         );
         let awaited = await_bolt_page(
             task,
@@ -1745,9 +2035,17 @@ where
                     page_span.record("hydradb.read_epoch", read_epoch);
                 }
                 pending.prepared.request.read_epoch = page.read_epoch;
+                pending.rows_total += page.page.rows.len() as u64;
+                if page.plan.is_some() {
+                    pending.plan = page.plan;
+                }
                 pending.rows.extend(page.page.rows);
                 pending.next_cursor = page.page.next_cursor;
                 pending.bookmark = page.bookmark;
+                if page.page.contains_updates.is_some() {
+                    pending.contains_updates = page.page.contains_updates;
+                    pending.write_counters = page.page.write_counters;
+                }
             }
             PageAwaitResult::Complete(Err(error)) => {
                 page_span.record("error.class", error.class());
@@ -1761,6 +2059,7 @@ where
         page: crate::QueryResultPage::new(pending.columns.clone(), Vec::new(), pending.next_cursor),
         read_epoch: pending.prepared.request.read_epoch,
         bookmark: pending.bookmark.clone(),
+        plan: None,
     })))
 }
 
@@ -1786,9 +2085,100 @@ fn bolt_result_summary_metadata(pending: &PendingBoltResult, has_more: bool) -> 
             BoltValue::String(pending.database.clone()),
         );
         metadata.insert("t_last".to_string(), BoltValue::Integer(0));
-        metadata.insert("type".to_string(), BoltValue::String("r".to_string()));
+        if let Some(plan) = &pending.plan {
+            let profile =
+                pending.prepared.mode == Some(crate::query::opencypher::StatementMode::Profile);
+            let mut plan = bolt_plan(plan);
+            if profile {
+                // The rows the statement returned, on the operator that
+                // returned them.
+                plan.insert(
+                    "rows".to_string(),
+                    BoltValue::Integer(i64::try_from(pending.rows_total).unwrap_or(i64::MAX)),
+                );
+            }
+            metadata.insert(
+                if profile { "profile" } else { "plan" }.to_string(),
+                BoltValue::Dict(plan),
+            );
+        }
+        // Drivers derive `SummaryCounters.contains_updates` from
+        // `stats["contains-updates"]`; without it every write read as "no
+        // updates" and the query type as read-only.
+        let query_type = match pending.contains_updates {
+            Some(contains_updates) => {
+                // With the nonzero counts, as Neo4j sends them; drivers read
+                // an absent count as 0.
+                let mut stats = BoltDict::from([(
+                    "contains-updates".to_string(),
+                    BoltValue::Boolean(contains_updates),
+                )]);
+                for (name, count) in pending.write_counters.bolt_stats() {
+                    stats.insert(
+                        name.to_string(),
+                        BoltValue::Integer(i64::try_from(count).unwrap_or(i64::MAX)),
+                    );
+                }
+                metadata.insert("stats".to_string(), BoltValue::Dict(stats));
+                "w"
+            }
+            None => "r",
+        };
+        metadata.insert(
+            "type".to_string(),
+            BoltValue::String(query_type.to_string()),
+        );
     }
     metadata
+}
+
+/// A plan operator as Bolt carries Neo4j's.
+fn bolt_plan(plan: &crate::client::service::ClientQueryPlan) -> BoltDict {
+    let mut args = plan
+        .arguments
+        .iter()
+        .map(|(key, value)| (key.clone(), BoltValue::String(value.clone())))
+        .collect::<BoltDict>();
+    if let Some(estimate) = plan.estimated_rows {
+        args.insert(
+            "EstimatedRows".to_string(),
+            BoltValue::Float(estimate as f64),
+        );
+    }
+    let mut dict = BoltDict::from([
+        (
+            "operatorType".to_string(),
+            BoltValue::String(plan.operator.clone()),
+        ),
+        ("args".to_string(), BoltValue::Dict(args)),
+        (
+            "identifiers".to_string(),
+            BoltValue::List(
+                plan.identifiers
+                    .iter()
+                    .map(|identifier| BoltValue::String(identifier.clone()))
+                    .collect(),
+            ),
+        ),
+        (
+            "children".to_string(),
+            BoltValue::List(
+                plan.children
+                    .iter()
+                    .map(|child| BoltValue::Dict(bolt_plan(child)))
+                    .collect(),
+            ),
+        ),
+    ]);
+    for (key, value) in [("rows", plan.rows), ("dbHits", plan.db_hits)] {
+        if let Some(value) = value {
+            dict.insert(
+                key.to_string(),
+                BoltValue::Integer(i64::try_from(value).unwrap_or(i64::MAX)),
+            );
+        }
+    }
+    dict
 }
 
 fn bolt_stream_count(

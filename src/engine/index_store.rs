@@ -6,7 +6,61 @@ use slatedb::object_store::{ObjectStoreExt, PutMode, UpdateVersion};
 
 const INDEX_MANIFEST_MAGIC: &str = "hydradb-index-current-v1";
 const INDEX_CSC_MAGIC: &[u8] = b"hydradb-index-csc-v1\0";
+/// The same payload as v1, its checksum xxh3-64 (`CscChecksum::Xxh3`).
+const INDEX_CSC_MAGIC_V2: &[u8] = b"hydradb-index-csc-v2\0";
 const INDEX_PUBLISH_ATTEMPTS: usize = 8;
+/// Index payloads are read in ranges of this size, several at once. One S3
+/// stream delivers ~55-60 MiB/s (Durner et al., PVLDB 2023), so a GB-scale index
+/// read in one GET waited tens of seconds before its first traversal. Small in
+/// tests so a test-sized index still spans several ranges.
+const INDEX_READ_RANGE_BYTES: u64 = if cfg!(test) {
+    64 * 1024
+} else {
+    8 * 1024 * 1024
+};
+const INDEX_READ_CONCURRENCY: usize = 16;
+
+/// The whole object at `location`: one request while it fits a range, then the
+/// remaining ranges concurrently. Generation payloads are content-addressed,
+/// so ranges of one path cannot come from two versions of it.
+async fn read_in_ranges(
+    store: &dyn slatedb::object_store::ObjectStore,
+    location: &slatedb::object_store::path::Path,
+) -> slatedb::object_store::Result<Bytes> {
+    use futures::TryStreamExt;
+    use slatedb::object_store::{GetOptions, GetRange};
+
+    let first = store
+        .get_opts(
+            location,
+            GetOptions {
+                range: Some(GetRange::Bounded(0..INDEX_READ_RANGE_BYTES)),
+                ..GetOptions::default()
+            },
+        )
+        .await?;
+    let size = first.meta.size;
+    let head = first.bytes().await?;
+    if size <= INDEX_READ_RANGE_BYTES {
+        return Ok(head);
+    }
+    // Parts arrive in order and are appended as they come, so peak memory is
+    // the index plus the parts in flight, not every part plus a full copy.
+    let mut parts = futures::stream::iter(
+        (INDEX_READ_RANGE_BYTES..size)
+            .step_by(INDEX_READ_RANGE_BYTES as usize)
+            .map(|start| start..(start + INDEX_READ_RANGE_BYTES).min(size)),
+    )
+    .map(|range| store.get_range(location, range))
+    .buffered(INDEX_READ_CONCURRENCY);
+    let mut payload = Vec::with_capacity(size as usize);
+    payload.extend_from_slice(&head);
+    drop(head);
+    while let Some(part) = parts.try_next().await? {
+        payload.extend_from_slice(&part);
+    }
+    Ok(Bytes::from(payload))
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GraphIndexGeneration {
@@ -52,8 +106,8 @@ impl GraphShard {
                 .ok_or_else(|| GraphError::CorruptValue {
                     key: key.clone(),
                     reason: "invalid graph index dirty marker key".to_string(),
-                })?
-                .to_string();
+                })?;
+            let edge_type = crate::codec::name_from_component(edge_type)?.into_owned();
             validate_component("edge_type", &edge_type)?;
             result.push((edge_type, decode_u64(&key, &kv.value)?));
         }
@@ -87,9 +141,15 @@ impl GraphShard {
         cell_id: &str,
         edge_type: &str,
     ) -> Result<Option<GraphIndexGeneration>> {
+        let absent_key = (cell_id.to_string(), edge_type.to_string());
         let Some(generation) = self.current_graph_index(cell_id, edge_type).await? else {
+            self.graph_index_absent
+                .lock()
+                .await
+                .insert(absent_key, std::time::Instant::now());
             return Ok(None);
         };
+        self.graph_index_absent.lock().await.remove(&absent_key);
         let key = MatrixCacheKey::new(cell_id, edge_type, generation.base_sequence);
         self.graph_index_generations
             .lock()
@@ -150,8 +210,9 @@ impl GraphShard {
             edge_count,
             self.limits.max_artifact_build_edges,
         )?;
-        let checksum = graphblas_csc_checksum(&csc);
-        let payload = encode_graph_index_csc(base_sequence, last_wal_id, checksum, &csc);
+        let kind = self.db.csc_checksum();
+        let checksum = graphblas_csc_checksum(&csc, kind);
+        let payload = encode_graph_index_csc(base_sequence, last_wal_id, kind, checksum, &csc);
         let generation = sha256_hex(&payload);
         let manifest = GraphIndexGeneration {
             cell_id: cell_id.to_string(),
@@ -163,6 +224,14 @@ impl GraphShard {
             generation,
         };
         let published = self.publish_graph_index(&manifest, payload).await?;
+        self.matrix_artifact_absent
+            .lock()
+            .await
+            .remove(&(cell_id.to_string(), edge_type.to_string()));
+        self.graph_index_absent
+            .lock()
+            .await
+            .remove(&(cell_id.to_string(), edge_type.to_string()));
         self.graph_index_generations.lock().await.insert(
             MatrixCacheKey::new(cell_id, edge_type, published.base_sequence),
             published.clone(),
@@ -322,8 +391,9 @@ impl GraphShard {
             edge_count,
             self.limits.max_artifact_build_edges,
         )?;
-        let checksum = graphblas_csc_checksum(&csc);
-        let payload = encode_graph_index_csc(base_sequence, last_wal_id, checksum, &csc);
+        let kind = self.db.csc_checksum();
+        let checksum = graphblas_csc_checksum(&csc, kind);
+        let payload = encode_graph_index_csc(base_sequence, last_wal_id, kind, checksum, &csc);
         let generation = sha256_hex(&payload);
         let manifest = GraphIndexGeneration {
             cell_id: cell_id.to_string(),
@@ -337,6 +407,14 @@ impl GraphShard {
 
         let delta_edges = overlay.entries().count() as u64;
         let published = self.publish_graph_index(&manifest, payload).await?;
+        self.matrix_artifact_absent
+            .lock()
+            .await
+            .remove(&(cell_id.to_string(), edge_type.to_string()));
+        self.graph_index_absent
+            .lock()
+            .await
+            .remove(&(cell_id.to_string(), edge_type.to_string()));
         self.graph_index_generations.lock().await.insert(
             MatrixCacheKey::new(cell_id, edge_type, published.base_sequence),
             published.clone(),
@@ -378,12 +456,7 @@ impl GraphShard {
             generation.base_sequence,
             &generation.generation,
         );
-        let result = match self.db.object_store().get(&path).await {
-            Ok(result) => result,
-            Err(slatedb::object_store::Error::NotFound { .. }) => return Ok(None),
-            Err(err) => return Err(err.into()),
-        };
-        let value = match result.bytes().await {
+        let value = match read_in_ranges(self.db.object_store().as_ref(), &path).await {
             Ok(value) => value,
             Err(slatedb::object_store::Error::NotFound { .. }) => return Ok(None),
             Err(err) => return Err(err.into()),
@@ -420,6 +493,17 @@ impl GraphShard {
         let key = MatrixCacheKey::new(cell_id, edge_type, base_sequence);
         if let Some(generation) = self.graph_index_generations.lock().await.get(&key).cloned() {
             return Ok(Some(generation));
+        }
+        if self
+            .graph_index_absent
+            .lock()
+            .await
+            .get(&(cell_id.to_string(), edge_type.to_string()))
+            .is_some_and(|checked| {
+                checked.elapsed() < crate::engine::artifact_build::MATRIX_ARTIFACT_ABSENT_TTL
+            })
+        {
+            return Ok(None);
         }
         Ok(self
             .discover_graph_index(cell_id, edge_type)
@@ -537,6 +621,7 @@ fn graph_index_manifest_path(
     cell_id: &str,
     edge_type: &str,
 ) -> slatedb::object_store::path::Path {
+    let edge_type = crate::codec::name_component(edge_type);
     format!(
         "{}/{cell_id}/{edge_type}/current",
         graph_index_root(store_path)
@@ -551,6 +636,7 @@ fn graph_index_generation_path(
     base_sequence: StorageSequence,
     generation: &str,
 ) -> slatedb::object_store::path::Path {
+    let edge_type = crate::codec::name_component(edge_type);
     format!(
         "{}/{cell_id}/{edge_type}/generations/{base_sequence:020}-{generation}.csc",
         graph_index_root(store_path)
@@ -563,6 +649,7 @@ fn graph_index_generations_prefix(
     cell_id: &str,
     edge_type: &str,
 ) -> slatedb::object_store::path::Path {
+    let edge_type = crate::codec::name_component(edge_type);
     format!(
         "{}/{cell_id}/{edge_type}/generations",
         graph_index_root(store_path)
@@ -574,7 +661,7 @@ fn encode_graph_index_manifest(manifest: &GraphIndexGeneration) -> Vec<u8> {
     format!(
         "{INDEX_MANIFEST_MAGIC}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
         manifest.cell_id,
-        manifest.edge_type,
+        crate::codec::name_component(&manifest.edge_type),
         manifest.base_sequence,
         manifest.last_wal_id,
         manifest.edge_count,
@@ -597,7 +684,7 @@ fn decode_graph_index_manifest(key: &str, value: &[u8]) -> Result<GraphIndexGene
     }
     Ok(GraphIndexGeneration {
         cell_id: fields[1].to_string(),
-        edge_type: fields[2].to_string(),
+        edge_type: crate::codec::name_from_component(fields[2])?.into_owned(),
         base_sequence: parse_u64(key, fields[3], "base_sequence")?,
         last_wal_id: parse_u64(key, fields[4], "last_wal_id")?,
         edge_count: parse_u64(key, fields[5], "edge_count")?,
@@ -609,16 +696,22 @@ fn decode_graph_index_manifest(key: &str, value: &[u8]) -> Result<GraphIndexGene
 fn encode_graph_index_csc(
     base_sequence: u64,
     last_wal_id: u64,
+    kind: CscChecksum,
     checksum: u64,
     csc: &GraphBlasCsc,
 ) -> Vec<u8> {
+    // v1 below feature level 2: the encoding upstream reads.
+    let magic = match kind {
+        CscChecksum::Fnv1a => INDEX_CSC_MAGIC,
+        CscChecksum::Xxh3 => INDEX_CSC_MAGIC_V2,
+    };
     let mut value = Vec::with_capacity(
-        INDEX_CSC_MAGIC.len()
+        magic.len()
             + 6 * std::mem::size_of::<u64>()
             + (csc.vertices.len() + csc.pointers.len() + csc.indices.len())
                 * std::mem::size_of::<u64>(),
     );
-    value.extend_from_slice(INDEX_CSC_MAGIC);
+    value.extend_from_slice(magic);
     value.extend_from_slice(&base_sequence.to_le_bytes());
     value.extend_from_slice(&last_wal_id.to_le_bytes());
     value.extend_from_slice(&checksum.to_le_bytes());
@@ -635,10 +728,13 @@ fn decode_graph_index_csc(
     expected_wal_id: u64,
     expected_checksum: u64,
 ) -> Result<GraphBlasCsc> {
-    if !value.starts_with(INDEX_CSC_MAGIC) {
-        return corrupt(key, "expected hydradb index CSC v1 payload");
-    }
-    let mut cursor = INDEX_CSC_MAGIC.len();
+    let (checksum_kind, mut cursor) = if value.starts_with(INDEX_CSC_MAGIC) {
+        (CscChecksum::Fnv1a, INDEX_CSC_MAGIC.len())
+    } else if value.starts_with(INDEX_CSC_MAGIC_V2) {
+        (CscChecksum::Xxh3, INDEX_CSC_MAGIC_V2.len())
+    } else {
+        return corrupt(key, "expected hydradb index CSC v1 or v2 payload");
+    };
     let base_sequence = decode_index_u64(key, value, &mut cursor, "base_sequence")?;
     let last_wal_id = decode_index_u64(key, value, &mut cursor, "last_wal_id")?;
     let checksum = decode_index_u64(key, value, &mut cursor, "checksum")?;
@@ -656,7 +752,7 @@ fn decode_graph_index_csc(
         return corrupt(key, "trailing bytes in index CSC payload");
     }
     validate_graphblas_csc_artifact(key, &csc)?;
-    if graphblas_csc_checksum(&csc) != checksum {
+    if graphblas_csc_checksum(&csc, checksum_kind) != checksum {
         return corrupt(key, "index CSC checksum mismatch");
     }
     Ok(csc)
@@ -728,8 +824,10 @@ fn decode_index_u64s(key: &str, value: &[u8], cursor: &mut usize, field: &str) -
         })?;
     *cursor = end;
     Ok(bytes
-        .chunks_exact(std::mem::size_of::<u64>())
-        .map(|chunk| u64::from_le_bytes(chunk.try_into().expect("u64 byte width")))
+        .as_chunks::<{ std::mem::size_of::<u64>() }>()
+        .0
+        .iter()
+        .map(|chunk| u64::from_le_bytes(*chunk))
         .collect())
 }
 
@@ -738,4 +836,49 @@ fn sha256_hex(value: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn payload(magic: &[u8], checksum: u64, csc: &GraphBlasCsc) -> Vec<u8> {
+        let mut value = magic.to_vec();
+        value.extend_from_slice(&5_u64.to_le_bytes());
+        value.extend_from_slice(&9_u64.to_le_bytes());
+        value.extend_from_slice(&checksum.to_le_bytes());
+        encode_index_u64s(&mut value, &csc.vertices);
+        encode_index_u64s(&mut value, &csc.pointers);
+        encode_index_u64s(&mut value, &csc.indices);
+        value
+    }
+
+    /// Index payloads written before v2 (FNV) still load; v2 (xxh3) loads; a
+    /// checksum computed the other version's way is corruption.
+    #[test]
+    fn index_payloads_load_by_their_checksum_version() {
+        let csc = GraphBlasCsc {
+            vertices: vec![10, 20, 30],
+            pointers: vec![0, 1, 2, 2],
+            indices: vec![1, 2],
+        };
+        let fnv = graphblas_csc_checksum(&csc, CscChecksum::Fnv1a);
+        let xxh = graphblas_csc_checksum(&csc, CscChecksum::Xxh3);
+        let decode = |value: &[u8], checksum| decode_graph_index_csc("k", value, 5, 9, checksum);
+        assert_eq!(
+            decode(&payload(INDEX_CSC_MAGIC, fnv, &csc), fnv).unwrap(),
+            csc
+        );
+        assert_eq!(
+            decode(&payload(INDEX_CSC_MAGIC_V2, xxh, &csc), xxh).unwrap(),
+            csc
+        );
+        assert_eq!(
+            encode_graph_index_csc(5, 9, CscChecksum::Xxh3, xxh, &csc),
+            payload(INDEX_CSC_MAGIC_V2, xxh, &csc)
+        );
+        assert!(decode(&payload(INDEX_CSC_MAGIC_V2, fnv, &csc), fnv).is_err());
+        assert!(decode(&payload(INDEX_CSC_MAGIC, xxh, &csc), xxh).is_err());
+        assert!(decode(&payload(b"hydradb-index-csc-v9\0", xxh, &csc), xxh).is_err());
+    }
 }

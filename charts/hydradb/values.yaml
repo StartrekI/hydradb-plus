@@ -173,12 +173,32 @@ service:
 
 runtime:
   rustLog: info,slatedb_graph_kernel=info
-  maxOpenScopes: 8
+  # Warm tenant scopes per query node. An idle scope costs under 1 MiB; each
+  # writing scope may hold up to maxUnflushedBytes (64 MiB) of memtable, so
+  # 32 bounds that at 2 GiB. Past the bound a request waits up to 1 s for a
+  # scope to go idle, then is refused.
+  maxOpenScopes: 32
   # Parallel immutable WAL reads used to establish or refresh a cold SlateDB
   # reader. This bounds object-store fan-out independently for each open scope.
   readerWalReplayConcurrency: 16
   maxConcurrentQueries: 256
   maxQueryScanEdges: 1000000
+  # Deepest explicit variable-length range (`*1..20`); 1-254.
+  maxTraversalHops: 16
+  # Rows one query may hold between pattern steps, and index candidates one
+  # lookup may return. Each row is a few hundred bytes of query memory.
+  # Release the write lock once a commit is in the WAL buffer and acknowledge
+  # it when durable, so concurrent writers share WAL flushes (5x writes/s at
+  # 16 clients on a local store). Acknowledgements still wait for durability.
+  earlyLockRelease: false
+  maxQueryIntermediateRows: 250000
+  maxQueryIndexCandidates: 250000
+  # In-memory caches, one of each for the whole node (every scope shares them);
+  # a limit, not an allocation. The metadata cache holds SST indexes and
+  # filters: an 11.6M-row graph needed more than 128 MiB, and point reads went
+  # 207 ms -> 1.2 ms at 1 GiB.
+  blockCacheBytes: 536870912
+  metaCacheBytes: 1073741824
   maxQueryRuntimeMs: 30000
   maxServerCursors: 1024
   maxCursorBufferBytes: 67108864
@@ -192,8 +212,9 @@ runtime:
   l0SstSizeBytes: 16777216
   maxUnflushedBytes: 67108864
   # Consolidate sparse durable writes before thousands of tiny WAL objects can
-  # accumulate. At the default replay concurrency, 128 is eight replay waves.
-  maxWalFlushesBeforeL0Flush: 128
+  # accumulate (1,024 is 64 replay waves at the default replay concurrency).
+  # 128 flooded L0 under dense writes and stalled every memtable flush.
+  maxWalFlushesBeforeL0Flush: 1024
   l0FlushParallelism: 1
   maxMatrixAdjacencies: 0
   maxMatrixAdjacencyBytes: 0

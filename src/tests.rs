@@ -168,6 +168,473 @@ async fn refreshed_reader_query_ignores_a_stale_local_writer_view() {
     let _ = first_writer.close().await;
 }
 
+/// Object reads whose path ends with `suffix`, slowed like a remote store —
+/// a fixed latency per request, plus size over one stream's bandwidth (S3:
+/// ~55-60 MiB/s per object, Durner et al., PVLDB 2023) — counting how many are
+/// in flight at once.
+mod read_probe {
+    use super::*;
+    use async_trait::async_trait;
+    use futures::stream::BoxStream;
+    use slatedb::object_store::path::Path;
+    use slatedb::object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+    use std::fmt;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+
+    pub(super) struct ReadProbe {
+        inner: Arc<dyn ObjectStore>,
+        suffix: &'static str,
+        fixed_ms: u64,
+        /// `0` adds no size-dependent latency.
+        bytes_per_ms: u64,
+        enabled: AtomicBool,
+        in_flight: AtomicUsize,
+        peak: AtomicUsize,
+        reads: AtomicUsize,
+    }
+
+    impl ReadProbe {
+        pub(super) fn new(suffix: &'static str, fixed_ms: u64, bytes_per_ms: u64) -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(InMemory::new()),
+                suffix,
+                fixed_ms,
+                bytes_per_ms,
+                enabled: AtomicBool::new(false),
+                in_flight: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+                reads: AtomicUsize::new(0),
+            })
+        }
+
+        /// Starts slowing and counting; setup before it runs at full speed.
+        pub(super) fn enable(&self) {
+            self.enabled.store(true, AtomicOrdering::SeqCst);
+        }
+
+        pub(super) fn peak_concurrent_reads(&self) -> usize {
+            self.peak.load(AtomicOrdering::SeqCst)
+        }
+
+        /// Reads of a matching location since `enable`.
+        #[cfg(feature = "opencypher")]
+        pub(super) fn reads(&self) -> usize {
+            self.reads.load(AtomicOrdering::SeqCst)
+        }
+    }
+
+    impl fmt::Display for ReadProbe {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "ReadProbe({})", self.inner)
+        }
+    }
+
+    impl fmt::Debug for ReadProbe {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "ReadProbe({:?})", self.inner)
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for ReadProbe {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> slatedb::object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> slatedb::object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> slatedb::object_store::Result<GetResult> {
+            if !self.enabled.load(AtomicOrdering::SeqCst)
+                || !location.as_ref().ends_with(self.suffix)
+                || options.head
+            {
+                return self.inner.get_opts(location, options).await;
+            }
+            self.reads.fetch_add(1, AtomicOrdering::SeqCst);
+            let now = self.in_flight.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+            self.peak.fetch_max(now, AtomicOrdering::SeqCst);
+            let result = self.inner.get_opts(location, options).await;
+            if let Ok(result) = &result {
+                let bytes = result.range.end - result.range.start;
+                let size_ms = bytes.checked_div(self.bytes_per_ms).unwrap_or(0);
+                tokio::time::sleep(std::time::Duration::from_millis(self.fixed_ms + size_ms)).await;
+            }
+            self.in_flight.fetch_sub(1, AtomicOrdering::SeqCst);
+            result
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, slatedb::object_store::Result<Path>>,
+        ) -> BoxStream<'static, slatedb::object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, slatedb::object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> slatedb::object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> slatedb::object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+}
+
+/// A type with matrix artifacts but no graph index asks the object store for
+/// the index once per `MATRIX_ARTIFACT_ABSENT_TTL`, not once per traversal (it
+/// did: a 404 round trip on every query, three on a cold one), and an index
+/// built here is used at once.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn an_absent_graph_index_is_not_asked_for_on_every_traversal() {
+    let store = read_probe::ReadProbe::new("/current", 0, 0);
+    let object_store: Arc<dyn ObjectStore> = store.clone();
+    let shard = open_test_shard("graph/absent-index", object_store).await;
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "tree"),
+            "UNWIND [[1, 11], [11, 21], [1, 12], [12, 22], [1, 13]] AS r \
+             MERGE (a {id: r[0]}) MERGE (b {id: r[1]}) MERGE (a)-[:LINK]->(b)",
+        )
+        .await
+        .unwrap();
+    let epoch = shard.current_epoch(cell).await.unwrap();
+    shard
+        .build_matrix_tiles(cell, "LINK", epoch, 64)
+        .await
+        .unwrap();
+    store.enable();
+    let count = || async {
+        shard
+            .execute_cypher_rows(
+                QueryContext::new(cell, "q"),
+                "MATCH (u {id: 1})-[:LINK*1..2]->(v) RETURN count(*) AS total",
+            )
+            .await
+            .unwrap()
+            .rows[0]
+            .values
+            .clone()
+    };
+    for _ in 0..20 {
+        assert_eq!(count().await, vec![QueryValue::Count(5)]);
+    }
+    assert_eq!(
+        store.reads(),
+        1,
+        "one discovery, then the absence is trusted"
+    );
+
+    // Publishing an index here clears the absence: the next query uses it.
+    shard.build_graph_index(cell, "LINK").await.unwrap();
+    assert!(shard
+        .graph_index_absent
+        .lock()
+        .await
+        .get(&(cell.to_string(), "LINK".to_string()))
+        .is_none());
+    assert_eq!(count().await, vec![QueryValue::Count(5)]);
+}
+
+/// A multi-chunk CSC loads with its chunk reads concurrent, in chunk order
+/// (the bytes and checksum are those written), and a missing or altered chunk
+/// is reported as corruption, not loaded.
+#[tokio::test]
+async fn graphblas_csc_chunks_load_concurrently_in_order_and_reject_corruption() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/csc-chunks", object_store).await;
+    let (cell, ty) = ("reddit-home", "LINK");
+    // 70,000 edges: two chunks per field (65,536 values a chunk).
+    let edges = (0..70_000_u64)
+        .map(|i| (i % 997, 1_000_000 + i))
+        .collect::<Vec<_>>();
+    shard
+        .bulk_import_edges(cell, ty, edges.clone(), "bulk")
+        .await
+        .unwrap();
+    let epoch = shard.current_epoch(cell).await.unwrap();
+    shard.build_matrix_tiles(cell, ty, epoch, 64).await.unwrap();
+
+    let csc = shard.graphblas_csc(cell, ty, epoch).await.unwrap().unwrap();
+    assert_eq!(csc.indices.len(), edges.len());
+    let mut loaded = csc
+        .to_adjacency()
+        .unwrap()
+        .into_iter()
+        .flat_map(|(src, dsts)| dsts.into_iter().map(move |dst| (src, dst)))
+        .collect::<Vec<_>>();
+    let mut expected = edges;
+    loaded.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(loaded, expected, "every edge, from chunks taken in order");
+
+    let chunk = |field: &str, id: u64| {
+        format!("cell/{cell}/artifact/graphblas_csc_chunk/{ty}/{epoch:020}/{field}/{id:020}")
+    };
+    let write = |key: String, value: Option<Vec<u8>>| {
+        let shard = &shard;
+        async move {
+            let mut batch = GraphWriteBatch::new();
+            match value {
+                Some(value) => batch.put(&key, value),
+                None => batch.delete(&key),
+            }
+            shard
+                .write_graph_batch_strict(cell, "test_corrupt_csc_chunk", batch)
+                .await
+                .unwrap();
+        }
+    };
+    let original = shard
+        .read_remote(&chunk("indices", 1))
+        .await
+        .unwrap()
+        .unwrap()
+        .to_vec();
+
+    // An altered value decodes but fails the checksum.
+    let mut altered = original.clone();
+    *altered.last_mut().unwrap() ^= 0x01;
+    write(chunk("indices", 1), Some(altered)).await;
+    let error = shard.graphblas_csc(cell, ty, epoch).await.unwrap_err();
+    assert!(
+        error.to_string().contains("checksum mismatch"),
+        "altered chunk: {error}"
+    );
+
+    // A missing chunk is corruption too.
+    write(chunk("indices", 1), None).await;
+    let error = shard.graphblas_csc(cell, ty, epoch).await.unwrap_err();
+    assert!(
+        error.to_string().contains("missing GraphBLAS CSC chunk"),
+        "missing chunk: {error}"
+    );
+
+    // Restored, it loads again.
+    write(chunk("indices", 1), Some(original)).await;
+    assert!(shard
+        .graphblas_csc(cell, ty, epoch)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+/// A CSC artifact written before checksum v2 (v1 manifest, FNV-1a) still
+/// loads, and a v1 manifest carrying the v2 hash is corruption.
+#[tokio::test]
+async fn csc_artifacts_written_before_checksum_v2_still_load() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/csc-v1", object_store).await;
+    let (cell, ty) = ("reddit-home", "LINK");
+    shard
+        .bulk_import_edges(cell, ty, (0..500_u64).map(|i| (i % 37, 1_000 + i)), "bulk")
+        .await
+        .unwrap();
+    let epoch = shard.current_epoch(cell).await.unwrap();
+    shard.build_matrix_tiles(cell, ty, epoch, 64).await.unwrap();
+    let csc = shard.graphblas_csc(cell, ty, epoch).await.unwrap().unwrap();
+
+    let key = format!("cell/{cell}/artifact/graphblas_csc/{ty}/{epoch:020}");
+    let v2 = String::from_utf8(shard.read_remote(&key).await.unwrap().unwrap().to_vec()).unwrap();
+    assert!(v2.starts_with("graph-graphblas-csc-manifest-v2\t"), "{v2}");
+    let mut fnv = 0xcbf2_9ce4_8422_2325_u64;
+    for value in [1]
+        .iter()
+        .chain(&csc.vertices)
+        .chain(&[2])
+        .chain(&csc.pointers)
+        .chain(&[3])
+        .chain(&csc.indices)
+    {
+        for byte in value.to_le_bytes() {
+            fnv ^= u64::from(byte);
+            fnv = fnv.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    let as_v1 = |checksum: String| {
+        let mut fields = v2
+            .trim_end_matches('\n')
+            .split('\t')
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        fields[0] = "graph-graphblas-csc-manifest-v1".to_string();
+        fields[11] = checksum;
+        format!("{}\n", fields.join("\t")).into_bytes()
+    };
+    let write = |value: Vec<u8>| {
+        let (shard, key) = (&shard, key.clone());
+        async move {
+            let mut batch = GraphWriteBatch::new();
+            batch.put(&key, value);
+            shard
+                .write_graph_batch_strict(cell, "test_rewrite_csc_manifest", batch)
+                .await
+                .unwrap();
+        }
+    };
+
+    write(as_v1(fnv.to_string())).await;
+    assert_eq!(
+        shard.graphblas_csc(cell, ty, epoch).await.unwrap().unwrap(),
+        csc
+    );
+
+    let v2_checksum = v2
+        .trim_end_matches('\n')
+        .rsplit('\t')
+        .next()
+        .unwrap()
+        .to_string();
+    write(as_v1(v2_checksum)).await;
+    let error = shard.graphblas_csc(cell, ty, epoch).await.unwrap_err();
+    assert!(error.to_string().contains("checksum mismatch"), "{error}");
+}
+
+/// Without a compiled index, a traversal reads every frontier vertex's
+/// adjacency from storage. Those reads overlap; awaited one at a time, a cold
+/// k-hop traversal paid one object-store round trip per frontier vertex in turn.
+#[tokio::test]
+async fn storage_frontier_reads_overlap() {
+    let store = read_probe::ReadProbe::new(".sst", 3, 0);
+    let object_store: Arc<dyn ObjectStore> = store.clone();
+    let options = || GraphOpenOptions {
+        cache_policy: GraphCachePolicy {
+            sparse_kernel: SparseKernelBackend::Adjacency,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let path = "graph/storage-frontier-overlap";
+    let writer =
+        GraphShard::open_standalone_writer_with_options(path, Arc::clone(&object_store), options())
+            .await
+            .unwrap();
+    let mut mutations = Vec::new();
+    for child in 0..64_u64 {
+        mutations.push(typed_mutation(
+            "cell-a",
+            "T",
+            1,
+            1_000 + child,
+            &format!("frontier-root-{child}"),
+        ));
+        for grandchild in 0..4_u64 {
+            mutations.push(typed_mutation(
+                "cell-a",
+                "T",
+                1_000 + child,
+                10_000 + child * 4 + grandchild,
+                &format!("frontier-{child}-{grandchild}"),
+            ));
+        }
+    }
+    writer
+        .write_edge_mutations_batch("cell-a", mutations)
+        .await
+        .unwrap();
+    // Closing flushes to SSTs, so the traversal below reads through the store.
+    writer.close().await.unwrap();
+
+    let shard = GraphShard::open_standalone_writer_with_options(path, object_store, options())
+        .await
+        .unwrap();
+    let read_epoch = shard.current_epoch("cell-a").await.unwrap();
+    store.enable();
+    let started = std::time::Instant::now();
+    let traversal = shard
+        .reachable_from_storage_frontier(
+            "cell-a",
+            "T",
+            1,
+            (1, 2),
+            read_epoch,
+            &crate::shard::QueryBudget::new(None, None),
+        )
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    eprintln!(
+        "2-hop storage frontier (1 -> 64 -> 256) in {elapsed:?}, peak {} concurrent reads",
+        store.peak_concurrent_reads()
+    );
+    assert_eq!(traversal.vertices.len(), 64 + 256);
+    assert!(
+        store.peak_concurrent_reads() > 1,
+        "traversed in {elapsed:?} with at most one read in flight"
+    );
+}
+
+/// An index is fetched as ranges several at a time, not in one GET that one
+/// stream's bandwidth throttles: a GB-scale index took ~17 s on S3 before a
+/// first traversal could run.
+#[tokio::test]
+async fn graph_index_payload_is_read_as_concurrent_ranges() {
+    let store = read_probe::ReadProbe::new(".csc", 0, 1_200);
+    let object_store: Arc<dyn ObjectStore> = store.clone();
+    let shard = open_test_shard("graph/index-ranged-read", object_store).await;
+    let edges = (0..20_000_u64).collect::<Vec<_>>();
+    for chunk in edges.chunks(1_000) {
+        shard
+            .write_edge_mutations_batch(
+                "cell-a",
+                chunk.iter().map(|&src| {
+                    typed_mutation("cell-a", "CHAIN", src, src + 1, &format!("ranged-{src}"))
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    let generation = shard.build_graph_index("cell-a", "CHAIN").await.unwrap();
+
+    store.enable();
+    let started = std::time::Instant::now();
+    let csc = shard.graph_index_csc(&generation).await.unwrap().unwrap();
+    let elapsed = started.elapsed();
+    eprintln!(
+        "index payload read in {elapsed:?}, peak {} concurrent reads",
+        store.peak_concurrent_reads()
+    );
+    assert_eq!(csc.indices.len(), 20_000);
+    assert!(
+        store.peak_concurrent_reads() > 1,
+        "read in {elapsed:?} with at most one request in flight"
+    );
+}
+
 #[tokio::test]
 async fn graph_index_generations_are_isolated_by_cell() {
     let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -700,7 +1167,8 @@ async fn cypher_variable_length_pages_cache_reachable_sets_by_hops_and_epoch() {
     }
     shard.build_graph_index("cell-a", "CHAIN").await.unwrap();
 
-    let query = "MATCH ({id: 1})-[:CHAIN*1..2]->(v) RETURN v.id ORDER BY v.id";
+    // DISTINCT: only endpoint semantics use the reachable-set cache.
+    let query = "MATCH ({id: 1})-[:CHAIN*1..2]->(v) RETURN DISTINCT v.id ORDER BY v.id";
     let before = shard.graph_cache_metrics();
     let first = Box::pin(shard.execute_cypher_rows_page(
         QueryContext::new("cell-a", "variable-page-first"),
@@ -747,7 +1215,7 @@ async fn cypher_variable_length_pages_cache_reachable_sets_by_hops_and_epoch() {
 
     let descending = Box::pin(shard.execute_cypher_rows_page(
         QueryContext::new("cell-a", "variable-page-descending"),
-        "MATCH ({id: 1})-[:CHAIN*1..2]->(v) RETURN v.id ORDER BY v.id DESC",
+        "MATCH ({id: 1})-[:CHAIN*1..2]->(v) RETURN DISTINCT v.id ORDER BY v.id DESC",
         None,
         2,
     ))
@@ -895,6 +1363,88 @@ async fn native_sp_paths_uses_one_pinned_graphblas_snapshot_with_wal_tail() {
     writer.close().await.unwrap();
 }
 
+/// §8: `CALL algo.*` reads the published CSC plus its WAL tail, not the edge
+/// keys, and the tail's adds and deletes are both applied.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn graph_algorithms_read_the_compiled_index_with_its_wal_tail() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let path = "graph/algorithm-compiled-tail";
+    let writer = open_test_shard(path, Arc::clone(&object_store)).await;
+    for (index, (src, dst)) in [(1, 2), (2, 3), (1, 4)].into_iter().enumerate() {
+        writer
+            .write_edge(typed_mutation(
+                "cell-a",
+                "CHAIN",
+                src,
+                dst,
+                &format!("algo-base-{index}"),
+            ))
+            .await
+            .unwrap();
+    }
+    let indexer = GraphShard::open(path, Arc::clone(&object_store))
+        .await
+        .unwrap();
+    indexer.refresh_storage_sequence("cell-a").await.unwrap();
+    indexer.build_graph_index("cell-a", "CHAIN").await.unwrap();
+    writer
+        .write_edge(typed_mutation("cell-a", "CHAIN", 3, 5, "algo-tail-add"))
+        .await
+        .unwrap();
+    writer
+        .delete_edge(typed_mutation("cell-a", "CHAIN", 1, 4, "algo-tail-delete"))
+        .await
+        .unwrap();
+
+    let reader = GraphShard::open(path, object_store).await.unwrap();
+    reader.refresh_storage_sequence("cell-a").await.unwrap();
+    let result = reader
+        .execute_cypher_rows(
+            QueryContext::new("cell-a", "algo-compiled-bfs"),
+            "CALL algo.bfs({sourceNode: 1, relTypes: ['CHAIN']}) YIELD nodeId, depth \
+             RETURN nodeId, depth",
+        )
+        .await
+        .unwrap();
+    let reached: BTreeMap<u64, u64> = result
+        .rows
+        .iter()
+        .filter_map(|row| match (&row.values[0], &row.values[1]) {
+            (QueryValue::VertexId(id), QueryValue::Count(depth)) => Some((*id, *depth)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reached, BTreeMap::from([(1, 0), (2, 1), (3, 2), (5, 3)]));
+    assert_eq!(
+        reader
+            .graph_operational_metrics()
+            .query_graphblas_artifact_snapshots,
+        1
+    );
+
+    // The Graph500 shape: unbounded, undirected, over the same topology.
+    let result = reader
+        .execute_cypher_rows(
+            QueryContext::new("cell-a", "algo-compiled-reach"),
+            "MATCH (a {id: 1})-[:CHAIN*]-(b) RETURN count(DISTINCT b)",
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.rows[0].values, vec![QueryValue::Count(3)]);
+    assert!(
+        reader
+            .graph_operational_metrics()
+            .query_graphblas_artifact_snapshots
+            > 1,
+        "the reachability BFS must read the compiled index"
+    );
+
+    reader.close().await.unwrap();
+    indexer.close().await.unwrap();
+    writer.close().await.unwrap();
+}
+
 #[cfg(feature = "opencypher")]
 #[tokio::test]
 async fn native_paths_charge_compiled_and_overlay_edges_to_the_scan_limit() {
@@ -965,16 +1515,70 @@ async fn native_paths_charge_compiled_and_overlay_edges_to_the_scan_limit() {
     writer.close().await.unwrap();
 }
 
+/// `RETURN count(path)` / `count(*)` after a path procedure is the number of
+/// rows the same call returns, in one row; counting a column the call did not
+/// yield is refused.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn native_path_procedures_count_the_rows_they_yield() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/native-path-count", object_store).await;
+    for (index, query) in [
+        "MERGE (a {id: 1}) MERGE (b {id: 2}) CREATE (a)-[:R]->(b)",
+        "MERGE (a {id: 2}) MERGE (b {id: 4}) CREATE (a)-[:R]->(b)",
+        "MERGE (a {id: 1}) MERGE (b {id: 3}) CREATE (a)-[:R]->(b)",
+        "MERGE (a {id: 3}) MERGE (b {id: 4}) CREATE (a)-[:R]->(b)",
+        "MERGE (a {id: 4}) MERGE (b {id: 5}) CREATE (a)-[:R]->(b)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        shard
+            .execute_cypher(QueryContext::new("cell-a", format!("seed-{index}")), query)
+            .await
+            .unwrap();
+    }
+    let run = |query: String| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("cell-a", "count"), &query)
+                .await
+        }
+    };
+    for call in [
+        "CALL algo.SPpaths({sourceNode: 1, targetNode: 4, relTypes: ['R'], maxLen: 3, pathCount: 10})",
+        "CALL algo.SSpaths({sourceNode: 1, relTypes: ['R'], maxLen: 3, pathCount: 10})",
+    ] {
+        let rows = run(format!("{call} YIELD path RETURN path")).await.unwrap();
+        assert!(!rows.rows.is_empty(), "{call}");
+        for (projection, column) in [
+            ("count(path)", "count(path)"),
+            ("count(*)", "count(*)"),
+            ("count(path) AS n", "n"),
+        ] {
+            let counted = run(format!("{call} YIELD path RETURN {projection}")).await.unwrap();
+            assert_eq!(counted.columns, vec![QueryColumn::new(column)], "{call} {projection}");
+            assert_eq!(
+                counted.rows.iter().map(|row| row.values.clone()).collect::<Vec<_>>(),
+                vec![vec![QueryValue::Count(rows.rows.len() as u64)]],
+                "{call} {projection}"
+            );
+        }
+        assert!(run(format!("{call} YIELD path RETURN count(pathWeight)")).await.is_err());
+    }
+}
+
 #[cfg(feature = "opencypher")]
 #[tokio::test]
 async fn native_sp_paths_honors_weight_cost_and_parameterized_limits() {
     let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let shard = open_test_shard("graph/native-sp-paths-weighted", object_store).await;
     for (index, query) in [
-        "CREATE (a {id: 1})-[:ROUTE {weight: 1, cost: 5}]->(b {id: 2})",
-        "CREATE (a {id: 2})-[:ROUTE {weight: 1, cost: 5}]->(b {id: 4})",
-        "CREATE (a {id: 1})-[:ROUTE {weight: 2, cost: 1}]->(b {id: 3})",
-        "CREATE (a {id: 3})-[:ROUTE {weight: 2, cost: 1}]->(b {id: 4})",
+        "MERGE (a {id: 1}) MERGE (b {id: 2}) CREATE (a)-[:ROUTE {weight: 1, cost: 5}]->(b)",
+        "MERGE (a {id: 2}) MERGE (b {id: 4}) CREATE (a)-[:ROUTE {weight: 1, cost: 5}]->(b)",
+        "MERGE (a {id: 1}) MERGE (b {id: 3}) CREATE (a)-[:ROUTE {weight: 2, cost: 1}]->(b)",
+        "MERGE (a {id: 3}) MERGE (b {id: 4}) CREATE (a)-[:ROUTE {weight: 2, cost: 1}]->(b)",
     ]
     .into_iter()
     .enumerate()
@@ -1052,10 +1656,10 @@ async fn native_ms_paths_resolves_indexed_sources_in_one_pinned_snapshot() {
     let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let shard = open_test_shard("graph/native-ms-paths", object_store).await;
     for (index, query) in [
-        "CREATE (a:Entity {id: 1, name: 'alpha', entity_id: 'a'})-[:RELATES {relationship_id: 'ab'}]->(b:Entity {id: 2, name: 'beta', entity_id: 'b'})",
-        "CREATE (a:Entity {id: 1, name: 'alpha', entity_id: 'a'})-[:RELATES {relationship_id: 'ab-2'}]->(b:Entity {id: 2, name: 'beta', entity_id: 'b'})",
-        "CREATE (a:Entity {id: 2, name: 'beta', entity_id: 'b'})-[:RELATES {relationship_id: 'bc'}]->(b:Entity {id: 3, name: 'gamma', entity_id: 'c'})",
-        "CREATE (a:Other {id: 4, name: 'alpha', entity_id: 'wrong-label'})-[:IGNORED]->(b:Entity {id: 1, name: 'alpha', entity_id: 'a'})",
+        "MERGE (a {id: 1}) SET a:Entity, a.name = 'alpha', a.entity_id = 'a' MERGE (b {id: 2}) SET b:Entity, b.name = 'beta', b.entity_id = 'b' CREATE (a)-[:RELATES {relationship_id: 'ab'}]->(b)",
+        "MERGE (a {id: 1}) SET a:Entity, a.name = 'alpha', a.entity_id = 'a' MERGE (b {id: 2}) SET b:Entity, b.name = 'beta', b.entity_id = 'b' CREATE (a)-[:RELATES {relationship_id: 'ab-2'}]->(b)",
+        "MERGE (a {id: 2}) SET a:Entity, a.name = 'beta', a.entity_id = 'b' MERGE (b {id: 3}) SET b:Entity, b.name = 'gamma', b.entity_id = 'c' CREATE (a)-[:RELATES {relationship_id: 'bc'}]->(b)",
+        "MERGE (a {id: 4}) SET a:Other, a.name = 'alpha', a.entity_id = 'wrong-label' MERGE (b {id: 1}) SET b:Entity, b.name = 'alpha', b.entity_id = 'a' CREATE (a)-[:IGNORED]->(b)",
     ]
     .into_iter()
     .enumerate()
@@ -1227,11 +1831,11 @@ async fn native_ms_paths_fairly_budgets_parallel_variants_across_structures() {
     let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let shard = open_test_shard("graph/native-ms-paths-fair-variants", object_store).await;
     for (index, query) in [
-        "CREATE (a:Entity {id: 1, name: 'alpha', entity_id: 'a'})-[:RELATES {relationship_id: 'ab-1'}]->(b:Entity {id: 2, name: 'beta', entity_id: 'b'})",
-        "CREATE (a:Entity {id: 1, name: 'alpha', entity_id: 'a'})-[:RELATES {relationship_id: 'ab-2'}]->(b:Entity {id: 2, name: 'beta', entity_id: 'b'})",
-        "CREATE (a:Entity {id: 1, name: 'alpha', entity_id: 'a'})-[:RELATES {relationship_id: 'ab-3'}]->(b:Entity {id: 2, name: 'beta', entity_id: 'b'})",
-        "CREATE (a:Entity {id: 1, name: 'alpha', entity_id: 'a'})-[:RELATES {relationship_id: 'ab-4'}]->(b:Entity {id: 2, name: 'beta', entity_id: 'b'})",
-        "CREATE (a:Entity {id: 2, name: 'beta', entity_id: 'b'})-[:RELATES {relationship_id: 'bc'}]->(b:Entity {id: 3, name: 'gamma', entity_id: 'c'})",
+        "MERGE (a {id: 1}) SET a:Entity, a.name = 'alpha', a.entity_id = 'a' MERGE (b {id: 2}) SET b:Entity, b.name = 'beta', b.entity_id = 'b' CREATE (a)-[:RELATES {relationship_id: 'ab-1'}]->(b)",
+        "MERGE (a {id: 1}) SET a:Entity, a.name = 'alpha', a.entity_id = 'a' MERGE (b {id: 2}) SET b:Entity, b.name = 'beta', b.entity_id = 'b' CREATE (a)-[:RELATES {relationship_id: 'ab-2'}]->(b)",
+        "MERGE (a {id: 1}) SET a:Entity, a.name = 'alpha', a.entity_id = 'a' MERGE (b {id: 2}) SET b:Entity, b.name = 'beta', b.entity_id = 'b' CREATE (a)-[:RELATES {relationship_id: 'ab-3'}]->(b)",
+        "MERGE (a {id: 1}) SET a:Entity, a.name = 'alpha', a.entity_id = 'a' MERGE (b {id: 2}) SET b:Entity, b.name = 'beta', b.entity_id = 'b' CREATE (a)-[:RELATES {relationship_id: 'ab-4'}]->(b)",
+        "MERGE (a {id: 2}) SET a:Entity, a.name = 'beta', a.entity_id = 'b' MERGE (b {id: 3}) SET b:Entity, b.name = 'gamma', b.entity_id = 'c' CREATE (a)-[:RELATES {relationship_id: 'bc'}]->(b)",
     ]
     .into_iter()
     .enumerate()
@@ -1288,7 +1892,7 @@ async fn native_ms_paths_result_cache_is_invalidated_by_storage_epoch() {
     shard
         .execute_cypher(
             QueryContext::new("cell-a", "native-ms-cache-create-ab"),
-            "CREATE (a:Entity {id: 1, name: 'alpha'})-[:RELATES]->(b:Entity {id: 2, name: 'beta'})",
+            "MERGE (a {id: 1}) SET a:Entity, a.name = 'alpha' MERGE (b {id: 2}) SET b:Entity, b.name = 'beta' CREATE (a)-[:RELATES]->(b)",
         )
         .await
         .unwrap();
@@ -1320,7 +1924,7 @@ async fn native_ms_paths_result_cache_is_invalidated_by_storage_epoch() {
     shard
         .execute_cypher(
             QueryContext::new("cell-a", "native-ms-cache-create-bg"),
-            "CREATE (b:Entity {id: 2, name: 'beta'})-[:RELATES]->(c:Entity {id: 3, name: 'gamma'})",
+            "MERGE (b {id: 2}) SET b:Entity, b.name = 'beta' MERGE (c {id: 3}) SET c:Entity, c.name = 'gamma' CREATE (b)-[:RELATES]->(c)",
         )
         .await
         .unwrap();
@@ -1343,8 +1947,8 @@ async fn native_sp_paths_preserves_parallel_relationship_identity_and_scores() {
     let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let shard = open_test_shard("graph/native-sp-paths-parallel", object_store).await;
     for (index, query) in [
-        "CREATE (a {id: 1})-[:ROUTE {weight: 9}]->(b {id: 2})",
-        "CREATE (a {id: 1})-[:ROUTE {weight: 1, cost: 10}]->(b {id: 2})",
+        "MERGE (a {id: 1}) MERGE (b {id: 2}) CREATE (a)-[:ROUTE {weight: 9}]->(b)",
+        "MERGE (a {id: 1}) MERGE (b {id: 2}) CREATE (a)-[:ROUTE {weight: 1, cost: 10}]->(b)",
     ]
     .into_iter()
     .enumerate()
@@ -1848,9 +2452,11 @@ async fn batch_reads_share_one_snapshot_and_preserve_input_order() {
 async fn cypher_batches_multi_pattern_create_and_multi_row_delete() {
     let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let shard = open_test_shard("graph/cypher-batch-mutations", object_store).await;
-    let query = "CREATE ({id: 1})-[:FOLLOWS]->({id: 10}), \
-                 ({id: 1})-[:FOLLOWS]->({id: 11}), \
-                 ({id: 2})-[:FOLLOWS]->({id: 11})";
+    // A variable names one node; each node pattern is a new node (`id` is a
+    // property, as in Neo4j).
+    let query = "CREATE (a {id: 1})-[:FOLLOWS]->({id: 10}), \
+                 (a)-[:FOLLOWS]->(c {id: 11}), \
+                 ({id: 2})-[:FOLLOWS]->(c)";
     assert_eq!(
         shard
             .execute_cypher(
@@ -1861,6 +2467,8 @@ async fn cypher_batches_multi_pattern_create_and_multi_row_delete() {
             .unwrap(),
         QueryOutput::Mutation(QueryMutationResult {
             created_edges: 3,
+            created_relationships: 3,
+            updated_vertices: 4,
             ..QueryMutationResult::default()
         })
     );
@@ -1874,6 +2482,8 @@ async fn cypher_batches_multi_pattern_create_and_multi_row_delete() {
             .unwrap(),
         QueryOutput::Mutation(QueryMutationResult {
             created_edges: 3,
+            created_relationships: 3,
+            updated_vertices: 4,
             ..QueryMutationResult::default()
         })
     );
@@ -1912,27 +2522,42 @@ async fn cypher_batches_multi_pattern_create_and_multi_row_delete() {
 
 #[cfg(feature = "opencypher")]
 #[tokio::test]
-async fn cypher_rejects_metadata_multi_create_before_writing_any_edge() {
+async fn cypher_creates_metadata_and_relationships_in_one_write() {
     let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let shard = open_test_shard("graph/cypher-batch-metadata-reject", object_store).await;
-    let error = shard
+    let shard = open_test_shard("graph/cypher-batch-metadata", object_store).await;
+    let created = shard
         .execute_cypher(
-            QueryContext::new("reddit-home", "cypher-batch-metadata-reject"),
+            QueryContext::new("reddit-home", "cypher-batch-metadata"),
             "CREATE (:User {id: 1, name: 'alice'})-[:FOLLOWS]->({id: 2}), \
              ({id: 3})-[:FOLLOWS]->({id: 4})",
         )
         .await
-        .unwrap_err();
-    assert!(matches!(error, GraphError::UnsupportedQuery { .. }));
-    assert!(shard
-        .edges_at(
-            "reddit-home",
-            "FOLLOWS",
-            shard.current_epoch("reddit-home").await.unwrap(),
+        .unwrap();
+    assert_eq!(
+        created,
+        QueryOutput::Mutation(QueryMutationResult {
+            created_edges: 2,
+            created_relationships: 2,
+            updated_vertices: 4,
+            ..QueryMutationResult::default()
+        })
+    );
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "read"),
+            "MATCH (u:User)-[:FOLLOWS]->(v) RETURN u.id, u.name, v.id",
         )
         .await
         .unwrap()
-        .is_empty());
+        .rows;
+    assert_eq!(
+        rows[0].values,
+        vec![
+            QueryValue::VertexId(1),
+            QueryValue::Property(VertexPropertyValue::String("alice".into())),
+            QueryValue::VertexId(2),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -2696,6 +3321,66 @@ async fn concurrent_duplicate_edge_writes_converge_to_one_record() {
     );
 }
 
+/// Bulk import gives every endpoint a vertex record in one batched pass (the
+/// cursor path, past 8 endpoints) and leaves an existing vertex's metadata as
+/// it was: marking the batch once must write what marking each edge did.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn bulk_import_gives_endpoints_records_and_keeps_existing_vertices() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/bulk-endpoints", object_store).await;
+    let cell = "reddit-home";
+    shard
+        .set_vertex_metadata(
+            cell,
+            3,
+            VertexMetadata::default()
+                .with_label("Person")
+                .with_property("id", VertexPropertyValue::Integer(3))
+                .with_property("name", VertexPropertyValue::String("kept".to_string())),
+        )
+        .await
+        .unwrap();
+    // 20 edges over 21 distinct endpoints, vertex 3 among them.
+    let edges = (0..20_u64)
+        .map(|i| (i % 4 + 1, 100 + i))
+        .collect::<Vec<_>>();
+    shard
+        .bulk_import_edges(cell, "R", edges.clone(), "bulk")
+        .await
+        .unwrap();
+    let rows = |q: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "q"), q)
+                .await
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        rows("MATCH (n) RETURN count(n) AS n").await,
+        vec![vec![QueryValue::Count(24)]]
+    );
+    assert_eq!(
+        rows("MATCH (n:Person {name: 'kept'}) RETURN n.id").await,
+        vec![vec![QueryValue::VertexId(3)]],
+        "an existing vertex keeps its metadata"
+    );
+    assert_eq!(
+        rows("MATCH (u {id: 3})-[:R]->(v) RETURN count(*) AS n").await,
+        vec![vec![QueryValue::Count(5)]]
+    );
+    assert_eq!(
+        rows("MATCH (u)-[:R]->(v {id: 119}) RETURN u.id").await,
+        vec![vec![QueryValue::VertexId(4)]]
+    );
+}
+
 #[tokio::test]
 async fn bulk_import_edges_writes_normal_indexes_and_idempotency() {
     let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -3003,6 +3688,156 @@ async fn segmented_adjacency_delete_then_reinsert_clears_the_old_tombstone() {
         vec![2]
     );
     assert_eq!(shard.out_degree(cell_id, edge_type, 1).await.unwrap(), 1);
+}
+
+/// Deletes racing segment compaction and appends never resurrect an edge:
+/// a tombstone's epoch must order it against every segment compacted around
+/// it (`segment_edge_visible`), which is what pinning each commit to its
+/// snapshot + 1 guarantees. Rounds of 100 deletes, 60 appends and repeated
+/// compactions run concurrently; the deleted edges stay gone and the
+/// neighbour list and degree are exact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deletes_racing_compaction_never_resurrect_an_edge() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = Arc::new(
+        GraphShard::open_standalone_writer_with_options(
+            "graph/delete-vs-compaction",
+            object_store,
+            GraphOpenOptions {
+                index_policy: GraphIndexPolicy::OutboundOnly,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    let cell = "reddit-home";
+    let edge_type = "USER_SUBSCRIBED_TO_SUBREDDIT";
+    let raced = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for round in 0..3_u64 {
+        let src = 1 + round;
+        shard
+            .bulk_append_out_adjacency_segment_trusted(
+                cell,
+                edge_type,
+                src,
+                1..=200,
+                &format!("seed-{round}"),
+            )
+            .await
+            .unwrap();
+        let deletes = tokio::spawn({
+            let shard = Arc::clone(&shard);
+            async move {
+                for dst in 1..=100 {
+                    let deleted = shard
+                        .delete_edge(typed_mutation(
+                            cell,
+                            edge_type,
+                            src,
+                            dst,
+                            &format!("del-{round}-{dst}"),
+                        ))
+                        .await
+                        .unwrap();
+                    assert!(deleted.deleted, "edge {src}->{dst} was present to delete");
+                    // Bursts of five, so compactions land between them.
+                    if dst % 5 == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+                    }
+                }
+            }
+        });
+        let appends = tokio::spawn({
+            let shard = Arc::clone(&shard);
+            async move {
+                for batch in 0..6_u64 {
+                    let first = 201 + batch * 10;
+                    shard
+                        .bulk_append_out_adjacency_segment_trusted(
+                            cell,
+                            edge_type,
+                            src,
+                            first..first + 10,
+                            &format!("add-{round}-{batch}"),
+                        )
+                        .await
+                        .unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
+        });
+        let compactions = tokio::spawn({
+            let shard = Arc::clone(&shard);
+            let raced = Arc::clone(&raced);
+            async move {
+                for pass in 0..60 {
+                    let through = shard.current_epoch(cell).await.unwrap();
+                    // Compaction folds segments into the artifact built at
+                    // its epoch; a build overtaken by the racing writes is
+                    // skipped, and the next pass builds again.
+                    match shard.build_matrix_tiles(cell, edge_type, through, 4).await {
+                        Ok(_) => {}
+                        Err(
+                            GraphError::SnapshotChanged { .. } | GraphError::SnapshotExpired { .. },
+                        ) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                            continue;
+                        }
+                        Err(other) => panic!("build at {through}: {other:?}"),
+                    }
+                    shard
+                        .compact_out_adjacency_segments(
+                            cell,
+                            edge_type,
+                            src,
+                            through,
+                            &format!("compact-{round}-{pass}"),
+                        )
+                        .await
+                        .unwrap();
+                    raced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        deletes.await.unwrap();
+        appends.await.unwrap();
+        compactions.await.unwrap();
+        // And once more after everything, over the final state.
+        let through = shard.current_epoch(cell).await.unwrap();
+        shard
+            .build_matrix_tiles(cell, edge_type, through, 4)
+            .await
+            .unwrap();
+        shard
+            .compact_out_adjacency_segments(
+                cell,
+                edge_type,
+                src,
+                through,
+                &format!("compact-{round}-final"),
+            )
+            .await
+            .unwrap();
+        let mut neighbors = shard.out_neighbors(cell, edge_type, src).await.unwrap();
+        neighbors.sort_unstable();
+        let expected: Vec<VertexId> = (101..=260).collect();
+        assert_eq!(
+            neighbors, expected,
+            "round {round}: deleted edges stay gone"
+        );
+        assert_eq!(shard.out_degree(cell, edge_type, src).await.unwrap(), 160);
+        for dst in [1, 50, 100] {
+            assert!(
+                !shard.edge_exists(cell, edge_type, src, dst).await.unwrap(),
+                "{src}->{dst}"
+            );
+        }
+    }
+    let raced = raced.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(raced > 0, "compactions ran during the races");
+    eprintln!("compactions during the races: {raced}");
 }
 
 #[tokio::test]
@@ -3803,6 +4638,47 @@ async fn reopened_reader_sees_data_from_object_store() {
     );
 }
 
+/// On a store without conditional writes (local disk) a crashed writer's
+/// expired lease is taken over by overwrite: the data is protected by
+/// SlateDB's fencing, not the lease
+/// (`second_writer_open_fences_first_writer_on_local_disk`). Refused, a node
+/// on local disk never wrote again after a kill -9. The holder that came back
+/// is then refused while the new lease is valid.
+#[tokio::test]
+async fn an_expired_lease_on_local_disk_is_taken_over() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let object_store: Arc<dyn ObjectStore> =
+        Arc::new(LocalFileSystem::new_with_prefix(tempdir.path()).unwrap());
+    let lease = |holder: &str, duration_ms: u64| {
+        crate::ObjectStoreWriterLeaseDirectory::with_duration_and_holder(
+            "leases",
+            Arc::clone(&object_store),
+            std::time::Duration::from_millis(duration_ms),
+            holder,
+        )
+    };
+    let scope = GraphScope::default();
+    let crashed = lease("crashed", 1_000);
+    let first = crashed
+        .acquire_or_renew(&scope, "cell-0", "node-0")
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(3_500)).await;
+    let taken = lease("restarted", 60_000)
+        .acquire_or_renew(&scope, "cell-0", "node-0")
+        .await
+        .expect("an expired lease is taken over on local disk");
+    assert!(
+        taken > first,
+        "a takeover is a new generation: {first} -> {taken}"
+    );
+    let back = crashed
+        .acquire_or_renew(&scope, "cell-0", "node-1")
+        .await
+        .unwrap_err();
+    assert!(matches!(back, GraphError::NotCellWriter { .. }), "{back:?}");
+}
+
 #[tokio::test]
 async fn local_object_store_reopen_reads_from_remote_ground_truth() {
     let tempdir = tempfile::tempdir().unwrap();
@@ -3851,6 +4727,41 @@ async fn second_writer_open_fences_first_writer_instance() {
         err,
         GraphError::Slate(ref slate_err) if matches!(slate_err.kind(), ErrorKind::Closed(_))
     ));
+    second.close().await.unwrap();
+}
+
+/// Fencing holds on local disk too, which has no conditional writes: a second
+/// writer opening the store fences the first, whose next write is refused
+/// and never lands. This is what makes a lease takeover by overwrite safe there
+/// (`ObjectStoreWriterLeaseDirectory`): the lease only bounds how long a dead
+/// holder blocks; the data is protected by SlateDB's writer epoch.
+#[tokio::test]
+async fn second_writer_open_fences_first_writer_on_local_disk() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let store = || -> Arc<dyn ObjectStore> {
+        Arc::new(LocalFileSystem::new_with_prefix(tempdir.path()).unwrap())
+    };
+    let path = "graph/local-writer-fence";
+    let first = open_test_shard(path, store()).await;
+    first.write_edge(mutation(1, 2, "first-1")).await.unwrap();
+
+    let second = open_test_shard(path, store()).await;
+    second.write_edge(mutation(1, 3, "second-1")).await.unwrap();
+
+    let err = first
+        .write_edge(mutation(1, 4, "first-fenced"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, GraphError::Slate(ref slate_err) if matches!(slate_err.kind(), ErrorKind::Closed(_))),
+        "{err:?}"
+    );
+    let mut neighbors = second
+        .out_neighbors("reddit-home", "USER_SUBSCRIBED_TO_SUBREDDIT", 1)
+        .await
+        .unwrap();
+    neighbors.sort_unstable();
+    assert_eq!(neighbors, vec![2, 3], "the fenced write never landed");
     second.close().await.unwrap();
 }
 
@@ -5420,6 +6331,7 @@ async fn execute_query_plan_revalidates_public_plans() {
         Err(GraphError::UnsupportedQuery { .. })
     ));
 
+    // Any non-empty name is a valid edge type (keys escape it); an empty one is not.
     let invalid_edge_type_plan = QueryPlan {
         cell_id: "reddit-home".to_string(),
         idempotency_key: "query-public-invalid-edge-type".to_string(),
@@ -5427,12 +6339,12 @@ async fn execute_query_plan_revalidates_public_plans() {
         result_window: QueryWindow::default(),
         max_runtime_ms: None,
         logical: LogicalQueryPlan::MatchOut {
-            edge_type: "BAD/TYPE".to_string(),
+            edge_type: String::new(),
             src: 1,
             return_count: false,
         },
         physical: PhysicalQueryPlan::OutNeighbors {
-            edge_type: "BAD/TYPE".to_string(),
+            edge_type: String::new(),
             src: 1,
         },
     };
@@ -6102,6 +7014,8 @@ async fn tcp_query_transport_blank_bearer_token_fails_closed() {
     )
     .await
     .unwrap();
+    // A blank token is refused by the client before it sends anything (it
+    // used to be dropped, and the request went out anonymous).
     let err = TcpQueryCellClient::new(server.local_addr())
         .with_bearer_token("   ")
         .execute_cypher_rows(
@@ -6110,7 +7024,19 @@ async fn tcp_query_transport_blank_bearer_token_fails_closed() {
         )
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("unauthorized"));
+    assert!(
+        err.to_string().contains("bearer token cannot be empty"),
+        "{err}"
+    );
+    // And the server still refuses a request that carries no token.
+    let err = TcpQueryCellClient::new(server.local_addr())
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "query-transport-blank-deny-anonymous"),
+            "MATCH (u {id: 1}) RETURN u.id",
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("unauthorized"), "{err}");
     assert!(server.metrics().auth_failures >= 1);
     server.stop().await.unwrap();
 }
@@ -6951,11 +7877,22 @@ async fn tcp_query_transport_applies_server_backpressure_under_load() {
             )
             .await
     });
-    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    client
-        .cancel_query("query-transport-cancel-active")
-        .await
-        .unwrap();
+    // The query runs 50 ms once the server has it; under load it may not
+    // have reached the server after a fixed sleep (final27 failed so), so
+    // the cancel is retried until the server knows the query.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match client.cancel_query("query-transport-cancel-active").await {
+            Ok(()) => break,
+            Err(error)
+                if error.to_string().contains("no active query")
+                    && std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            Err(error) => panic!("cancel failed: {error}"),
+        }
+    }
     let cancelled = active.await.unwrap().unwrap_err();
     assert!(cancelled.to_string().contains("query_transport_cancelled"));
 
@@ -8083,6 +9020,7 @@ async fn relationship_merge_batch_preserves_identity_and_updates_at_scale() {
             "relationship-merge-batch-insert",
             ("Entity", "Chunk"),
             None,
+            false,
         )
         .await
         .unwrap();
@@ -8097,6 +9035,7 @@ async fn relationship_merge_batch_preserves_identity_and_updates_at_scale() {
             "relationship-merge-batch-unchanged",
             ("Entity", "Chunk"),
             None,
+            false,
         )
         .await
         .unwrap();
@@ -8112,6 +9051,7 @@ async fn relationship_merge_batch_preserves_identity_and_updates_at_scale() {
             "relationship-merge-batch-update",
             ("Entity", "Chunk"),
             None,
+            false,
         )
         .await
         .unwrap();
@@ -8962,7 +9902,7 @@ async fn delete_vertex_requires_detach_and_detach_cascades_incident_edges() {
         GraphError::UnsupportedQuery {
             dialect: "Graph",
             feature
-        } if feature.contains("requires DETACH")
+        } if feature.contains("still has relationships")
     ));
     assert!(shard
         .read_remote(&keys::vertex("reddit-home", 1))
@@ -9019,12 +9959,19 @@ async fn delete_vertex_requires_detach_and_detach_cascades_incident_edges() {
         .unwrap();
     assert_eq!(retry, deleted);
 
-    let tombstone_only = shard
-        .delete_vertex("reddit-home", 4, "vertex-delete-tombstone-only")
+    // A vertex left with no relationships and nothing on it is still a node,
+    // and a DELETE removes it.
+    let bare = shard
+        .delete_vertex("reddit-home", 4, "vertex-delete-bare")
         .await
         .unwrap();
-    assert!(!tombstone_only.vertex_deleted);
-    assert_eq!(tombstone_only.incident_edges_deleted, 0);
+    assert!(bare.vertex_deleted);
+    assert_eq!(bare.incident_edges_deleted, 0);
+    assert!(shard
+        .read_remote(&keys::vertex("reddit-home", 4))
+        .await
+        .unwrap()
+        .is_none());
     shard.close().await.unwrap();
 }
 
@@ -9453,7 +10400,9 @@ async fn cypher_create_set_and_delete_target_individual_relationships() {
     let second = shard
         .execute_cypher(
             QueryContext::new("reddit-home", "cypher-multi-create-2"),
-            "CREATE (u {id: 1})-[r:FOLLOWS {rank: 9}]->(v {id: 2})",
+            // A second relationship between the same nodes: they are matched
+            // (a CREATE of `{id: 1}` would be a new node, as in Neo4j).
+            "MATCH (u {id: 1}), (v {id: 2}) CREATE (u)-[r:FOLLOWS {rank: 9}]->(v)",
         )
         .await
         .unwrap();
@@ -10085,8 +11034,9 @@ async fn cypher_create_labels_properties_are_atomic_and_idempotent() {
     let metadata_merge = shard
         .execute_cypher(
             QueryContext::new("reddit-home", "cypher-create-metadata-merge"),
-            "CREATE (u:Moderator {id: 10})-[:FOLLOWS]->\
-             (v:User {id: 20, active: true})",
+            "MERGE (u {id: 10}) SET u:Moderator \
+             MERGE (v {id: 20}) SET v:User, v.active = true \
+             CREATE (u)-[:FOLLOWS]->(v)",
         )
         .await
         .unwrap();
@@ -11277,7 +12227,7 @@ async fn cypher_detach_delete_node_cascades_edges_and_metadata() {
     shard
         .execute_cypher(
             QueryContext::new("reddit-home", "cypher-detach-delete-seed-2"),
-            "MERGE (v:User {id: 3})-[:LIKES]->(u:User {id: 1})",
+            "MERGE (v:User {id: 3}) MERGE (u:User {id: 1}) MERGE (v)-[:LIKES]->(u)",
         )
         .await
         .unwrap();
@@ -11314,6 +12264,1649 @@ async fn cypher_detach_delete_node_cascades_edges_and_metadata() {
         .await
         .unwrap();
     assert!(rows.rows.is_empty());
+}
+
+/// WHERE is three-valued: comparing with a missing or incomparable value is
+/// null, `NOT null` is null, and only true keeps a row. Missing used to read as
+/// false, so `NOT` turned it into true, and an ordered comparison across types
+/// failed the whole query. Expected rows are Neo4j 5.26's answers.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn where_is_three_valued_and_incomparable_values_are_null() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-three-valued-where", object_store).await;
+    for (index, statement) in [
+        "CREATE (a:L {id: 1, name: 'a', x: 1})-[:T]->(b:L {id: 2, name: 'b', x: 2.5})",
+        "CREATE (a:L {id: 3, name: 'c'})-[:T]->(b:L {id: 4, name: 'd', x: -3})",
+        "CREATE (a:L {id: 5, name: 'e', x: 'str'})-[:T]->(b:L {id: 6, name: 'f', x: 1.0})",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("three-valued-seed-{index}")),
+                statement,
+            )
+            .await
+            .unwrap();
+    }
+
+    for (predicate, expected) in [
+        ("NOT n.x = 1", vec![2, 4, 5]),
+        ("NOT (n.x <> 1)", vec![1, 6]),
+        ("NOT n.x STARTS WITH 's'", vec![]),
+        ("n.x > 1", vec![2]),
+        ("n.x >= -3 AND n.x < 3", vec![1, 2, 4, 6]),
+        ("NOT (n.x > 1)", vec![1, 4, 6]),
+        ("n.x > 1 OR n.name = 'e'", vec![2, 5]),
+        ("n.x > 1 AND n.name = 'e'", vec![]),
+        ("n.x = 1 OR n.name = 'c'", vec![1, 3, 6]),
+    ] {
+        let rows = shard
+            .execute_cypher_rows(
+                QueryContext::new("reddit-home", "three-valued-read"),
+                &format!("MATCH (n:L) WHERE {predicate} RETURN n.id AS id ORDER BY id"),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{predicate}: {err}"));
+        let expected = QueryResultSet::new(
+            vec![QueryColumn::new("id")],
+            expected
+                .into_iter()
+                .map(|id| QueryRow::new(vec![QueryValue::VertexId(id)]))
+                .collect(),
+        );
+        assert_eq!(rows, expected, "{predicate}");
+    }
+}
+
+/// The writes applications and LLM ingestion emit: a lone node by CREATE or
+/// MERGE, and MERGE followed by SET — upserts by id, one commit each, and a
+/// repeat changes nothing.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn single_node_writes_and_merge_then_set_are_upserts() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-single-node-writes", object_store).await;
+    let write = |key: &'static str, query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(QueryContext::new("reddit-home", key), query)
+                .await
+        }
+    };
+    let read = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "single-node-read"), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+        }
+    };
+    let string = |value: &str| QueryValue::Property(VertexPropertyValue::String(value.to_string()));
+
+    write("single-create", "CREATE (n:Person {id: 7, name: 'Tom'})")
+        .await
+        .unwrap();
+    assert_eq!(
+        read("MATCH (n:Person {id: 7}) RETURN n.name AS name").await,
+        vec![QueryRow::new(vec![string("Tom")])]
+    );
+
+    write("single-merge", "MERGE (n:Entity {id: 8})")
+        .await
+        .unwrap();
+    write(
+        "merge-set",
+        "MERGE (n:Entity {id: 8}) SET n.name = 'x', n:Extra",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read("MATCH (n:Extra) RETURN n.id AS id, n.name AS name").await,
+        vec![QueryRow::new(vec![QueryValue::VertexId(8), string("x")])]
+    );
+    let again = write(
+        "merge-set-again",
+        "MERGE (n:Entity {id: 8}) SET n.name = 'x', n:Extra",
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&again, QueryOutput::Mutation(result) if result.updated_vertices == 0),
+        "{again:?}"
+    );
+
+    write(
+        "edge-merge-set",
+        "MERGE (a:P {id: 1})-[r:K]->(b:P {id: 2}) SET r.w = 3, a.name = 'a'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read("MATCH (a:P {id: 1})-[r:K]->(b) RETURN r.w AS w, a.name AS name, b.id AS b").await,
+        vec![QueryRow::new(vec![
+            QueryValue::Property(VertexPropertyValue::Integer(3)),
+            string("a"),
+            QueryValue::VertexId(2),
+        ])]
+    );
+
+    write("two-nodes", "CREATE (a:Q {id: 20}), (b:Q {id: 21})")
+        .await
+        .unwrap();
+    assert_eq!(
+        read("MATCH (n:Q) RETURN count(*) AS c").await,
+        vec![QueryRow::new(vec![QueryValue::Count(2)])]
+    );
+
+    // A node without an id is created (general CREATE), not refused.
+    write("no-id", "CREATE (n:Person {name: 'no id'})")
+        .await
+        .unwrap();
+    assert_eq!(
+        read("MATCH (n:Person {name: 'no id'}) RETURN n.name AS name").await,
+        vec![QueryRow::new(vec![string("no id")])]
+    );
+
+    // An undefined variable is a SyntaxError, as in Neo4j.
+    assert!(matches!(
+        write("refused", "MERGE (n:E {id: 9}) SET m.x = 1").await,
+        Err(GraphError::QueryParse { .. })
+    ));
+    // A MERGE followed by REMOVE runs, as in Neo4j: the node is merged, then
+    // loses the label (as `MERGE … WITH n REMOVE n:E`).
+    write("merge-remove", "MERGE (n:E {id: 9}) REMOVE n:E")
+        .await
+        .unwrap();
+    assert_eq!(
+        read("MATCH (n:E {id: 9}) RETURN count(n) AS c").await,
+        vec![QueryRow::new(vec![QueryValue::Count(0)])]
+    );
+}
+
+/// `RETURN n` and `RETURN r` return the node or relationship itself — labels,
+/// type, properties — which is how most Cypher reads end; `collect(n)` and
+/// `DISTINCT n` work on them by identity.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn whole_nodes_and_relationships_are_returned_as_values() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-entity-values", object_store).await;
+    for (index, statement) in [
+        "MERGE (a {id: 1}) SET a:Person, a.name = 'a' MERGE (b {id: 2}) SET b:Person, b.name = 'b' CREATE (a)-[:KNOWS {since: 2020}]->(b)",
+        "MERGE (a {id: 1}) MERGE (c {id: 3}) SET c:Person:Admin, c.name = 'c' CREATE (a)-[:KNOWS]->(c)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("entity-seed-{index}")),
+                statement,
+            )
+            .await
+            .unwrap();
+    }
+    let rows = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "entity-read"), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+        }
+    };
+    let string = |value: &str| VertexPropertyValue::String(value.to_string());
+
+    let nodes = rows("MATCH (a {id: 1})-[:KNOWS]->(m) RETURN m ORDER BY m.id").await;
+    assert_eq!(nodes.columns, vec![QueryColumn::new("m")]);
+    assert_eq!(
+        nodes.rows[1].values,
+        vec![QueryValue::Node(Box::new(QueryPathNode {
+            id: 3,
+            labels: vec!["Admin".to_string(), "Person".to_string()],
+            properties: BTreeMap::from([
+                ("id".to_string(), VertexPropertyValue::Integer(3)),
+                ("name".to_string(), string("c")),
+            ]),
+        }))]
+    );
+
+    let relationship = rows("MATCH (a {id: 1})-[r:KNOWS]->(b {id: 2}) RETURN r").await;
+    let [QueryValue::Relationship(relationship)] = relationship.rows[0].values.as_slice() else {
+        panic!("{relationship:?}");
+    };
+    assert_eq!(
+        (
+            relationship.edge_type.as_str(),
+            relationship.src,
+            relationship.dst
+        ),
+        ("KNOWS", 1, 2)
+    );
+    assert_eq!(
+        relationship.properties.get("since"),
+        Some(&VertexPropertyValue::Integer(2020))
+    );
+
+    let collected =
+        rows("MATCH (a {id: 1})-[:KNOWS]->(m) RETURN a.id AS a, collect(m) AS ms").await;
+    assert!(
+        matches!(&collected.rows[0].values[1], QueryValue::List(nodes) if nodes.len() == 2
+            && nodes.iter().all(|node| matches!(node, QueryValue::Node(_)))),
+        "{collected:?}"
+    );
+    assert_eq!(
+        rows("MATCH (a {id: 1})-[:KNOWS]->(m) MATCH (n {id: 1}) RETURN DISTINCT n")
+            .await
+            .rows
+            .len(),
+        1
+    );
+    let optional =
+        rows("MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(m) RETURN p.id AS p, m ORDER BY p")
+            .await;
+    assert_eq!(optional.rows.last().unwrap().values[1], QueryValue::Null);
+}
+
+/// `WITH` projects: it aggregates, renames, filters, orders and limits, and
+/// what it passes on is all that is in scope after it. Expected rows are
+/// Neo4j 5.26's for the same graph and queries.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn with_projects_aggregates_filters_orders_and_limits() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-with-stages", object_store).await;
+    for (index, statement) in [
+        "MERGE (a {id: 1}) SET a:Person, a.name = 'a', a.age = 30 MERGE (b {id: 2}) SET b:Person, b.name = 'b', b.age = 40 CREATE (a)-[:KNOWS {since: 2020}]->(b)",
+        "MERGE (a {id: 1}) MERGE (c {id: 3}) SET c:Person, c.name = 'c', c.age = 50 CREATE (a)-[:KNOWS {since: 2021}]->(c)",
+        "MERGE (b {id: 2}) MERGE (c {id: 3}) CREATE (b)-[:KNOWS {since: 2019}]->(c)",
+        "MERGE (d {id: 4}) SET d:Person, d.name = 'd', d.age = 30 MERGE (c {id: 3}) CREATE (d)-[:KNOWS {since: 2022}]->(c)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("with-seed-{index}")),
+                statement,
+            )
+            .await
+            .unwrap();
+    }
+    let read = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "with-read"), query)
+                .await
+                .map(|rows| {
+                    rows.rows
+                        .into_iter()
+                        .map(|row| row.values)
+                        .collect::<Vec<_>>()
+                })
+        }
+    };
+    let rows = |query: &'static str| async move {
+        read(query)
+            .await
+            .unwrap_or_else(|err| panic!("{query}: {err}"))
+    };
+    let s = |value: &str| QueryValue::Property(VertexPropertyValue::String(value.to_string()));
+    let n = |value: u64| QueryValue::Property(VertexPropertyValue::Integer(value));
+    let c = QueryValue::Count;
+
+    assert_eq!(
+        rows("MATCH (p:Person)-[:KNOWS]->(m) WITH p, count(m) AS c WHERE c > 1 RETURN p.name AS name, c").await,
+        vec![vec![s("a"), c(2)]]
+    );
+    assert_eq!(
+        rows("MATCH (p:Person)-[:KNOWS]->(m) WITH m, count(p) AS fans ORDER BY fans DESC LIMIT 1 RETURN m.name AS name, fans").await,
+        vec![vec![s("c"), c(3)]]
+    );
+    assert_eq!(
+        rows("MATCH (p:Person) WITH p.age AS age, count(*) AS n ORDER BY age RETURN age, n").await,
+        vec![vec![n(30), c(2)], vec![n(40), c(1)], vec![n(50), c(1)]]
+    );
+    assert_eq!(
+        rows("MATCH (p:Person)-[:KNOWS]->(m)<-[:KNOWS]-(q) WITH DISTINCT m RETURN count(m) AS c")
+            .await,
+        vec![vec![c(1)]]
+    );
+    assert_eq!(
+        rows("MATCH (p:Person) WITH p ORDER BY p.age DESC LIMIT 2 WHERE p.age < 50 RETURN p.name AS name").await,
+        vec![vec![s("b")]],
+        "WHERE filters after ORDER BY and LIMIT"
+    );
+    assert_eq!(
+        rows("MATCH (p:Person)-[:KNOWS]->(m) WITH p, avg(m.age) AS avgAge RETURN p.name AS name ORDER BY avgAge DESC, name").await,
+        vec![vec![s("b")], vec![s("d")], vec![s("a")]]
+    );
+    assert_eq!(
+        rows("MATCH (p:Person)-[r:KNOWS]->(m) WITH r ORDER BY r.since LIMIT 1 RETURN r.since AS since").await,
+        vec![vec![n(2019)]]
+    );
+    assert_eq!(
+        rows("MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(m) WITH p AS person, m AS friend RETURN person.name AS name, friend.name AS f ORDER BY name, f").await,
+        vec![
+            vec![s("a"), s("b")],
+            vec![s("a"), s("c")],
+            vec![s("b"), s("c")],
+            vec![s("c"), QueryValue::Null],
+            vec![s("d"), s("c")],
+        ]
+    );
+    assert_eq!(
+        rows("MATCH (p:Person) WITH p.age AS age, count(*) AS n WITH max(n) AS top RETURN top")
+            .await,
+        vec![vec![c(2)]]
+    );
+    assert_eq!(
+        rows("MATCH (p:Person) WITH p ORDER BY p.name DESC RETURN collect(p.name) AS names").await,
+        vec![vec![QueryValue::List(vec![s("d"), s("c"), s("b"), s("a")])]],
+        "a WITH's order carries into the next clause"
+    );
+    assert_eq!(
+        rows("MATCH (p:Person) WITH p ORDER BY p.id SKIP 1 LIMIT 2 RETURN p.id AS id").await,
+        vec![vec![QueryValue::VertexId(2)], vec![QueryValue::VertexId(3)]]
+    );
+    assert_eq!(
+        rows("MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(m) WITH p, count(m) AS c RETURN c, count(p) AS people ORDER BY c").await,
+        vec![vec![c(0), c(1)], vec![c(1), c(2)], vec![c(2), c(1)]]
+    );
+    // Ordering by a property of a grouping key, projected whole or not.
+    for query in [
+        "MATCH (p:Person)-[:KNOWS]->(m) WITH m, count(p) AS fans ORDER BY fans DESC, m.name RETURN m.name AS name, fans",
+        "MATCH (p:Person)-[:KNOWS]->(m) RETURN m.name AS name, count(p) AS fans ORDER BY m.name DESC",
+    ] {
+        assert_eq!(
+            rows(query).await,
+            vec![vec![s("c"), c(3)], vec![s("b"), c(1)]],
+            "{query}"
+        );
+    }
+    assert_eq!(
+        rows("MATCH (p:Person)-[:KNOWS]->(m) WITH DISTINCT m ORDER BY m.name DESC RETURN m.name AS name").await,
+        vec![vec![s("c")], vec![s("b")]]
+    );
+
+    // MATCH after a projecting WITH starts from the rows it passes on.
+    assert_eq!(
+        rows("MATCH (p:Person) WITH p ORDER BY p.age DESC LIMIT 1 MATCH (q:Person)-[:KNOWS]->(p) RETURN q.name AS name ORDER BY name").await,
+        vec![vec![s("a")], vec![s("b")], vec![s("d")]]
+    );
+    assert_eq!(
+        rows("MATCH (z:Person {name: 'b'}) WITH z.age AS age MATCH (p:Person) WHERE p.age < age RETURN p.name AS name ORDER BY name").await,
+        vec![vec![s("a")], vec![s("d")]]
+    );
+    assert_eq!(
+        rows("MATCH (p:Person)-[:KNOWS]->(m) WITH m, count(p) AS fans WHERE fans > 1 OPTIONAL MATCH (m)<-[:KNOWS]-(x:Person {age: 30}) RETURN m.name AS m, fans, count(x) AS young").await,
+        vec![vec![s("c"), c(3), c(2)]]
+    );
+    assert_eq!(
+        rows("MATCH (p:Person {name: 'a'}) WITH p AS who MATCH (who)-[:KNOWS]->(m) RETURN m.name AS name ORDER BY name").await,
+        vec![vec![s("b")], vec![s("c")]]
+    );
+    assert_eq!(
+        rows("MATCH (p:Person)-[:KNOWS]->(m) WITH m, count(p) AS fans WHERE fans > 1 MATCH (m)-[:KNOWS]->(x) RETURN count(*) AS c").await,
+        vec![vec![c(0)]]
+    );
+
+    for query in [
+        "MATCH (p:Person) WITH p.age RETURN p",
+        "MATCH (p:Person) WITH p.age AS age RETURN age.x",
+    ] {
+        assert!(
+            matches!(read(query).await, Err(GraphError::UnsupportedQuery { .. })),
+            "{query}"
+        );
+    }
+}
+
+/// Scalar functions and arithmetic, in WHERE, RETURN, WITH, ORDER BY and
+/// inside aggregates. Expected values are Neo4j 5.26's for the same graph.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn functions_and_arithmetic_follow_cypher() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-functions", object_store).await;
+    for (index, statement) in [
+        "MERGE (a {id: 1}) SET a:Person, a.name = 'a', a.age = 30 MERGE (b {id: 2}) SET b:Person, b.name = 'b', b.age = 40 CREATE (a)-[:KNOWS {since: 2020}]->(b)",
+        "MERGE (a {id: 1}) MERGE (c {id: 3}) SET c:Person, c.name = 'c', c.age = 50 CREATE (a)-[:KNOWS]->(c)",
+        "MERGE (b {id: 2}) MERGE (c {id: 3}) CREATE (b)-[:KNOWS]->(c)",
+        "MERGE (d {id: 4}) SET d:Person, d.name = 'd', d.age = 30 MERGE (c {id: 3}) CREATE (d)-[:KNOWS]->(c)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("functions-seed-{index}")),
+                statement,
+            )
+            .await
+            .unwrap();
+    }
+    // Numbers as one kind, so 31 is 31 whichever wrapper carries it.
+    fn plain(value: &QueryValue) -> String {
+        match value {
+            QueryValue::Null => "null".to_string(),
+            QueryValue::VertexId(value) | QueryValue::Count(value) => value.to_string(),
+            QueryValue::Float(value) => format!("{:?}", value.0),
+            QueryValue::Bool(value) => value.to_string(),
+            QueryValue::Property(VertexPropertyValue::Integer(value)) => value.to_string(),
+            QueryValue::Property(VertexPropertyValue::SignedInteger(value)) => value.to_string(),
+            QueryValue::Property(VertexPropertyValue::Float(value)) => format!("{:?}", value.0),
+            QueryValue::Property(VertexPropertyValue::Bool(value)) => value.to_string(),
+            QueryValue::Property(VertexPropertyValue::String(value)) => value.clone(),
+            QueryValue::List(values) => {
+                format!(
+                    "[{}]",
+                    values.iter().map(plain).collect::<Vec<_>>().join(",")
+                )
+            }
+            QueryValue::Map(values) => format!(
+                "{{{}}}",
+                values
+                    .iter()
+                    .map(|(key, value)| format!("{key}:{}", plain(value)))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            other => format!("{other:?}"),
+        }
+    }
+    let read = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "functions-read"), query)
+                .await
+                .map(|rows| {
+                    rows.rows
+                        .iter()
+                        .map(|row| row.values.iter().map(plain).collect::<Vec<_>>().join(" "))
+                        .collect::<Vec<_>>()
+                })
+        }
+    };
+    let rows = |query: &'static str| async move {
+        read(query)
+            .await
+            .unwrap_or_else(|err| panic!("{query}: {err}"))
+    };
+
+    for (query, expected) in [
+        ("MATCH (p:Person) WHERE toLower(p.name) = toLower('A') RETURN p.id AS id", vec!["1"]),
+        ("MATCH (p:Person)-[r:KNOWS]->(m) RETURN DISTINCT type(r) AS t", vec!["KNOWS"]),
+        (
+            "MATCH (p:Person) RETURN p.name AS name, p.age + 1 AS next, p.age / 7 AS weeks, p.age * 1.5 AS f ORDER BY name",
+            vec!["a 31 4 45.0", "b 41 5 60.0", "c 51 7 75.0", "d 31 4 45.0"],
+        ),
+        (
+            "MATCH (p:Person) RETURN toUpper(p.name) + '!' AS shout ORDER BY shout",
+            vec!["A!", "B!", "C!", "D!"],
+        ),
+        ("MATCH (p:Person) RETURN p.name AS n ORDER BY p.age % 20, n", vec!["b", "a", "c", "d"]),
+        ("MATCH (p:Person) RETURN sum(toFloat(p.age)) AS s, avg(p.age * 2) AS a", vec!["150.0 75.0"]),
+        (
+            "MATCH (p:Person) WITH p.name AS n, toString(p.age) AS a RETURN n + '-' + a AS tag ORDER BY tag",
+            vec!["a-30", "b-40", "c-50", "d-30"],
+        ),
+        ("MATCH (p:Person) RETURN coalesce(p.missing, p.name) AS c ORDER BY c", vec!["a", "b", "c", "d"]),
+        ("MATCH (p:Person) WHERE p.name CONTAINS toLower('B') RETURN p.id AS id", vec!["2"]),
+        (
+            "MATCH (p:Person {name: 'a'}) RETURN round(2.5) AS r, round(-2.5) AS rn, round(3.14159, 2) AS r2, toInteger('42') AS i, toInteger('4.7') AS i2, toFloat('x') AS bad, substring('hello', 1, 3) AS sub, split('a,b', ',') AS parts, abs(-3) AS ab, sign(-2.5) AS sg, toString(1.0) AS s1, size('héllo') AS sz, left('hello', 2) AS l, right('hello', 2) AS rt, reverse('abc') AS rv, labels(p) AS lb, -7 % 3 AS m, 7 / 2 AS d",
+            vec!["3.0 -2.0 3.14 42 4 null ell [a,b] 3 -1 1.0 5 he lo cba [Person] -1 3"],
+        ),
+        ("MATCH (p:Person)-[r:KNOWS]->(m) RETURN type(r) AS t, count(*) AS c", vec!["KNOWS 4"]),
+        (
+            "MATCH (p:Person {name: 'a'})-[r:KNOWS]->(m {id: 2}) RETURN properties(p) AS props, properties(r) AS rel",
+            vec!["{age:30,id:1,name:a} {since:2020}"],
+        ),
+        (
+            "MATCH (p:Person) WHERE p.age = 30 RETURN DISTINCT properties(p) AS props ORDER BY props",
+            vec!["{age:30,id:1,name:a}", "{age:30,id:4,name:d}"],
+        ),
+    ] {
+        assert_eq!(rows(query).await, expected, "{query}");
+    }
+    // ORDER BY ... LIMIT keeps only the top rows; ties must come out exactly
+    // as a full sort and a cut would leave them.
+    let full = rows("MATCH (p:Person) RETURN p.name AS n, p.age AS a ORDER BY a").await;
+    for (query, skip, limit) in [
+        (
+            "MATCH (p:Person) RETURN p.name AS n, p.age AS a ORDER BY a LIMIT 1",
+            0,
+            1,
+        ),
+        (
+            "MATCH (p:Person) RETURN p.name AS n, p.age AS a ORDER BY a LIMIT 2",
+            0,
+            2,
+        ),
+        (
+            "MATCH (p:Person) RETURN p.name AS n, p.age AS a ORDER BY a SKIP 1 LIMIT 2",
+            1,
+            2,
+        ),
+        (
+            "MATCH (p:Person) RETURN p.name AS n, p.age AS a ORDER BY a LIMIT 0",
+            0,
+            0,
+        ),
+        (
+            "MATCH (p:Person) WITH p ORDER BY p.age LIMIT 2 RETURN p.name AS n, p.age AS a",
+            0,
+            2,
+        ),
+    ] {
+        assert_eq!(
+            rows(query).await,
+            full[skip..skip + limit].to_vec(),
+            "{query}"
+        );
+    }
+
+    for query in [
+        "MATCH (p:Person) RETURN p.age / 0 AS boom",
+        "MATCH (p:Person) RETURN toLower(p.age) AS boom",
+        "MATCH (p:Person) RETURN nosuchfunction(p.age) AS boom",
+    ] {
+        assert!(
+            matches!(read(query).await, Err(GraphError::UnsupportedQuery { .. })),
+            "{query}"
+        );
+    }
+}
+
+/// `*` without a bound, over any types and directions, from a source found
+/// by label. Each reachable vertex comes back once, so expectations are
+/// Neo4j 5.26's `RETURN DISTINCT`. A traversal still going at the node's hop
+/// limit fails rather than return part of the answer.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn unbounded_and_multi_type_variable_length_paths() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-unbounded", object_store).await;
+    let mut statements = vec![
+        "MERGE (a {id: 1}) SET a:Start MERGE (b {id: 2}) SET b:N CREATE (a)-[:T]->(b)".to_string(),
+        "MERGE (a {id: 2}) MERGE (b {id: 3}) SET b:N CREATE (a)-[:T]->(b)".to_string(),
+        "MERGE (a {id: 3}) MERGE (b {id: 4}) SET b:N CREATE (a)-[:U]->(b)".to_string(),
+        "MERGE (a {id: 20}) SET a:N MERGE (b {id: 21}) SET b:N CREATE (a)-[:C]->(b)".to_string(),
+        "MERGE (a {id: 21}) MERGE (b {id: 20}) CREATE (a)-[:C]->(b)".to_string(),
+    ];
+    // A 20-hop chain, longer than the default 16-hop traversal limit.
+    statements.extend((40..60).map(|id| {
+        format!(
+            "MERGE (a {{id: {id}}}) SET a:L MERGE (b {{id: {}}}) SET b:L CREATE (a)-[:L]->(b)",
+            id + 1
+        )
+    }));
+    for (index, statement) in statements.iter().enumerate() {
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("unbounded-seed-{index}")),
+                statement,
+            )
+            .await
+            .unwrap();
+    }
+    let read = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "unbounded-read"), query)
+                .await
+        }
+    };
+    let ids = |query: &'static str| async move {
+        read(query)
+            .await
+            .unwrap_or_else(|err| panic!("{query}: {err}"))
+            .rows
+            .into_iter()
+            .map(|row| match row.values.as_slice() {
+                [QueryValue::VertexId(id)] => *id,
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    for (query, expected) in [
+        (
+            "MATCH (a {id: 1})-[:T*]->(b) RETURN DISTINCT b.id AS id ORDER BY id",
+            vec![2, 3],
+        ),
+        (
+            "MATCH (a {id: 1})-[*]->(b) RETURN DISTINCT b.id AS id ORDER BY id",
+            vec![2, 3, 4],
+        ),
+        (
+            "MATCH (a:Start)-[*]->(b) RETURN DISTINCT b.id AS id ORDER BY id",
+            vec![2, 3, 4],
+        ),
+        (
+            "MATCH (a {id: 20})-[:C*]->(b) RETURN DISTINCT b.id AS id ORDER BY id",
+            vec![20, 21],
+        ),
+        (
+            "MATCH (a {id: 4})-[*]-(b) RETURN DISTINCT b.id AS id ORDER BY id",
+            vec![1, 2, 3],
+        ),
+        (
+            "MATCH (a {id: 1})-[:T|U*2..]->(b) RETURN DISTINCT b.id AS id ORDER BY id",
+            vec![3, 4],
+        ),
+        (
+            "MATCH (a {id: 1})-[:T|U*1..2]->(b) RETURN DISTINCT b.id AS id ORDER BY id",
+            vec![2, 3],
+        ),
+        (
+            "MATCH (a {id: 20})-[*0..]->(b) RETURN DISTINCT b.id AS id ORDER BY id",
+            vec![20, 21],
+        ),
+        // Two relationships make a cycle, so the source is on a path back to itself.
+        (
+            "MATCH (a {id: 20})-[*]-(b) RETURN DISTINCT b.id AS id ORDER BY id",
+            vec![20, 21],
+        ),
+        (
+            "MATCH (a {id: 2})-[*1..2]-(b) RETURN DISTINCT b.id AS id ORDER BY id",
+            vec![1, 3, 4],
+        ),
+    ] {
+        assert_eq!(ids(query).await, expected, "{query}");
+    }
+    // A named variable-length path matches what the unnamed pattern does,
+    // one row per trail, not a plain pattern stripped of its name.
+    assert_eq!(
+        ids("MATCH p = (a {id: 1})-[*]->(b) RETURN b.id AS id ORDER BY id").await,
+        ids("MATCH (a {id: 1})-[r*]->(b) RETURN b.id AS id ORDER BY id").await,
+    );
+    // A shortest path keeps its selection, named or not.
+    for query in [
+        "MATCH (a {id: 1}), (b {id: 3}) MATCH shortestPath((a)-[*]-(b)) RETURN b.id AS id",
+        "MATCH p = shortestPath((a {id: 1})-[*]-(b {id: 3})) RETURN b.id AS id",
+    ] {
+        assert_eq!(ids(query).await, vec![3], "{query}");
+    }
+    // Many sources run as one traversal; each source's answer must be what
+    // its own query gives.
+    let pairs = |query: String| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "unbounded-pairs"), &query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+                .into_iter()
+                .map(|row| match row.values.as_slice() {
+                    [QueryValue::VertexId(a), QueryValue::VertexId(b)] => (*a, *b),
+                    other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    for relationship in [
+        "-[:T*1..2]->",
+        "-[*]->",
+        "-[:T|U*2..]->",
+        "-[*]-",
+        "-[:C*0..2]-",
+        "-[:T|C*1..3]-",
+    ] {
+        let mut together = pairs(format!(
+            "MATCH (a:N){relationship}(b) RETURN a.id AS a, b.id AS b"
+        ))
+        .await;
+        let mut separately = Vec::new();
+        for id in [2, 3, 4, 20, 21] {
+            separately.extend(
+                pairs(format!(
+                    "MATCH (a {{id: {id}}}){relationship}(b) RETURN a.id AS a, b.id AS b"
+                ))
+                .await,
+            );
+        }
+        together.sort_unstable();
+        separately.sort_unstable();
+        assert_eq!(together, separately, "{relationship}");
+    }
+
+    // A 20-hop chain: deeper than explicit ranges may go (16), well within
+    // the unbounded level cap, so it is answered in full.
+    assert_eq!(
+        read("MATCH (a {id: 40})-[:L*]->(b) RETURN count(*) AS c")
+            .await
+            .unwrap()
+            .rows,
+        vec![QueryRow::new(vec![QueryValue::Count(20)])]
+    );
+    assert!(matches!(
+        read("MATCH (a {id: 40})-[:L*1..20]->(b) RETURN count(*) AS c").await,
+        Err(GraphError::AdmissionRejected { .. })
+    ));
+    assert_eq!(
+        ids("MATCH (a {id: 50})-[:L*]->(b) RETURN b.id AS id ORDER BY id DESC LIMIT 1").await,
+        vec![60],
+        "ten hops fit within the limit"
+    );
+}
+
+/// Untyped, multi-type and undirected relationships. An undirected pattern
+/// matches each relationship once per direction, a self-loop once.
+/// Expected rows are Neo4j 5.26's for the same graph.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn relationships_may_be_untyped_multi_typed_or_undirected() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-relationship-alternatives", object_store).await;
+    for (index, statement) in [
+        "MERGE (a {id: 30}) SET a:N MERGE (b {id: 30}) CREATE (a)-[:S]->(b)",
+        "MERGE (a {id: 20}) SET a:N MERGE (b {id: 21}) SET b:N CREATE (a)-[:C]->(b)",
+        "MERGE (a {id: 21}) MERGE (b {id: 20}) CREATE (a)-[:C]->(b)",
+        "MERGE (a {id: 1}) SET a:N MERGE (b {id: 2}) SET b:N CREATE (a)-[:T]->(b)",
+        "MERGE (a {id: 1}) MERGE (b {id: 2}) CREATE (a)-[:U]->(b)",
+        "MERGE (a {id: 2}) MERGE (b {id: 3}) SET b:N CREATE (a)-[:T]->(b)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("alternatives-seed-{index}")),
+                statement,
+            )
+            .await
+            .unwrap();
+    }
+    let read = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "alternatives-read"), query)
+                .await
+                .map(|rows| {
+                    rows.rows
+                        .into_iter()
+                        .map(|row| row.values)
+                        .collect::<Vec<_>>()
+                })
+        }
+    };
+    let rows = |query: &'static str| async move {
+        read(query)
+            .await
+            .unwrap_or_else(|err| panic!("{query}: {err}"))
+    };
+    let id = QueryValue::VertexId;
+    let c = QueryValue::Count;
+
+    for (query, count) in [
+        ("MATCH (a {id: 30})-[r:S]-(b) RETURN count(*) AS c", 1),
+        ("MATCH (a)-[r:S]-(b) RETURN count(*) AS c", 1),
+        ("MATCH (a {id: 1})-[r]->(b) RETURN count(*) AS c", 2),
+        ("MATCH (a {id: 1})-[:T|U]->(b) RETURN count(*) AS c", 2),
+        (
+            "MATCH (a {id: 1})-[r1]-(b)-[r2]-(c) RETURN count(*) AS c",
+            4,
+        ),
+    ] {
+        assert_eq!(rows(query).await, vec![vec![c(count)]], "{query}");
+    }
+    assert_eq!(
+        rows("MATCH (a {id: 20})-[:C]-(b) RETURN b.id AS b").await,
+        vec![vec![id(21)], vec![id(21)]]
+    );
+    assert_eq!(
+        rows("MATCH (a)-[:T]-(b) RETURN a.id AS a, b.id AS b ORDER BY a, b").await,
+        vec![
+            vec![id(1), id(2)],
+            vec![id(2), id(1)],
+            vec![id(2), id(3)],
+            vec![id(3), id(2)],
+        ]
+    );
+    assert_eq!(
+        rows("MATCH (a {id: 2})-[r]-(b) RETURN b.id AS b ORDER BY b").await,
+        vec![vec![id(1)], vec![id(1)], vec![id(3)]]
+    );
+    assert_eq!(
+        rows("MATCH (a {id: 2})-[]-(b) RETURN DISTINCT b.id AS b ORDER BY b").await,
+        vec![vec![id(1)], vec![id(3)]]
+    );
+    let typed = rows("MATCH (a {id: 1})-[r]->(b) RETURN r").await;
+    let mut types: Vec<_> = typed
+        .iter()
+        .map(|row| match &row[0] {
+            QueryValue::Relationship(relationship) => relationship.edge_type.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    types.sort();
+    assert_eq!(types, vec!["T".to_string(), "U".to_string()]);
+    assert_eq!(
+        rows("MATCH (a)<-[:T|C]-(b) RETURN a.id AS a, b.id AS b ORDER BY a, b").await,
+        vec![
+            vec![id(2), id(1)],
+            vec![id(3), id(2)],
+            vec![id(20), id(21)],
+            vec![id(21), id(20)],
+        ]
+    );
+    assert_eq!(
+        rows("MATCH (n:N) OPTIONAL MATCH (n)-[r]->(m) RETURN n.id AS n, count(r) AS c ORDER BY n")
+            .await,
+        vec![
+            vec![id(1), c(2)],
+            vec![id(2), c(1)],
+            vec![id(3), c(0)],
+            vec![id(20), c(1)],
+            vec![id(21), c(1)],
+            vec![id(30), c(1)],
+        ]
+    );
+    assert_eq!(
+        rows("MATCH (a {id: 1})-[:T|U*1..2]->(b) RETURN DISTINCT b.id AS b ORDER BY b").await,
+        vec![vec![id(2)], vec![id(3)]]
+    );
+
+    // The type list is cached per storage sequence: a write that adds a type
+    // must show in the very next untyped match.
+    assert_eq!(
+        rows("MATCH (a {id: 3})-[r]->(b) RETURN count(*) AS c").await,
+        vec![vec![c(0)]]
+    );
+    shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "alternatives-new-type"),
+            "MERGE (a {id: 3}) MERGE (b {id: 30}) CREATE (a)-[:NEWTYPE]->(b)",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows("MATCH (a {id: 3})-[r]->(b) RETURN count(*) AS c").await,
+        vec![vec![c(1)]]
+    );
+    shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "alternatives-delete"),
+            "MATCH (a {id: 1})-[r]->(b {id: 2}) DELETE r",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows("MATCH (a {id: 1})-[r]-(b) RETURN count(*) AS c").await,
+        vec![vec![c(0)]]
+    );
+    assert_eq!(
+        rows("MATCH (a {id: 2})-[r]-(b) RETURN count(*) AS c").await,
+        vec![vec![c(1)]]
+    );
+}
+
+/// What tools send on connect: a constant `RETURN` as a health check, and the
+/// catalog procedures text-to-Cypher pipelines build their schema prompt from.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn constant_return_and_catalog_procedures_answer() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-catalog", object_store).await;
+    for (index, statement) in [
+        "CREATE (a:Person {id: 1, name: 'a'})-[:KNOWS {since: 2020}]->(b:Movie {id: 2, title: 't'})",
+        "CREATE (c:Person {id: 3})-[:RATED]->(b {id: 2})",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("catalog-seed-{index}")),
+                statement,
+            )
+            .await
+            .unwrap();
+    }
+    let rows = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "catalog-read"), query)
+                .await
+        }
+    };
+    let strings = |values: &[&str]| {
+        values
+            .iter()
+            .map(|value| {
+                QueryRow::new(vec![QueryValue::Property(VertexPropertyValue::String(
+                    value.to_string(),
+                ))])
+            })
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        rows("RETURN 1 AS x").await.unwrap(),
+        QueryResultSet::new(
+            vec![QueryColumn::new("x")],
+            vec![QueryRow::new(vec![QueryValue::Property(
+                VertexPropertyValue::Integer(1)
+            )])],
+        )
+    );
+    let mixed = rows("RETURN 'ok', null AS nothing").await.unwrap();
+    assert_eq!(
+        mixed.columns,
+        vec![QueryColumn::new("'ok'"), QueryColumn::new("nothing")]
+    );
+    assert_eq!(mixed.rows[0].values[1], QueryValue::Null);
+
+    let labels = rows("CALL db.labels()").await.unwrap();
+    assert_eq!(labels.columns, vec![QueryColumn::new("label")]);
+    assert_eq!(labels.rows, strings(&["Movie", "Person"]));
+    assert_eq!(
+        rows("CALL db.relationshipTypes() YIELD relationshipType")
+            .await
+            .unwrap()
+            .rows,
+        strings(&["KNOWS", "RATED"])
+    );
+    assert_eq!(
+        rows("CALL db.propertyKeys()").await.unwrap().rows,
+        strings(&["id", "name", "since", "title"])
+    );
+    let components = rows("CALL dbms.components()").await.unwrap();
+    assert_eq!(
+        components.columns,
+        ["name", "versions", "edition"]
+            .map(QueryColumn::new)
+            .to_vec()
+    );
+    assert_eq!(
+        components.rows[0].values[0],
+        QueryValue::Property(VertexPropertyValue::String("HydraDB".to_string()))
+    );
+
+    assert!(rows("CALL db.noSuchProcedure()").await.is_err());
+}
+
+/// `SET n.p = null` removes a property, and `SET n += {..}` sets several at
+/// once, a null entry removing that one — after MATCH and after MERGE.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn set_null_removes_and_set_plus_equals_sets_many() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-set-null-and-map", object_store).await;
+    let write = |key: &'static str, query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(QueryContext::new("reddit-home", key), query)
+                .await
+        }
+    };
+    let read = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "set-map-read"), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+        }
+    };
+    let string = |value: &str| QueryValue::Property(VertexPropertyValue::String(value.to_string()));
+    write(
+        "seed",
+        "CREATE (a:P {id: 1, name: 'a', age: 3})-[:K]->(b:P {id: 2})",
+    )
+    .await
+    .unwrap();
+
+    write("set-null", "MATCH (n {id: 1}) SET n.age = null")
+        .await
+        .unwrap();
+    assert_eq!(
+        read("MATCH (n:P) WHERE n.age IS NULL RETURN n.id AS id ORDER BY id").await,
+        vec![
+            QueryRow::new(vec![QueryValue::VertexId(1)]),
+            QueryRow::new(vec![QueryValue::VertexId(2)]),
+        ]
+    );
+
+    write(
+        "set-map",
+        "MATCH (n {id: 1}) SET n += {city: 'x', name: null}",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read("MATCH (n {id: 1}) RETURN n.city AS city, n.name AS name").await,
+        vec![QueryRow::new(vec![string("x"), QueryValue::Null])]
+    );
+
+    write("merge-set-map", "MERGE (n:P {id: 3}) SET n += {name: 'c'}")
+        .await
+        .unwrap();
+    assert_eq!(
+        read("MATCH (n {id: 3}) RETURN n.name AS name").await,
+        vec![QueryRow::new(vec![string("c")])]
+    );
+
+    let replace = write("set-replace", "MATCH (n {id: 1}) SET n = {name: 'z'}").await;
+    assert!(
+        matches!(replace, Err(GraphError::UnsupportedQuery { .. })),
+        "{replace:?}"
+    );
+}
+
+/// `MATCH (a ...), (b ...) CREATE|MERGE (a)-[:R]->(b)` connects matched nodes,
+/// once per matched row: CREATE adds a relationship each time, MERGE only when
+/// none exists.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn match_then_create_or_merge_connects_matched_nodes() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-connect-matched", object_store).await;
+    let write = |key: &'static str, query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(QueryContext::new("reddit-home", key), query)
+                .await
+        }
+    };
+    let read = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "connect-read"), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+        }
+    };
+    write("seed-1", "CREATE (a:P {id: 1})-[:X]->(b:P {id: 2})")
+        .await
+        .unwrap();
+    write("seed-2", "CREATE (c:P {id: 3})-[:X]->(d:P {id: 4})")
+        .await
+        .unwrap();
+
+    write(
+        "connect-create",
+        "MATCH (a {id: 1}), (b {id: 3}) CREATE (a)-[:K {w: 5}]->(b)",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read("MATCH (a {id: 1})-[r:K]->(b) RETURN b.id AS b, r.w AS w").await,
+        vec![QueryRow::new(vec![
+            QueryValue::VertexId(3),
+            QueryValue::Property(VertexPropertyValue::Integer(5)),
+        ])]
+    );
+
+    for key in ["connect-merge-1", "connect-merge-2"] {
+        write(
+            key,
+            "MATCH (a {id: 1}) MATCH (b {id: 4}) MERGE (a)-[:K]->(b)",
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        read("MATCH (a {id: 1})-[:K]->(b {id: 4}) RETURN count(*) AS c").await,
+        vec![QueryRow::new(vec![QueryValue::Count(1)])],
+        "MERGE twice is one relationship"
+    );
+
+    write(
+        "connect-reverse",
+        "MATCH (a:P), (b:P) WHERE a.id = 2 AND b.id = 4 CREATE (b)-[:BACK]->(a)",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read("MATCH (b {id: 4})-[:BACK]->(a) RETURN a.id AS a").await,
+        vec![QueryRow::new(vec![QueryValue::VertexId(2)])]
+    );
+
+    // Many matched rows are one transaction: a commit waits for the WAL, and
+    // per-row commits were ~15x slower and could leave a query half-written.
+    for vertex in 100..140_u64 {
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("fan-seed-{vertex}")),
+                &format!(
+                    "MERGE (a {{id: {vertex}}}) SET a:Fan MERGE (b {{id: 1}}) CREATE (a)-[:X]->(b)"
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    let commits = || {
+        shard
+            .operation_metrics
+            .write_commits
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let before = commits();
+    write(
+        "connect-fans",
+        "MATCH (f:Fan), (b {id: 2}) CREATE (f)-[:LIKES]->(b)",
+    )
+    .await
+    .unwrap();
+    assert_eq!(commits() - before, 1, "one commit for 40 relationships");
+    assert_eq!(
+        read("MATCH (f:Fan)-[:LIKES]->(b {id: 2}) RETURN count(*) AS c").await,
+        vec![QueryRow::new(vec![QueryValue::Count(40)])]
+    );
+    let before = commits();
+    write(
+        "connect-fans-merge",
+        "MATCH (f:Fan), (b {id: 3}) MERGE (f)-[:FOLLOWS]->(b)",
+    )
+    .await
+    .unwrap();
+    assert_eq!(commits() - before, 1, "one commit for 40 merged edges");
+    assert_eq!(
+        read("MATCH (f:Fan)-[:FOLLOWS]->(b {id: 3}) RETURN count(*) AS c").await,
+        vec![QueryRow::new(vec![QueryValue::Count(40)])]
+    );
+
+    // A new node, once per matched row, is written and connected.
+    write(
+        "connect-new-unnamed",
+        "MATCH (a {id: 1}) CREATE (a)-[:K]->(n:New {name: 'x'})",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read("MATCH ({id: 1})-[:K]->(n:New) RETURN n.name AS name").await,
+        vec![QueryRow::new(vec![QueryValue::Property(
+            VertexPropertyValue::String("x".to_string())
+        )])]
+    );
+    // A new node with an id is a new node each time, as in Neo4j: the second
+    // shares `id: 9` with the first (`id` is a property).
+    for key in ["connect-new-node-1", "connect-new-node-2"] {
+        write(key, "MATCH (a {id: 1}) CREATE (a)-[:K]->(n:New {id: 9})")
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        read("MATCH ({id: 1})-[:K]->(n:New {id: 9}) RETURN count(*) AS c").await,
+        vec![QueryRow::new(vec![QueryValue::Count(2)])]
+    );
+}
+
+/// `count(n)` counts rows where the variable is bound — the commonest Cypher
+/// aggregate — `count(DISTINCT n)` counts distinct entities, and `a = b`
+/// compares identity. Expected values are Neo4j 5.26's.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn bare_variables_count_and_compare_by_identity() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-bare-variables", object_store).await;
+    for (index, statement) in [
+        "MERGE (a {id: 1}) SET a:Person MERGE (b {id: 2}) SET b:Person CREATE (a)-[:KNOWS]->(b)",
+        "MERGE (a {id: 1}) SET a:Person MERGE (c {id: 3}) SET c:Person CREATE (a)-[:KNOWS]->(c)",
+        "MERGE (c {id: 3}) SET c:Person MERGE (b {id: 2}) SET b:Person CREATE (c)-[:KNOWS]->(b)",
+        "MERGE (d {id: 4}) SET d:Person MERGE (e {id: 5}) SET e:Thing CREATE (d)-[:LIKES]->(e)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("bare-variables-seed-{index}")),
+                statement,
+            )
+            .await
+            .unwrap();
+    }
+    let read = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(
+                    QueryContext::new("reddit-home", "bare-variables-read"),
+                    query,
+                )
+                .await
+                .map(|rows| rows.rows)
+        }
+    };
+    let pairs = |pairs: &[(u64, u64)]| {
+        pairs
+            .iter()
+            .map(|(id, count)| {
+                QueryRow::new(vec![QueryValue::VertexId(*id), QueryValue::Count(*count)])
+            })
+            .collect::<Vec<_>>()
+    };
+    let count = |count: u64| vec![QueryRow::new(vec![QueryValue::Count(count)])];
+
+    assert_eq!(
+        read("MATCH (p:Person)-[:KNOWS]->(m) RETURN p.id AS id, count(m) AS c ORDER BY id")
+            .await
+            .unwrap(),
+        pairs(&[(1, 2), (3, 1)])
+    );
+    assert_eq!(
+        read("MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(m) RETURN p.id AS id, count(m) AS c ORDER BY id")
+            .await
+            .unwrap(),
+        pairs(&[(1, 2), (2, 0), (3, 1), (4, 0)]),
+        "count(m) skips the nulls OPTIONAL MATCH leaves"
+    );
+    assert_eq!(
+        read("MATCH (p:Person)-[r:KNOWS]->(m) RETURN count(r) AS c")
+            .await
+            .unwrap(),
+        count(3)
+    );
+    assert_eq!(
+        read("MATCH (p:Person)-[:KNOWS]->(m) RETURN count(DISTINCT m) AS c")
+            .await
+            .unwrap(),
+        count(2)
+    );
+    assert_eq!(
+        read("MATCH (a:Person), (b:Person) WHERE a = b RETURN count(*) AS c")
+            .await
+            .unwrap(),
+        count(4)
+    );
+    let collected = read("MATCH (p:Person)-[:KNOWS]->(m) RETURN collect(m) AS ms")
+        .await
+        .unwrap();
+    let [QueryValue::List(nodes)] = collected[0].values.as_slice() else {
+        panic!("{collected:?}");
+    };
+    let mut ids: Vec<_> = nodes
+        .iter()
+        .map(|node| match node {
+            QueryValue::Node(node) => node.id,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![2, 2, 3]);
+    let summed = read("MATCH (p:Person)-[:KNOWS]->(m) RETURN sum(m) AS s").await;
+    assert!(
+        matches!(&summed, Err(GraphError::UnsupportedQuery { feature, .. }) if feature.contains("requires numeric values")),
+        "{summed:?}"
+    );
+}
+
+/// `sum`/`avg` take any numbers (floats and negatives too), `min`/`max` order
+/// across types (strings below numbers), and `count`/`collect` accept
+/// `DISTINCT` with 1 and 1.0 as one value. Expected values are Neo4j 5.26's.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn aggregates_cover_all_numbers_min_max_and_distinct() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-aggregates", object_store).await;
+    for (index, statement) in [
+        "CREATE (a:L {id: 1, x: 1})-[:T]->(b:L {id: 2, x: 2.5})",
+        "CREATE (a:L {id: 3})-[:T]->(b:L {id: 4, x: -3})",
+        "CREATE (a:L {id: 5, x: 'str'})-[:T]->(b:L {id: 6, x: 1.0})",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("aggregates-seed-{index}")),
+                statement,
+            )
+            .await
+            .unwrap();
+    }
+    let read = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "aggregates-read"), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+        }
+    };
+    let property = QueryValue::Property;
+
+    assert_eq!(
+        read("MATCH (n:L) WHERE n.id <> 5 RETURN sum(n.x) AS s, avg(n.x) AS a, min(n.x) AS lo, max(n.x) AS hi").await,
+        vec![QueryRow::new(vec![
+            QueryValue::Float(QueryFloat(1.5)),
+            QueryValue::Float(QueryFloat(0.375)),
+            property(VertexPropertyValue::SignedInteger(-3)),
+            property(VertexPropertyValue::Float(QueryFloat(2.5))),
+        ])]
+    );
+    assert_eq!(
+        read("MATCH (n:L) WHERE n.id IN [1, 4] RETURN sum(n.x) AS s").await,
+        vec![QueryRow::new(vec![property(
+            VertexPropertyValue::SignedInteger(-2)
+        )])]
+    );
+    assert_eq!(
+        read("MATCH (n:L) RETURN min(n.x) AS lo, max(n.x) AS hi").await,
+        vec![QueryRow::new(vec![
+            property(VertexPropertyValue::String("str".to_string())),
+            property(VertexPropertyValue::Float(QueryFloat(2.5))),
+        ])]
+    );
+    assert_eq!(
+        read("MATCH (n:L) RETURN count(DISTINCT n.x) AS c").await,
+        vec![QueryRow::new(vec![QueryValue::Count(4)])]
+    );
+    let collected = read("MATCH (n:L) RETURN collect(DISTINCT n.x) AS xs").await;
+    assert!(
+        matches!(collected[0].values[0], QueryValue::List(ref values) if values.len() == 4),
+        "{collected:?}"
+    );
+}
+
+/// `IS [NOT] NULL`, `ENDS WITH`, `CONTAINS` and `IN [..]` follow Cypher's
+/// three-valued logic like the rest of WHERE. Expected rows are Neo4j 5.26's.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn where_supports_null_checks_string_matching_and_in_lists() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-where-operators", object_store).await;
+    for (index, statement) in [
+        "CREATE (a:L {id: 1, name: 'alpha', x: 1})-[:T]->(b:L {id: 2, name: 'beta', x: 2.5})",
+        "CREATE (a:L {id: 3, name: 'gamma'})-[:T]->(b:L {id: 4, name: 'delta', x: -3})",
+        "CREATE (a:L {id: 5, name: 'epsilon', x: 'str'})-[:T]->(b:L {id: 6, name: 'zeta', x: 1.0})",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("where-operators-seed-{index}")),
+                statement,
+            )
+            .await
+            .unwrap();
+    }
+    for (predicate, expected) in [
+        ("n.x IS NULL", vec![3]),
+        ("n.x IS NOT NULL", vec![1, 2, 4, 5, 6]),
+        ("n.name ENDS WITH 'ta'", vec![2, 4, 6]),
+        ("n.name CONTAINS 'lph'", vec![1]),
+        ("n.x IN [1, 'str']", vec![1, 5, 6]),
+        ("NOT n.x IN [1, 2.5]", vec![4, 5]),
+        ("n.x ENDS WITH 'r'", vec![5]),
+        ("NOT n.name CONTAINS 'e'", vec![1, 3]),
+        ("n.x IS NULL OR n.x > 2", vec![2, 3]),
+    ] {
+        let rows = shard
+            .execute_cypher_rows(
+                QueryContext::new("reddit-home", "where-operators-read"),
+                &format!("MATCH (n:L) WHERE {predicate} RETURN n.id AS id ORDER BY id"),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{predicate}: {err}"));
+        let expected = QueryResultSet::new(
+            vec![QueryColumn::new("id")],
+            expected
+                .into_iter()
+                .map(|id| QueryRow::new(vec![QueryValue::VertexId(id)]))
+                .collect(),
+        );
+        assert_eq!(rows, expected, "{predicate}");
+    }
+}
+
+/// `(:Label {prop: v})` without a variable is ordinary Cypher. Its labels and
+/// properties must still filter, and `WITH` must not have to carry it.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn anonymous_nodes_may_carry_labels_and_properties() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-anonymous-labelled-nodes", object_store).await;
+    for (index, statement) in [
+        "CREATE (a:Person {id: 1, name: 'a'})-[:KNOWS]->(b:Person {id: 2, name: 'b'})",
+        "CREATE (c:Robot {id: 3, name: 'r'})-[:KNOWS]->(d:Person {id: 4, name: 'd'})",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("anonymous-seed-{index}")),
+                statement,
+            )
+            .await
+            .unwrap();
+    }
+    for (query, expected) in [
+        (
+            "MATCH (:Person {name: 'a'})-[:KNOWS]->(m) RETURN m.id AS id ORDER BY id",
+            vec![2],
+        ),
+        (
+            "MATCH (:Robot)-[:KNOWS]->(m) RETURN m.id AS id ORDER BY id",
+            vec![4],
+        ),
+        (
+            "MATCH (p)-[:KNOWS]->(:Person {name: 'b'}) RETURN p.id AS id ORDER BY id",
+            vec![1],
+        ),
+        (
+            "MATCH (:Person {name: 'a'})-[:KNOWS]->(m) WITH m RETURN m.id AS id ORDER BY id",
+            vec![2],
+        ),
+    ] {
+        let rows = shard
+            .execute_cypher_rows(QueryContext::new("reddit-home", "anonymous-read"), query)
+            .await
+            .unwrap_or_else(|err| panic!("{query}: {err}"));
+        let expected = QueryResultSet::new(
+            vec![QueryColumn::new("id")],
+            expected
+                .into_iter()
+                .map(|id| QueryRow::new(vec![QueryValue::VertexId(id)]))
+                .collect(),
+        );
+        assert_eq!(rows, expected, "{query}");
+    }
+}
+
+/// DISTINCT, grouping and UNION treat equal numbers as one value (`1` and
+/// `1.0`), and ORDER BY across types follows Cypher's orderability: strings,
+/// then booleans, then numbers, nulls last. Expected rows are Neo4j 5.26's.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn distinct_grouping_union_and_ordering_follow_cypher_value_semantics() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-value-semantics", object_store).await;
+    for (index, statement) in [
+        "CREATE (a:L {id: 1, x: 1})-[:T]->(b:L {id: 2, x: 2.5})",
+        "CREATE (a:L {id: 3})-[:T]->(b:L {id: 4, x: -3})",
+        "CREATE (a:L {id: 5, x: 'str'})-[:T]->(b:L {id: 6, x: 1.0})",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("value-semantics-seed-{index}")),
+                statement,
+            )
+            .await
+            .unwrap();
+    }
+    let read = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(
+                    QueryContext::new("reddit-home", "value-semantics-read"),
+                    query,
+                )
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+        }
+    };
+
+    assert_eq!(
+        read("MATCH (n:L) WHERE n.x = 1 RETURN DISTINCT n.x AS x")
+            .await
+            .len(),
+        1,
+        "1 and 1.0 are one DISTINCT value"
+    );
+    assert_eq!(
+        read("MATCH (n:L) WHERE n.x = 1 RETURN n.x AS x, count(*) AS c").await,
+        vec![QueryRow::new(vec![
+            QueryValue::Property(VertexPropertyValue::Integer(1)),
+            QueryValue::Count(2),
+        ])],
+        "1 and 1.0 are one group"
+    );
+    assert_eq!(
+        read("MATCH (n:L {id: 1}) RETURN n.x AS v UNION MATCH (n:L {id: 6}) RETURN n.x AS v")
+            .await
+            .len(),
+        1,
+        "UNION removes 1.0 as a duplicate of 1"
+    );
+    let order: Vec<_> = read("MATCH (n:L) RETURN n.id AS id, n.x AS x ORDER BY x, id")
+        .await
+        .into_iter()
+        .map(|row| row.values[0].clone())
+        .collect();
+    assert_eq!(
+        order,
+        [5, 4, 1, 6, 2, 3].map(QueryValue::VertexId).to_vec(),
+        "'str' < -3 < 1 = 1.0 < 2.5 < null"
+    );
+}
+
+/// One MATCH binds a relationship at most once (Cypher's default match mode,
+/// DIFFERENT RELATIONSHIPS); separate MATCH clauses may reuse it. Expected
+/// values are Neo4j 5.26's answers.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn one_match_never_binds_the_same_relationship_twice() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-relationship-uniqueness", object_store).await;
+    for (index, statement) in [
+        "MERGE (a {id: 1}) SET a:D MERGE (b {id: 2}) SET b:D CREATE (a)-[:T]->(b)",
+        "MERGE (a {id: 1}) SET a:D MERGE (b {id: 3}) SET b:D CREATE (a)-[:T]->(b)",
+        "MERGE (a {id: 2}) SET a:D MERGE (b {id: 4}) SET b:D CREATE (a)-[:T]->(b)",
+        "MERGE (a {id: 3}) SET a:D MERGE (b {id: 4}) SET b:D CREATE (a)-[:T]->(b)",
+        "MERGE (a {id: 30}) SET a:S MERGE (b {id: 30}) SET b:S CREATE (a)-[:S]->(b)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("uniqueness-seed-{index}")),
+                statement,
+            )
+            .await
+            .unwrap();
+    }
+
+    let read = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "uniqueness-read"), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+        }
+    };
+    let ids = |values: &[u64]| {
+        QueryResultSet::new(
+            vec![QueryColumn::new("id")],
+            values
+                .iter()
+                .map(|id| QueryRow::new(vec![QueryValue::VertexId(*id)]))
+                .collect(),
+        )
+    };
+    let total = |count: u64| {
+        QueryResultSet::new(
+            vec![QueryColumn::new("total")],
+            vec![QueryRow::new(vec![QueryValue::Count(count)])],
+        )
+    };
+
+    // The single self-loop cannot serve as both hops.
+    assert_eq!(
+        read("MATCH (a {id: 30})-[:S]->(b)-[:S]->(c) RETURN c.id AS id").await,
+        ids(&[])
+    );
+    // 2's co-neighbours through 1 are {3}: reusing 1->2 would return 2 itself.
+    assert_eq!(
+        read("MATCH (a {id: 2})<-[:T]-(b)-[:T]->(c) RETURN c.id AS id ORDER BY id").await,
+        ids(&[3])
+    );
+    // Comma-separated patterns are one MATCH: 4 x 3 ordered pairs, not 4 x 4.
+    assert_eq!(
+        read("MATCH (a:D)-[:T]->(b), (c:D)-[:T]->(d) RETURN count(*) AS total").await,
+        total(12)
+    );
+    // Separate MATCH clauses may bind the same relationship: 2 x 2.
+    assert_eq!(
+        read("MATCH (a {id: 1})-[:T]->(b) MATCH (c {id: 1})-[:T]->(d) RETURN count(*) AS total")
+            .await,
+        total(4)
+    );
+}
+
+/// `EXPLAIN` promises a plan and no changes. It used to run the statement.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn explain_and_profile_never_execute_the_statement() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-explain-is-not-execute", object_store).await;
+    shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "cypher-explain-seed"),
+            "MERGE (u:User {id: 1})-[:FOLLOWS]->(v:User {id: 2})",
+        )
+        .await
+        .unwrap();
+
+    for (index, option) in ["EXPLAIN", "PROFILE"].into_iter().enumerate() {
+        let result = shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("cypher-explain-{index}")),
+                &format!("{option} MATCH (u:User {{id: 1}}) DETACH DELETE u"),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(GraphError::UnsupportedQuery { .. })),
+            "{option}: {result:?}"
+        );
+        assert!(
+            shard
+                .edge_exists("reddit-home", "FOLLOWS", 1, 2)
+                .await
+                .unwrap(),
+            "{option} deleted the edge it was only asked to explain"
+        );
+    }
 }
 
 #[cfg(feature = "opencypher")]
@@ -12115,7 +14708,7 @@ async fn cypher_row_engine_records_operational_metrics() {
     let err = shard
         .execute_cypher_rows(
             QueryContext::new("reddit-home", "cypher-row-query-metrics-fail"),
-            "MATCH (u) RETURN u.id",
+            "MATCH (u {id: 1})-[:FOLLOWS]->(v) RETURN v.id / 0",
         )
         .await
         .unwrap_err();
@@ -12235,6 +14828,87 @@ async fn cypher_row_engine_rejects_excess_intermediate_rows() {
             limit: 1
         }
     ));
+}
+
+/// An aggregate whose rows would pass the intermediate-row limit is answered
+/// by aggregating a chunk of seeds at a time, halving any chunk still too
+/// large — exactly, within the same memory bound. A bare count of a cross
+/// product is counted, not enumerated.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn aggregates_over_the_row_limit_stream_in_halving_chunks() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/cypher-row-limit-streaming",
+        object_store,
+        GraphOpenOptions {
+            limits: GraphLimits {
+                max_query_intermediate_rows: 50,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    shard
+        .merge_vertex_metadata_batch(
+            "reddit-home",
+            (0..40_u64).map(|id| {
+                (
+                    id,
+                    VertexMetadata {
+                        labels: BTreeSet::from(["P".to_string()]),
+                        properties: BTreeMap::from([(
+                            "g".to_string(),
+                            VertexPropertyValue::Integer(id % 4),
+                        )]),
+                    },
+                )
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let run = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "row-limit-stream"), query)
+                .await
+        }
+    };
+    // 4 groups of 10: 400 joined rows against a limit of 50.
+    assert_eq!(
+        run("MATCH (a:P), (b:P) WHERE a.g = b.g RETURN count(*) AS n")
+            .await
+            .unwrap()
+            .rows,
+        vec![QueryRow::new(vec![QueryValue::Count(400)])]
+    );
+    assert_eq!(
+        run("MATCH (a:P), (b:P) WHERE a.g = b.g RETURN a.g AS g, count(*) AS n ORDER BY g")
+            .await
+            .unwrap()
+            .rows,
+        (0..4)
+            .map(|g| {
+                QueryRow::new(vec![
+                    QueryValue::Property(VertexPropertyValue::Integer(g)),
+                    QueryValue::Count(100),
+                ])
+            })
+            .collect::<Vec<_>>()
+    );
+    // A bare count of a cross product multiplies the sides' counts: each
+    // side is dropped once matched, so its rows merge into one weighted row.
+    assert_eq!(
+        run("MATCH (a:P), (b:P) RETURN count(*) AS n")
+            .await
+            .unwrap()
+            .rows,
+        vec![QueryRow::new(vec![QueryValue::Count(1_600)])]
+    );
 }
 
 #[cfg(feature = "opencypher")]
@@ -12946,15 +15620,36 @@ async fn cypher_relationship_where_disjunction_uses_edge_property_index() {
         .optimizer_passes
         .contains(&RowQueryOptimizerPass::FullScanFallback));
 
-    let rows = shard.execute_cypher_rows(context, query).await.unwrap();
+    let rows = shard
+        .execute_cypher_rows(context.clone(), query)
+        .await
+        .unwrap();
+    let expected = QueryResultSet::new(
+        vec![QueryColumn::new("rid")],
+        vec![QueryRow::new(vec![QueryValue::Property(
+            VertexPropertyValue::String("relationship-0".to_string()),
+        )])],
+    );
+    assert_eq!(rows, expected);
+
+    // `IN` is the same index seed as the OR of equalities: same plan, and the
+    // same rows within the one-edge scan limit.
+    let in_query = "MATCH (s)-[r:RELATES]->(o) \
+                    WHERE r.chunk_id IN [$chunk_id_0, $chunk_id_1, $chunk_id_2, \
+                                         $chunk_id_3, $chunk_id_4, $chunk_id_5] \
+                      AND r.superseded_by = $current_marker \
+                    RETURN r.relationship_id AS rid";
+    let in_plan = shard
+        .explain_opencypher_rows(context.clone(), in_query)
+        .await
+        .unwrap();
     assert_eq!(
-        rows,
-        QueryResultSet::new(
-            vec![QueryColumn::new("rid")],
-            vec![QueryRow::new(vec![QueryValue::Property(
-                VertexPropertyValue::String("relationship-0".to_string()),
-            )])],
-        )
+        in_plan.groups[0].patterns[0].access,
+        plan.groups[0].patterns[0].access
+    );
+    assert_eq!(
+        shard.execute_cypher_rows(context, in_query).await.unwrap(),
+        expected
     );
     shard.close().await.unwrap();
 }
@@ -13451,14 +16146,19 @@ async fn cypher_node_only_rows_use_vertex_metadata_indexes() {
         )
     );
 
+    // Nothing narrows `MATCH (u)`: every vertex record, as Neo4j's
+    // AllNodesScan, still bounded by the candidate limit.
     let unbounded = shard
         .execute_cypher_rows(
             QueryContext::new("reddit-home", "node-only-unbounded"),
-            "MATCH (u) RETURN u.id",
+            "MATCH (u) RETURN count(*) AS c",
         )
         .await
-        .unwrap_err();
-    assert!(matches!(unbounded, GraphError::UnsupportedQuery { .. }));
+        .unwrap();
+    assert!(matches!(
+        unbounded.rows.as_slice(),
+        [row] if matches!(row.values.as_slice(), [QueryValue::Count(c)] if *c >= 2)
+    ));
 }
 
 #[cfg(feature = "opencypher")]
@@ -13499,7 +16199,8 @@ async fn cypher_where_and_variable_hops_use_storage_kernel() {
         )
         .await
         .unwrap();
-    assert_eq!(reachable, QueryOutput::Vertices(vec![3, 4]));
+    // One row per trail, as Neo4j: 1→2→3, 1→3→4 and 1→2→3→4.
+    assert_eq!(reachable, QueryOutput::Vertices(vec![3, 4, 4]));
 
     let exact_two_hop = shard
         .execute_cypher(
@@ -15758,4 +18459,15173 @@ async fn xlog_purge_forces_one_bootstrap_then_recovers() {
     );
     let check = shard.build_graph_index(cell_id, edge_type).await.unwrap();
     assert_eq!(incremental.generation, check.generation);
+}
+
+/// A relationship type written only as structural edges skips the per-edge
+/// relationship-record scan; the first record written to the type must be
+/// seen by the next match, which then reads records again.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn structural_only_types_skip_record_scans_until_a_record_exists() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-structural-types", object_store).await;
+    shard
+        .write_edge_mutations_batch(
+            "reddit-home",
+            [
+                typed_mutation("reddit-home", "X", 1, 2, "structural-1-2"),
+                typed_mutation("reddit-home", "X", 1, 3, "structural-1-3"),
+            ],
+        )
+        .await
+        .unwrap();
+    let rows = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "structural-read"), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+        }
+    };
+    assert_eq!(
+        rows("MATCH (a {id: 1})-[:X]->(b) RETURN b.id AS b ORDER BY b").await,
+        vec![
+            QueryRow::new(vec![QueryValue::VertexId(2)]),
+            QueryRow::new(vec![QueryValue::VertexId(3)]),
+        ]
+    );
+    // Vertex 4 has no edge yet, so it must exist before a MATCH finds it.
+    shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "structural-vertex-4"),
+            "CREATE ({id: 4})",
+        )
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "structural-first-record"),
+            "MATCH (a {id: 1}), (b {id: 4}) CREATE (a)-[:X {w: 5}]->(b)",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows("MATCH (a {id: 1})-[r:X]->(b) RETURN b.id AS b, r.w AS w ORDER BY b").await,
+        vec![
+            QueryRow::new(vec![QueryValue::VertexId(2), QueryValue::Null]),
+            QueryRow::new(vec![QueryValue::VertexId(3), QueryValue::Null]),
+            QueryRow::new(vec![
+                QueryValue::VertexId(4),
+                QueryValue::Property(VertexPropertyValue::Integer(5)),
+            ]),
+        ]
+    );
+    assert_eq!(
+        rows("MATCH (a {id: 1})-[:X]->(b) RETURN count(*) AS c").await,
+        vec![QueryRow::new(vec![QueryValue::Count(3)])]
+    );
+}
+
+/// An unbounded traversal still finding new vertices at its level cap fails
+/// the query instead of returning part of the answer.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn unbounded_traversal_fails_rather_than_truncating_at_its_cap() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = GraphShard::open_standalone_writer_with_limits(
+        "graph/cypher-unbounded-cap",
+        object_store,
+        GraphLimits {
+            max_unbounded_traversal_levels: 5,
+            ..GraphLimits::default()
+        },
+    )
+    .await
+    .unwrap();
+    for id in 0..10_u64 {
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("cap-chain-{id}")),
+                &format!("MERGE (a {{id: {id}}}) SET a:L MERGE (b {{id: {}}}) SET b:L CREATE (a)-[:L]->(b)", id + 1),
+            )
+            .await
+            .unwrap();
+    }
+    let read = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "cap-read"), query)
+                .await
+        }
+    };
+    assert_eq!(
+        read("MATCH (a {id: 6})-[:L*]->(b) RETURN count(*) AS c")
+            .await
+            .unwrap()
+            .rows,
+        vec![QueryRow::new(vec![QueryValue::Count(4)])],
+        "four hops fit under a cap of five"
+    );
+    let capped = read("MATCH (a {id: 0})-[:L*]->(b) RETURN count(*) AS c").await;
+    assert!(
+        matches!(
+            capped,
+            Err(GraphError::AdmissionRejected {
+                operation: "cypher_unbounded_traversal_hops",
+                ..
+            })
+        ),
+        "{capped:?}"
+    );
+    let capped_many = read("MATCH (a:L)-[:L*]->(b) RETURN count(*) AS c").await;
+    assert!(
+        matches!(
+            capped_many,
+            Err(GraphError::AdmissionRejected {
+                operation: "cypher_unbounded_traversal_hops",
+                ..
+            })
+        ),
+        "{capped_many:?}"
+    );
+}
+
+/// Expanding a source reads its relationship records with one scan; the rows
+/// must be exactly the per-edge ones: one per record, parallel records kept
+/// apart, and a structural edge without records still one row.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn source_record_prefetch_matches_per_edge_rows() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-source-prefetch", object_store).await;
+    for (index, statement) in [
+        "MERGE (a {id: 1}) SET a:P MERGE (b {id: 2}) SET b:P CREATE (a)-[:R {w: 1}]->(b)",
+        "MATCH (a {id: 1}), (b {id: 2}) CREATE (a)-[:R {w: 2}]->(b)",
+        "MERGE (a {id: 1}) MERGE (c {id: 3}) SET c:P CREATE (a)-[:R {w: 3}]->(c)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("prefetch-seed-{index}")),
+                statement,
+            )
+            .await
+            .unwrap();
+    }
+    shard
+        .write_edge_mutations_batch(
+            "reddit-home",
+            [typed_mutation(
+                "reddit-home",
+                "R",
+                1,
+                4,
+                "prefetch-structural",
+            )],
+        )
+        .await
+        .unwrap();
+    let rows = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "prefetch-read"), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+        }
+    };
+    let pair = |b: u64, w: Option<u64>| {
+        QueryRow::new(vec![
+            QueryValue::VertexId(b),
+            w.map_or(QueryValue::Null, |w| {
+                QueryValue::Property(VertexPropertyValue::Integer(w))
+            }),
+        ])
+    };
+    assert_eq!(
+        rows("MATCH (a {id: 1})-[r:R]->(b) RETURN b.id AS b, r.w AS w ORDER BY b, w").await,
+        vec![
+            pair(2, Some(1)),
+            pair(2, Some(2)),
+            pair(3, Some(3)),
+            pair(4, None)
+        ]
+    );
+    assert_eq!(
+        rows("MATCH (a {id: 1})-[:R]->(b) RETURN count(*) AS c").await,
+        vec![QueryRow::new(vec![QueryValue::Count(4)])]
+    );
+    // A fixed destination takes the per-edge path: same rows for that pair.
+    assert_eq!(
+        rows("MATCH (a {id: 1})-[r:R]->(b {id: 2}) RETURN b.id AS b, r.w AS w ORDER BY w").await,
+        vec![pair(2, Some(1)), pair(2, Some(2))]
+    );
+}
+
+/// The row engine's join loop overlaps different rows' storage reads instead
+/// of awaiting each row's lookups in turn — the difference between one round
+/// trip and a whole level's worth on object storage.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn row_engine_overlaps_per_row_storage_reads() {
+    let store = read_probe::ReadProbe::new(".sst", 3, 0);
+    let object_store: Arc<dyn ObjectStore> = store.clone();
+    let path = "graph/row-engine-overlap";
+    let writer = GraphShard::open_standalone_writer(path, Arc::clone(&object_store))
+        .await
+        .unwrap();
+    let mut mutations = Vec::new();
+    for child in 0..64_u64 {
+        mutations.push(typed_mutation(
+            "reddit-home",
+            "T",
+            1,
+            1_000 + child,
+            &format!("row-overlap-root-{child}"),
+        ));
+        for grandchild in 0..4_u64 {
+            mutations.push(typed_mutation(
+                "reddit-home",
+                "T",
+                1_000 + child,
+                10_000 + child * 4 + grandchild,
+                &format!("row-overlap-{child}-{grandchild}"),
+            ));
+        }
+    }
+    writer
+        .write_edge_mutations_batch("reddit-home", mutations)
+        .await
+        .unwrap();
+    writer.close().await.unwrap();
+
+    let shard = GraphShard::open_standalone_writer(path, object_store)
+        .await
+        .unwrap();
+    store.enable();
+    let started = std::time::Instant::now();
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "row-overlap"),
+            "MATCH (a {id: 1})-[:T]->(b)-[:T]->(c) RETURN count(*) AS n",
+        )
+        .await
+        .unwrap();
+    eprintln!(
+        "2-hop row query in {:?}, peak {} concurrent reads",
+        started.elapsed(),
+        store.peak_concurrent_reads()
+    );
+    assert_eq!(rows.rows, vec![QueryRow::new(vec![QueryValue::Count(256)])]);
+    assert!(
+        store.peak_concurrent_reads() > 1,
+        "rows' lookups ran one at a time"
+    );
+}
+
+/// One hub with many edges is batched like many bound vertices: its
+/// neighbours' metadata comes through cursors in key order, not a point read
+/// per row awaited in turn (an entity mentioned by 5k chunks took 4.9k serial
+/// reads). Both directions; the rows are exactly the per-row path's.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn one_hub_with_many_edges_reads_its_neighbours_in_batches() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let path = "graph/one-hub-batches";
+    let writer = GraphShard::open_standalone_writer(path, Arc::clone(&object_store))
+        .await
+        .unwrap();
+    let chunks = 120_u64;
+    let node = |label: &str, t: Option<u64>| VertexMetadata {
+        labels: BTreeSet::from([label.to_string()]),
+        properties: t
+            .map(|t| BTreeMap::from([("t".to_string(), VertexPropertyValue::Integer(t))]))
+            .unwrap_or_default(),
+    };
+    writer
+        .merge_vertex_metadata_batch(
+            "reddit-home",
+            [(1, node("E", None)), (2, node("E", None))]
+                .into_iter()
+                .chain((0..chunks).map(|i| (1_000 + i, node("C", Some(i * 7 % 50))))),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut mutations = Vec::new();
+    for i in 0..chunks {
+        mutations.push(typed_mutation(
+            "reddit-home",
+            "M",
+            1_000 + i,
+            1,
+            &format!("hub-in-{i}"),
+        ));
+        mutations.push(typed_mutation(
+            "reddit-home",
+            "N",
+            2,
+            1_000 + i,
+            &format!("hub-out-{i}"),
+        ));
+    }
+    writer
+        .write_edge_mutations_batch("reddit-home", mutations)
+        .await
+        .unwrap();
+    writer.close().await.unwrap();
+
+    let expected: Vec<QueryRow> = (0..chunks)
+        .filter(|i| i * 7 % 50 < 30)
+        .map(|i| {
+            QueryRow::new(vec![
+                QueryValue::VertexId(1_000 + i),
+                QueryValue::Property(VertexPropertyValue::Integer(i * 7 % 50)),
+            ])
+        })
+        .collect();
+    for (direction, query) in [
+        (
+            "incoming",
+            "MATCH (e:E {id: 1})<-[:M]-(c:C) WHERE c.t < 30 RETURN c.id AS c, c.t AS t ORDER BY c",
+        ),
+        (
+            "outgoing",
+            "MATCH (e:E {id: 2})-[:N]->(c:C) WHERE c.t < 30 RETURN c.id AS c, c.t AS t ORDER BY c",
+        ),
+    ] {
+        let shard = GraphShard::open_standalone_writer(path, Arc::clone(&object_store))
+            .await
+            .unwrap();
+        let rows = shard
+            .execute_cypher_rows(QueryContext::new("reddit-home", "hub"), query)
+            .await
+            .unwrap()
+            .rows;
+        assert_eq!(rows, expected, "{direction}");
+        assert!(
+            shard.graph_operational_metrics().query_batched_expansions > 0,
+            "{direction}: the hub's neighbours were read a point read per row"
+        );
+        shard.close().await.unwrap();
+    }
+}
+
+/// Untyped patterns over a graph with no relationships resolve to no types;
+/// every fast path must decline rather than index into them.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn untyped_patterns_over_an_empty_graph_answer_nothing() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-empty-untyped", object_store).await;
+    for (query, expected) in [
+        (
+            "MATCH ()-[r]-() RETURN r, type(r) ORDER BY id(r) DESC LIMIT 3",
+            vec![],
+        ),
+        ("MATCH ()-[r]->() RETURN r LIMIT 3", vec![]),
+        (
+            "MATCH ()-[r]->() RETURN type(r) AS t, count(*) AS c",
+            vec![],
+        ),
+        (
+            "MATCH ()-[r]->() RETURN count(*) AS c",
+            vec![QueryRow::new(vec![QueryValue::Count(0)])],
+        ),
+    ] {
+        let rows = shard
+            .execute_cypher_rows(QueryContext::new("reddit-home", "empty"), query)
+            .await
+            .unwrap_or_else(|err| panic!("{query}: {err}"))
+            .rows;
+        assert_eq!(rows, expected, "{query}");
+    }
+}
+
+/// Per-source counts over variable-length paths, answered from the
+/// multi-source BFS without a row per pair, equal what the pair rows give.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn reachable_counts_equal_the_pairs_they_count() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-reachable-counts", object_store).await;
+    let people = 300_u64;
+    shard
+        .merge_vertex_metadata_batch(
+            "reddit-home",
+            (0..people).map(|id| {
+                (
+                    id,
+                    VertexMetadata {
+                        labels: BTreeSet::from(["P".to_string()]),
+                        properties: BTreeMap::from([(
+                            "g".to_string(),
+                            VertexPropertyValue::Integer(id % 4),
+                        )]),
+                    },
+                )
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    // A cycle of 7 with chords, so walks revisit vertices.
+    let edges: Vec<_> = (0..people)
+        .flat_map(|id| {
+            [
+                (id, (id + 1) % 7 + (id / 7) * 7),
+                (id, (id * 3 + 2) % people),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(move |(n, (src, dst))| {
+                typed_mutation(
+                    "reddit-home",
+                    "K",
+                    src,
+                    dst.min(people - 1),
+                    &format!("rc-{src}-{n}"),
+                )
+            })
+        })
+        .collect();
+    shard
+        .write_edge_mutations_batch("reddit-home", edges)
+        .await
+        .unwrap();
+    let rows = |query: &str| {
+        let shard = &shard;
+        let query = query.to_string();
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "rc"), &query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+        }
+    };
+    // Unbounded trails on this cyclic graph number past the row limit, as in
+    // Neo4j; `*` is checked on its distinct pairs alone.
+    for range in ["*1..2", "*2..3", "*"] {
+        let unbounded = range == "*";
+        let pairs = rows(&format!(
+            "MATCH (a:P {{g: 1}})-[:K{range}]->(b) RETURN {} a.id AS a, b.id AS b",
+            if unbounded { "DISTINCT" } else { "" }
+        ))
+        .await;
+        // One row per trail; DISTINCT counts each source's endpoints once.
+        let mut per_source = BTreeMap::<u64, u64>::new();
+        let mut endpoints = BTreeMap::<u64, BTreeSet<u64>>::new();
+        for row in &pairs {
+            if let [QueryValue::VertexId(a), QueryValue::VertexId(b)] = row.values.as_slice() {
+                *per_source.entry(*a).or_default() += 1;
+                endpoints.entry(*a).or_default().insert(*b);
+            }
+        }
+        let expected_for = |count: &str| -> Vec<QueryRow> {
+            per_source
+                .iter()
+                .map(|(a, n)| {
+                    let n = if count.contains("DISTINCT") {
+                        endpoints[a].len() as u64
+                    } else {
+                        *n
+                    };
+                    QueryRow::new(vec![QueryValue::VertexId(*a), QueryValue::Count(n)])
+                })
+                .collect()
+        };
+        let counts: &[&str] = if unbounded {
+            &["count(DISTINCT b)"]
+        } else {
+            &["count(*)", "count(b)", "count(DISTINCT b)"]
+        };
+        for &count in counts {
+            let expected = expected_for(count);
+            assert_eq!(
+                rows(&format!(
+                    "MATCH (a:P {{g: 1}})-[:K{range}]->(b) RETURN a.id AS a, {count} AS n ORDER BY a"
+                ))
+                .await,
+                expected,
+                "{range} {count}"
+            );
+        }
+        if !unbounded {
+            assert_eq!(
+                rows(&format!(
+                    "MATCH (a:P {{g: 1}})-[:K{range}]->(b) RETURN count(*) AS n"
+                ))
+                .await,
+                vec![QueryRow::new(vec![QueryValue::Count(pairs.len() as u64)])],
+                "{range} total"
+            );
+        }
+    }
+}
+
+/// `IN` lists and numeric ranges seek the property index (or vertex ids) and
+/// still answer exactly what scanning every vertex would: across unsigned,
+/// negative, float, string and boolean values, at inclusive and exclusive
+/// bounds, with integer and float literals.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn in_lists_and_ranges_seek_without_changing_answers() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-property-seeks", object_store).await;
+    let values: Vec<(u64, VertexPropertyValue)> = (0..20)
+        .map(VertexPropertyValue::Integer)
+        .chain((1..=5).map(|v| VertexPropertyValue::SignedInteger(-v)))
+        .chain([2.5, -0.5, 7.0, 1e300, -1e300].map(|v| VertexPropertyValue::Float(QueryFloat(v))))
+        .chain([
+            VertexPropertyValue::String("3".to_string()),
+            VertexPropertyValue::Bool(true),
+        ])
+        .enumerate()
+        .map(|(id, value)| (id as u64, value))
+        .collect();
+    let numeric = |value: &VertexPropertyValue| match value {
+        VertexPropertyValue::Integer(v) => Some(*v as f64),
+        VertexPropertyValue::SignedInteger(v) => Some(*v as f64),
+        VertexPropertyValue::Float(v) => Some(v.0),
+        _ => None,
+    };
+    shard
+        .merge_vertex_metadata_batch(
+            "reddit-home",
+            values
+                .iter()
+                .map(|(id, value)| {
+                    (
+                        *id,
+                        VertexMetadata {
+                            labels: BTreeSet::from(["P".to_string()]),
+                            properties: BTreeMap::from([("v".to_string(), value.clone())]),
+                        },
+                    )
+                })
+                .chain([(
+                    999,
+                    VertexMetadata {
+                        labels: BTreeSet::from(["P".to_string()]),
+                        properties: BTreeMap::new(),
+                    },
+                )]),
+            None,
+        )
+        .await
+        .unwrap();
+    let count = |query: String| {
+        let shard = &shard;
+        async move {
+            let rows = shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "seeks"), &query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows;
+            match rows.as_slice() {
+                [row] => match row.values.as_slice() {
+                    [QueryValue::Count(n)] => *n,
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let expect = |test: &dyn Fn(f64) -> bool| {
+        values
+            .iter()
+            .filter(|(_, value)| numeric(value).is_some_and(test))
+            .count() as u64
+    };
+    for (predicate, test) in [
+        ("p.v < 3", &(|v: f64| v < 3.0) as &dyn Fn(f64) -> bool),
+        ("p.v <= 3", &|v: f64| v <= 3.0),
+        ("p.v > 3", &|v: f64| v > 3.0),
+        ("p.v >= 2.5", &|v: f64| v >= 2.5),
+        ("p.v > -1", &|v: f64| v > -1.0),
+        ("p.v < -0.5", &|v: f64| v < -0.5),
+        ("p.v <= -1e300", &|v: f64| v <= -1e300),
+        ("p.v > 18", &|v: f64| v > 18.0),
+        ("0 < p.v", &|v: f64| v > 0.0),
+    ] {
+        assert_eq!(
+            count(format!(
+                "MATCH (p:P) WHERE {predicate} RETURN count(*) AS n"
+            ))
+            .await,
+            expect(test),
+            "{predicate}"
+        );
+    }
+    assert_eq!(
+        count(
+            "MATCH (p:P) WHERE p.v IN [1, 2.0, 'x', -3, 7, '3'] RETURN count(*) AS n".to_string()
+        )
+        .await,
+        // 1, 2 (also 2.0), -3, 7 (also 7.0) and the string "3".
+        6
+    );
+    assert_eq!(
+        count("MATCH (p:P) WHERE p.id < 10 RETURN count(*) AS n".to_string()).await,
+        10
+    );
+    assert_eq!(
+        count("MATCH (p:P) WHERE p.id >= 25 RETURN count(*) AS n".to_string()).await,
+        values.iter().filter(|(id, _)| *id >= 25).count() as u64 + 1
+    );
+    assert_eq!(
+        count("MATCH (p:P) WHERE p.id IN [3, 999, 5000] RETURN count(*) AS n".to_string()).await,
+        2
+    );
+    // A WHERE equality across two patterns joins on the value: 7 = 7.0, the
+    // string "3" is not 3, and a missing value equals nothing.
+    assert_eq!(
+        count("MATCH (a:P), (b:P) WHERE a.v = b.v RETURN count(*) AS n".to_string()).await,
+        values.len() as u64 + 2
+    );
+    assert_eq!(
+        count(
+            "MATCH (a:P), (b:P) WHERE a.v = b.v AND a.id < b.id RETURN count(*) AS n".to_string()
+        )
+        .await,
+        1
+    );
+}
+
+/// An aggregate over more seed candidates than one chunk is matched a chunk
+/// at a time; its answer must equal a count of the data itself.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn streaming_aggregate_over_many_seeds_matches_the_data() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-streaming-aggregate", object_store).await;
+    let people = 5_000_u64;
+    shard
+        .merge_vertex_metadata_batch(
+            "reddit-home",
+            (0..people).map(|id| {
+                (
+                    id,
+                    VertexMetadata {
+                        labels: BTreeSet::from(["P".to_string()]),
+                        properties: BTreeMap::from([
+                            ("g".to_string(), VertexPropertyValue::Integer(id % 7)),
+                            ("x".to_string(), VertexPropertyValue::Integer(id % 3)),
+                        ]),
+                    },
+                )
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let edges: Vec<_> = (0..people)
+        .flat_map(|id| {
+            [(id + 1) % people, (id * 7 + 3) % people]
+                .into_iter()
+                .enumerate()
+                .map(move |(n, dst)| {
+                    typed_mutation("reddit-home", "K", id, dst, &format!("stream-{id}-{n}"))
+                })
+        })
+        .collect();
+    shard
+        .write_edge_mutations_batch("reddit-home", edges)
+        .await
+        .unwrap();
+
+    // Expected from the data, grouped by the target's g. A structural edge
+    // written twice is one edge: ids 833 and 3333 name the same target twice.
+    let mut expected: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+    for id in 0..people {
+        for dst in BTreeSet::from([(id + 1) % people, (id * 7 + 3) % people]) {
+            let entry = expected.entry(dst % 7).or_default();
+            entry.0 += 1;
+            entry.1 += dst % 3;
+        }
+    }
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "stream-read"),
+            "MATCH (a:P)-[:K]->(b) RETURN b.g AS g, count(*) AS n, sum(b.x) AS s ORDER BY g",
+        )
+        .await
+        .unwrap()
+        .rows;
+    let got: Vec<_> = rows
+        .iter()
+        .map(|row| match row.values.as_slice() {
+            [QueryValue::Property(VertexPropertyValue::Integer(g)), QueryValue::Count(n), QueryValue::Property(VertexPropertyValue::Integer(s))] => {
+                (*g, (*n, *s))
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(got, expected.into_iter().collect::<Vec<_>>());
+    assert_eq!(
+        shard
+            .execute_cypher_rows(
+                QueryContext::new("reddit-home", "stream-count"),
+                "MATCH (a:P)-[:K]->(b:P) WHERE a.x = 1 RETURN count(*) AS n",
+            )
+            .await
+            .unwrap()
+            .rows,
+        vec![QueryRow::new(vec![QueryValue::Count(
+            (0..people)
+                .filter(|id| id % 3 == 1)
+                .map(|id| BTreeSet::from([(id + 1) % people, (id * 7 + 3) % people]).len() as u64)
+                .sum()
+        )])]
+    );
+
+    // ORDER BY … LIMIT over more seeds than a chunk keeps only the best rows
+    // per chunk; with a total order the page is exactly the data's.
+    let mut pairs: Vec<(u64, u64)> = (0..people)
+        .flat_map(|id| {
+            BTreeSet::from([(id + 1) % people, (id * 7 + 3) % people])
+                .into_iter()
+                .map(move |dst| (id, dst))
+        })
+        .collect();
+    pairs.sort_by_key(|&(a, b)| (std::cmp::Reverse(b % 3), b, a));
+    let expected: Vec<_> = pairs[7..12]
+        .iter()
+        .map(|&(a, b)| QueryRow::new(vec![QueryValue::VertexId(b), QueryValue::VertexId(a)]))
+        .collect();
+    let page = |limit: usize| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(
+                    QueryContext::new("reddit-home", "stream-top-k"),
+                    &format!(
+                        "MATCH (a:P)-[:K]->(b) RETURN b.id AS b, a.id AS a ORDER BY b.x DESC, b, a SKIP 7 LIMIT {limit}"
+                    ),
+                )
+                .await
+                .unwrap()
+                .rows
+        }
+    };
+    assert_eq!(page(5).await, expected);
+    // With ties left to the engine, a shorter page is a prefix of a longer.
+    let tied = |limit: usize| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(
+                    QueryContext::new("reddit-home", "stream-top-k-ties"),
+                    &format!("MATCH (a:P)-[:K]->(b) RETURN b.x AS x ORDER BY b.x LIMIT {limit}"),
+                )
+                .await
+                .unwrap()
+                .rows
+        }
+    };
+    assert_eq!(tied(5).await, tied(25).await[..5].to_vec());
+
+    // Unseeded: every relationship, by type, streamed from each type's
+    // out-degree counters a chunk at a time. `L` carries records, one pair
+    // twice; one `K` edge is deleted, which leaves its counter behind.
+    let query = |text: &str| {
+        let shard = &shard;
+        let text = text.to_string();
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "stream-unseeded"), &text)
+                .await
+                .unwrap()
+                .rows
+        }
+    };
+    let writes = (0..30_u64)
+        .map(|i| (i, i + 1, 900_000 + i, i))
+        .chain([(3, 4, 900_100, 1)]);
+    for (src, dst, id, w) in writes {
+        let write = format!(
+            "MATCH (a {{id: {src}}}), (b {{id: {dst}}}) CREATE (a)-[:L {{id: {id}, w: {w}}}]->(b)"
+        );
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("stream-l-{id}")),
+                &write,
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{write}: {err}"));
+    }
+    shard
+        .delete_edge(typed_mutation("reddit-home", "K", 0, 1, "stream-delete"))
+        .await
+        .unwrap();
+    let structural: u64 = (0..people)
+        .map(|id| BTreeSet::from([(id + 1) % people, (id * 7 + 3) % people]).len() as u64)
+        .sum::<u64>()
+        - 1;
+    assert_eq!(
+        query("MATCH ()-[r]->() RETURN type(r) AS t, count(*) AS n ORDER BY t").await,
+        vec![
+            QueryRow::new(vec![
+                QueryValue::Property(VertexPropertyValue::String("K".to_string())),
+                QueryValue::Count(structural),
+            ]),
+            QueryRow::new(vec![
+                QueryValue::Property(VertexPropertyValue::String("L".to_string())),
+                QueryValue::Count(31),
+            ]),
+        ]
+    );
+    assert_eq!(
+        query("MATCH ()-[r:L]->() RETURN count(*) AS n, sum(r.w) AS w").await,
+        vec![QueryRow::new(vec![
+            QueryValue::Count(31),
+            QueryValue::Property(VertexPropertyValue::Integer((0..30).sum::<u64>() + 1)),
+        ])]
+    );
+    assert_eq!(
+        query("MATCH ()-[:K]->(b:P) WHERE b.x = 2 RETURN count(*) AS n").await,
+        vec![QueryRow::new(vec![QueryValue::Count(
+            (0..people)
+                .flat_map(
+                    |id| BTreeSet::from([(id + 1) % people, (id * 7 + 3) % people])
+                        .into_iter()
+                        .map(move |dst| (id, dst))
+                )
+                .filter(|&(id, dst)| (id, dst) != (0, 1) && dst % 3 == 2)
+                .count() as u64
+        )])]
+    );
+}
+
+/// The scale-gap graph: 300 vertices, label P on four in five (all carry Q),
+/// a property `g = id % 4`, two structural K edges per vertex (self-loops
+/// included) and two R relationships with records per vertex, one pair
+/// parallel. Returns (K edges, R relationships) for independent answers.
+#[cfg(feature = "opencypher")]
+async fn write_scale_gap_graph(shard: &GraphShard) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    const N: u64 = 300;
+    shard
+        .merge_vertex_metadata_batch(
+            "reddit-home",
+            (0..N).map(|id| {
+                let mut labels = BTreeSet::from(["Q".to_string()]);
+                if id % 5 != 0 {
+                    labels.insert("P".to_string());
+                }
+                (
+                    id,
+                    VertexMetadata {
+                        labels,
+                        properties: BTreeMap::from([(
+                            "g".to_string(),
+                            VertexPropertyValue::Integer(id % 4),
+                        )]),
+                    },
+                )
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut knows: Vec<(u64, u64)> = (0..N)
+        .flat_map(|id| {
+            let loop_or_next = if id % 17 == 0 { id } else { (id + 1) % N };
+            [(id, loop_or_next), (id, (id * 7 + 3) % N)]
+        })
+        .collect();
+    // Mutual pairs, so `(a)->(b)->(a)` has answers besides self-loops.
+    knows.extend((0..N).step_by(9).map(|id| ((id + 1) % N, id)));
+    knows.sort_unstable();
+    knows.dedup();
+    shard
+        .write_edge_mutations_batch(
+            "reddit-home",
+            knows
+                .iter()
+                .map(|&(src, dst)| {
+                    typed_mutation("reddit-home", "K", src, dst, &format!("k-{src}-{dst}"))
+                })
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+    let rated: Vec<(u64, u64)> = (0..N)
+        .flat_map(|id| {
+            let second = if id % 3 == 0 {
+                (id * 11 + 5) % N
+            } else {
+                (id * 13 + 1) % N
+            };
+            [((id * 11 + 5) % N), second].map(|dst| (id, dst))
+        })
+        .collect();
+    shard
+        .import_relationships_batch(
+            "reddit-home",
+            "R",
+            rated
+                .iter()
+                .enumerate()
+                .map(|(n, &(src, dst))| RelationshipMutation {
+                    cell_id: "reddit-home".to_string(),
+                    edge_type: "R".to_string(),
+                    src,
+                    dst,
+                    relationship_id: 1_000_000 + n as u64,
+                    metadata: EdgeMetadata::default(),
+                }),
+            "scale-gap-rated",
+        )
+        .await
+        .unwrap();
+    (knows, rated)
+}
+
+/// The fast paths behind the 50k–200k Docker gaps — labelled counts (label
+/// membership), undirected halves (batched reverse expansion), closed cycles
+/// (expand-into keyed by both ends), batched OPTIONAL MATCH and expressions
+/// over aggregates — against answers computed here from the written edges.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn scale_gap_fast_paths_match_independent_answers() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-scale-gaps", object_store).await;
+    let (knows, rated) = write_scale_gap_graph(&shard).await;
+    let p = |id: u64| !id.is_multiple_of(5);
+    let rows = |query: &str| {
+        let shard = &shard;
+        let query = query.to_string();
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "scale-gaps"), &query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+        }
+    };
+    let count = |n: usize| vec![QueryRow::new(vec![QueryValue::Count(n as u64)])];
+
+    // Labelled counts: membership in the label index, not a metadata read.
+    let both_p = |edges: &[(u64, u64)]| edges.iter().filter(|(s, d)| p(*s) && p(*d)).count();
+    assert_eq!(
+        rows("MATCH (:P)-[:K]->(:P) RETURN count(*) AS c").await,
+        count(both_p(&knows))
+    );
+    assert_eq!(
+        rows("MATCH (:P)-[:R]->(:P) RETURN count(*) AS c").await,
+        count(both_p(&rated))
+    );
+    assert_eq!(
+        rows("MATCH (:P:Q)-[:K]->(:Q) RETURN count(*) AS c").await,
+        count(knows.iter().filter(|(s, _)| p(*s)).count())
+    );
+    assert_eq!(
+        rows("MATCH (:P)-[r]->(:P) RETURN type(r) AS t, count(*) AS c ORDER BY t").await,
+        vec![
+            QueryRow::new(vec![
+                QueryValue::Property(VertexPropertyValue::String("K".to_string())),
+                QueryValue::Count(both_p(&knows) as u64),
+            ]),
+            QueryRow::new(vec![
+                QueryValue::Property(VertexPropertyValue::String("R".to_string())),
+                QueryValue::Count(both_p(&rated) as u64),
+            ]),
+        ]
+    );
+
+    // Undirected: each edge touching a seed once per direction it matches,
+    // a self-loop once. 75 seeds per g, past the batching threshold.
+    let undirected = |edges: &[(u64, u64)], g: u64| {
+        edges
+            .iter()
+            .map(|&(s, d)| {
+                let (out, inn) = (p(s) && s % 4 == g, p(d) && d % 4 == g);
+                if s == d {
+                    usize::from(out)
+                } else {
+                    usize::from(out) + usize::from(inn)
+                }
+            })
+            .sum::<usize>()
+    };
+    assert_eq!(
+        rows("MATCH (a:P {g: 1})-[:K]-(b) RETURN count(*) AS c").await,
+        count(undirected(&knows, 1))
+    );
+    assert_eq!(
+        rows("MATCH (a:P {g: 2})-[:K|R]-(b) RETURN count(*) AS c").await,
+        count(undirected(&knows, 2) + undirected(&rated, 2))
+    );
+
+    // A closed 2-cycle: distinct relationships, so no self-loop.
+    let cycles = knows
+        .iter()
+        .filter(|&&(a, b)| a != b && p(a) && knows.binary_search(&(b, a)).is_ok())
+        .count();
+    assert!(cycles > 0);
+    assert_eq!(
+        rows("MATCH (a:P)-[:K]->(b)-[:K]->(a) RETURN count(*) AS c").await,
+        count(cycles)
+    );
+
+    // OPTIONAL MATCH, batched: every seed once, with its count or 0.
+    let expected: Vec<_> = (0..300_u64)
+        .filter(|&id| p(id) && id % 4 == 3)
+        .map(|id| {
+            let n = knows
+                .iter()
+                .filter(|&&(s, d)| s == id && p(d) && d % 4 == 0)
+                .count();
+            QueryRow::new(vec![QueryValue::VertexId(id), QueryValue::Count(n as u64)])
+        })
+        .collect();
+    assert!(expected
+        .iter()
+        .any(|row| row.values[1] == QueryValue::Count(0)));
+    assert_eq!(
+        rows("MATCH (p:P) WHERE p.g = 3 OPTIONAL MATCH (p)-[:K]->(q:P {g: 0}) RETURN p.id AS p, count(q) AS c ORDER BY p")
+            .await,
+        expected
+    );
+
+    // Expressions over aggregates.
+    let string = |value: &str| QueryValue::Property(VertexPropertyValue::String(value.to_string()));
+    assert_eq!(
+        rows("MATCH (a:P) RETURN a.g AS g, count(*) AS n, toString(min(a.id)) AS first ORDER BY g")
+            .await,
+        (0..4_u64)
+            .map(|g| {
+                let ids: Vec<u64> = (0..300).filter(|&id| p(id) && id % 4 == g).collect();
+                QueryRow::new(vec![
+                    QueryValue::Property(VertexPropertyValue::Integer(g)),
+                    QueryValue::Count(ids.len() as u64),
+                    string(&ids[0].to_string()),
+                ])
+            })
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        rows("MATCH (a:P {g: 1})-[:R]->(b) RETURN b.g AS g, collect(DISTINCT a.id)[0] IS NOT NULL AS any ORDER BY g LIMIT 2")
+            .await,
+        // R from g = 1 lands on g = 0 and g = 2 only.
+        [0, 2_u64]
+            .into_iter()
+            .map(|g| {
+                QueryRow::new(vec![
+                    QueryValue::Property(VertexPropertyValue::Integer(g)),
+                    QueryValue::Bool(true),
+                ])
+            })
+            .collect::<Vec<_>>()
+    );
+}
+
+/// Aggregation in a leading WITH streams past the intermediate-row limit,
+/// and a reachable count is bounded as intermediate state, not as a result.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn with_aggregates_stream_and_reach_counts_pass_result_limits() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/cypher-scale-gaps-limits",
+        object_store,
+        GraphOpenOptions {
+            limits: GraphLimits {
+                max_query_intermediate_rows: 400,
+                max_query_result_vertices: 10,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let (knows, _) = write_scale_gap_graph(&shard).await;
+    let p = |id: u64| !id.is_multiple_of(5);
+    let rows = |query: &str| {
+        let shard = &shard;
+        let query = query.to_string();
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "scale-gap-limits"), &query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+        }
+    };
+    // ~480 (p, f) rows against a limit of 400.
+    let mut fans = BTreeMap::<u64, u64>::new();
+    for &(src, dst) in &knows {
+        if p(src) {
+            *fans.entry(dst).or_default() += 1;
+        }
+    }
+    assert!(fans.values().sum::<u64>() > 400);
+    let mut expected: Vec<(u64, u64)> = fans.into_iter().collect();
+    expected.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
+    assert_eq!(
+        rows("MATCH (p:P)-[:K]->(f) WITH f, count(p) AS fans ORDER BY fans DESC, f.id LIMIT 5 RETURN f.id AS id, fans")
+            .await,
+        expected[..5]
+            .iter()
+            .map(|&(id, n)| QueryRow::new(vec![QueryValue::VertexId(id), QueryValue::Count(n)]))
+            .collect::<Vec<_>>()
+    );
+
+    let mut reached = BTreeSet::new();
+    let mut frontier = vec![1_u64];
+    while let Some(vertex) = frontier.pop() {
+        for &(_, dst) in knows.iter().filter(|(src, _)| *src == vertex) {
+            if reached.insert(dst) {
+                frontier.push(dst);
+            }
+        }
+    }
+    assert!(reached.len() > 10);
+    // The reachable count is DISTINCT; `count(*)` counts trails, which here
+    // pass the 400-row limit and are refused rather than miscounted.
+    assert_eq!(
+        rows("MATCH (a {id: 1})-[:K*]->(b) RETURN count(DISTINCT b) AS c").await,
+        vec![QueryRow::new(vec![QueryValue::Count(reached.len() as u64)])]
+    );
+    assert!(matches!(
+        shard
+            .execute_cypher_rows(
+                QueryContext::new("reddit-home", "scale-gap-limits"),
+                "MATCH (a {id: 1})-[:K*]->(b) RETURN count(*) AS c",
+            )
+            .await,
+        Err(GraphError::AdmissionRejected { .. })
+    ));
+}
+
+/// A read with a result byte budget (every client read has one) is bounded
+/// by bytes, not by the result row count: 300 small rows pass a 10-row
+/// count. Without a byte budget the count still refuses them.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn result_byte_budgets_govern_row_counts() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/cypher-result-byte-budget",
+        object_store,
+        GraphOpenOptions {
+            limits: GraphLimits {
+                max_query_result_vertices: 10,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    write_scale_gap_graph(&shard).await;
+    let query = "MATCH (p:P) RETURN p.id AS id ORDER BY id";
+    let bounded = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "byte-budget").with_max_result_bytes(1 << 20),
+            query,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bounded.rows.len(), 240);
+    assert!(matches!(
+        shard
+            .execute_cypher_rows(QueryContext::new("reddit-home", "row-count"), query)
+            .await,
+        Err(GraphError::AdmissionRejected {
+            operation: "query_result_rows",
+            ..
+        })
+    ));
+    assert!(matches!(
+        shard
+            .execute_cypher_rows(
+                QueryContext::new("reddit-home", "tiny-byte-budget").with_max_result_bytes(64),
+                query,
+            )
+            .await,
+        Err(GraphError::AdmissionRejected {
+            operation: "client_cursor_buffer_bytes",
+            ..
+        })
+    ));
+}
+
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn anonymous_middle_nodes_join_their_edges_instead_of_a_cross_join() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/anonymous-chain", object_store).await;
+    let edges: Vec<(u64, u64)> = (0..200_u64)
+        .flat_map(|src| (1..=6).map(move |k| (src, (src * 31 + k * 17) % 200)))
+        .filter(|(src, dst)| src != dst)
+        .collect();
+    shard
+        .write_edge_mutations_batch(
+            "reddit-home",
+            edges
+                .iter()
+                .map(|&(src, dst)| {
+                    typed_mutation("reddit-home", "F", src, dst, &format!("f-{src}-{dst}"))
+                })
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+    let count = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "anonymous-chain"), query)
+                .await
+                .unwrap()
+                .rows
+        }
+    };
+    let named = count("MATCH (s {id: 3})-[:F]->(m)-[:F]->(n) RETURN count(DISTINCT n) AS c").await;
+    assert_eq!(
+        count("MATCH (s {id: 3})-[:F]->()-[:F]->(n) RETURN count(DISTINCT n) AS c").await,
+        named
+    );
+    assert_eq!(
+        count("MATCH (s {id: 3})-[:F*2..2]->(n) RETURN count(DISTINCT n) AS c").await,
+        named
+    );
+    assert_eq!(
+        count("MATCH (s {id: 3})-[:F]->()-[:F]->()-[:F]->(n) RETURN count(*) AS c").await,
+        count("MATCH (s {id: 3})-[:F]->(a)-[:F]->(b)-[:F]->(n) RETURN count(*) AS c").await,
+    );
+    // Both hops expand from the bound side; no full edge scan joined by cross product.
+    let plan = shard
+        .explain_opencypher_rows(
+            QueryContext::new("reddit-home", "anonymous-chain-plan"),
+            "MATCH (s {id: 3})-[:F]->()-[:F]->(n) RETURN count(DISTINCT n) AS c",
+        )
+        .await
+        .unwrap();
+    let accesses: Vec<_> = plan.groups[0]
+        .patterns
+        .iter()
+        .map(|p| p.access.clone())
+        .collect();
+    assert_eq!(
+        accesses,
+        vec![
+            RowQueryAccess::BoundOutExpand {
+                edge_type: "F".to_string()
+            };
+            2
+        ]
+    );
+    shard.close().await.unwrap();
+}
+
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn anchored_aggregates_run_planned_instead_of_streaming_the_whole_label() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    // More Users than one stream chunk and than the candidate limit: streaming
+    // from the `User` label would read (and be refused on) all of them.
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/anchored-aggregate",
+        object_store,
+        GraphOpenOptions {
+            limits: GraphLimits {
+                max_query_index_candidates: 4_500,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    const USERS: u64 = 5_000;
+    shard
+        .merge_vertex_metadata_batch(
+            "reddit-home",
+            (0..USERS).map(|id| {
+                (
+                    id,
+                    VertexMetadata {
+                        labels: BTreeSet::from(["User".to_string()]),
+                        properties: BTreeMap::new(),
+                    },
+                )
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    shard
+        .write_edge_mutations_batch(
+            "reddit-home",
+            [(1, 2), (1, 3), (1, 4), (2, 3), (5, 1)]
+                .into_iter()
+                .map(|(src, dst)| {
+                    typed_mutation("reddit-home", "F", src, dst, &format!("a-{src}-{dst}"))
+                })
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+    for (query, expected) in [
+        (
+            "MATCH (s:User {id: 1})-[:F]->(n:User) RETURN count(DISTINCT n) AS c",
+            3,
+        ),
+        (
+            "MATCH (n:User)<-[:F]-(s:User {id: 1}) RETURN count(n) AS c",
+            3,
+        ),
+        (
+            "MATCH (a:User)-[:F]->(b:User {id: 1}) RETURN count(a) AS c",
+            1,
+        ),
+        (
+            "MATCH (s:User {id: 1})-[:F]->(m:User)-[:F]->(n:User) RETURN count(*) AS c",
+            1,
+        ),
+    ] {
+        let rows = shard
+            .execute_cypher_rows(
+                QueryContext::new("reddit-home", "anchored-aggregate"),
+                query,
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{query}: {err:?}"));
+        assert_eq!(
+            rows.rows,
+            vec![QueryRow::new(vec![QueryValue::Count(expected)])],
+            "{query}"
+        );
+    }
+    shard.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn detach_delete_reads_the_vertex_adjacency_not_the_whole_cell() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    // More edges in the cell than one delete may scan: reading every edge and
+    // relationship of the cell was refused here, reading vertex 1's is not.
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/detach-delete-adjacency",
+        object_store,
+        GraphOpenOptions {
+            limits: GraphLimits {
+                max_query_scan_edges: 40,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    shard
+        .write_edge_mutations_batch(
+            "reddit-home",
+            (100..220_u64)
+                .map(|src| {
+                    typed_mutation(
+                        "reddit-home",
+                        "OTHER",
+                        src,
+                        src + 1,
+                        &format!("other-{src}"),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+    shard
+        .set_vertex_metadata(
+            "reddit-home",
+            1,
+            VertexMetadata::default().with_label("User"),
+        )
+        .await
+        .unwrap();
+    shard
+        .write_edge(typed_mutation("reddit-home", "FOLLOWS", 1, 2, "out"))
+        .await
+        .unwrap();
+    shard
+        .write_edge(typed_mutation("reddit-home", "LIKES", 3, 1, "in"))
+        .await
+        .unwrap();
+    shard
+        .create_relationship(
+            typed_mutation("reddit-home", "MENTIONS", 1, 4, "rel"),
+            EdgeMetadata::default().with_property("rank", VertexPropertyValue::Integer(1)),
+        )
+        .await
+        .unwrap();
+    let deleted = shard
+        .detach_delete_vertex("reddit-home", 1, "detach-delete-adjacency")
+        .await
+        .unwrap();
+    assert!(deleted.vertex_deleted);
+    assert_eq!(deleted.incident_edges_deleted, 3);
+    assert_eq!(deleted.relationships_deleted, 1);
+    for (edge_type, src, dst) in [("FOLLOWS", 1, 2), ("LIKES", 3, 1), ("MENTIONS", 1, 4)] {
+        assert!(
+            !shard
+                .edge_exists("reddit-home", edge_type, src, dst)
+                .await
+                .unwrap(),
+            "{edge_type}"
+        );
+    }
+    // Every unrelated edge survives.
+    for src in 100..220_u64 {
+        assert!(shard
+            .edge_exists("reddit-home", "OTHER", src, src + 1)
+            .await
+            .unwrap());
+    }
+    shard.close().await.unwrap();
+}
+
+/// A general CREATE (openCypher TCK setups): anonymous nodes, a variable
+/// shared across paths, a multi-hop path, an empty node, relationship
+/// properties — one transaction, and a retry with the same key creates
+/// nothing new.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn a_general_create_writes_every_node_and_relationship_once() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/general-create", object_store).await;
+    let create = "CREATE (a:A {num: 1}), (b:B), (a)-[:T {w: 2}]->(b), \
+                  (b)-[:T]->(:C {name: 'c'})<-[:U]-()";
+    for _ in 0..2 {
+        shard
+            .execute_cypher(QueryContext::new("cell-a", "general-create"), create)
+            .await
+            .unwrap();
+    }
+    let rows = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("cell-a", "general-create-read"), query)
+                .await
+                .unwrap_or_else(|error| panic!("{query}: {error}"))
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let int = |v: i64| QueryValue::Property(VertexPropertyValue::from_i64(v));
+    let text = |v: &str| QueryValue::Property(VertexPropertyValue::String(v.to_string()));
+    assert_eq!(
+        rows("MATCH (a:A)-[r:T]->(b:B) RETURN a.num, r.w").await,
+        vec![vec![int(1), int(2)]],
+        "the shared variables connect the declared nodes, once"
+    );
+    assert_eq!(
+        rows("MATCH (:B)-[:T]->(c:C)<-[:U]-(x) RETURN c.name, labels(x)").await,
+        vec![vec![text("c"), QueryValue::List(Vec::new())]],
+        "the multi-hop path and its anonymous, empty node exist"
+    );
+    assert_eq!(
+        rows("MATCH (a:A) RETURN a.id").await,
+        vec![vec![QueryValue::Null]],
+        "a node created without an id has no id property"
+    );
+    shard
+        .execute_cypher(
+            QueryContext::new("cell-a", "general-create-clauses"),
+            "CREATE (x:X {k: 1}) CREATE (y:Y) CREATE (x)-[:R]->(y)",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows("MATCH (x:X)-[:R]->(y:Y) RETURN x.k").await,
+        vec![vec![int(1)]],
+        "consecutive CREATE clauses share their variables"
+    );
+    shard.close().await.unwrap();
+}
+
+/// `MATCH … SET/REMOVE … [WITH …] RETURN …`: the clauses after the writes
+/// see what they wrote.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn reads_after_writes_see_the_written_values() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/write-then-read", object_store).await;
+    let int = |v: i64| QueryValue::Property(VertexPropertyValue::from_i64(v));
+    let text = |v: &str| QueryValue::Property(VertexPropertyValue::String(v.to_string()));
+    let rows = |output: QueryOutput| match output {
+        QueryOutput::Rows(rows) => rows
+            .rows
+            .into_iter()
+            .map(|row| row.values)
+            .collect::<Vec<_>>(),
+        other => panic!("expected rows, got {other:?}"),
+    };
+    let run = |key: &'static str, query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(QueryContext::new("cell-a", key), query)
+                .await
+                .unwrap_or_else(|error| panic!("{query}: {error}"))
+        }
+    };
+    run(
+        "setup",
+        "UNWIND [1, 2, 3, 4] AS x CREATE (:N {num: x, name: 'a'})",
+    )
+    .await;
+    assert_eq!(
+        rows(
+            run(
+                "set",
+                "MATCH (n:N) WHERE n.num = 1 SET n.name = 'b' RETURN n.name AS name"
+            )
+            .await
+        ),
+        vec![vec![text("b")]]
+    );
+    assert_eq!(
+        rows(
+            run(
+                "set-with",
+                "MATCH (n:N) SET n.num = n.num + 1 WITH n WHERE n.num % 2 = 0 \
+                 RETURN n.num AS num ORDER BY num"
+            )
+            .await
+        ),
+        vec![vec![int(2)], vec![int(4)]]
+    );
+    assert_eq!(
+        rows(
+            run(
+                "remove",
+                "MATCH (n:N) WHERE n.num = 2 REMOVE n.name RETURN n.name IS NULL AS gone"
+            )
+            .await
+        ),
+        vec![vec![QueryValue::Bool(true)]]
+    );
+    shard.close().await.unwrap();
+}
+
+/// Cypher's semantic checks: a variable keeps one kind within a scope, a
+/// MATCH binds a relationship variable once, and boolean operators take
+/// booleans. Each is a SyntaxError (QueryParse), not a query that runs.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn semantic_checks_refuse_what_cypher_refuses() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/semantic-checks", object_store).await;
+    for query in [
+        "WITH 1 AS n MATCH (n) RETURN n",
+        "MATCH (r) MATCH ()-[r]->() RETURN r",
+        "MATCH (r)-[r]->() RETURN r",
+        "MATCH (a)-[r]->(b)-[r]->(c) RETURN a",
+        "RETURN 1 AND true AS x",
+        "RETURN NOT 'x' AS x",
+        "RETURN [1] XOR false AS x",
+        "MATCH (a) SET b.x = 1",
+        "MATCH (a) DELETE b",
+        "MATCH (a) REMOVE b:L",
+    ] {
+        let error = shard
+            .execute_cypher(QueryContext::new("cell-a", "semantic"), query)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{query} ran"));
+        assert!(
+            matches!(error, GraphError::QueryParse { .. }),
+            "{query}: {error:?}"
+        );
+    }
+    for query in [
+        "MATCH ()-[r]->() MATCH ()-[r]->() RETURN count(*)",
+        "MATCH (n) WITH n MATCH (n)-->(m) RETURN count(*)",
+        "WITH 1 AS x RETURN x AND true AS y",
+        "MATCH (a:Nothing) SET a.x = 1",
+        "MATCH (a:Nothing) DETACH DELETE a",
+    ] {
+        let outcome = shard
+            .execute_cypher(QueryContext::new("cell-a", "semantic-ok"), query)
+            .await;
+        assert!(
+            !matches!(outcome, Err(GraphError::QueryParse { .. })),
+            "{query}: {outcome:?}"
+        );
+    }
+    shard.close().await.unwrap();
+}
+
+/// Writes inside the row pipeline: UNWIND rows feed a CREATE, and the
+/// clauses after it see what each row created (openCypher TCK: `UNWIND …
+/// CREATE … RETURN`, `CREATE … RETURN`).
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn unwind_create_return_binds_what_each_row_created() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/write-pipeline", object_store).await;
+    let int = |v: i64| QueryValue::Property(VertexPropertyValue::from_i64(v));
+    let rows = |output: QueryOutput| match output {
+        QueryOutput::Rows(rows) => rows
+            .rows
+            .into_iter()
+            .map(|row| row.values)
+            .collect::<Vec<_>>(),
+        other => panic!("expected rows, got {other:?}"),
+    };
+    let run = |key: &'static str, query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(QueryContext::new("cell-a", key), query)
+                .await
+                .unwrap_or_else(|error| panic!("{query}: {error}"))
+        }
+    };
+    assert_eq!(
+        rows(
+            run(
+                "p1",
+                "UNWIND [1, 2, 3] AS x CREATE (n:N {num: x}) RETURN n.num AS num"
+            )
+            .await
+        ),
+        vec![vec![int(1)], vec![int(2)], vec![int(3)]]
+    );
+    assert_eq!(
+        rows(
+            run(
+                "p2",
+                "UNWIND [1, 2, 3, 4, 5] AS x CREATE ()-[r:R {num: x}]->() \
+                 WITH r WHERE r.num % 2 = 0 RETURN r.num AS num"
+            )
+            .await
+        ),
+        vec![vec![int(2)], vec![int(4)]]
+    );
+    assert_eq!(
+        rows(
+            run(
+                "p3",
+                "UNWIND [1, 2, 3] AS x CREATE (n:M {num: x}) RETURN sum(n.num) AS s"
+            )
+            .await
+        ),
+        vec![vec![int(6)]]
+    );
+    assert_eq!(
+        rows(run("p4", "CREATE (a:Z {v: 7}) RETURN a.v AS v").await),
+        vec![vec![int(7)]]
+    );
+    let count = shard
+        .execute_cypher_rows(
+            QueryContext::new("cell-a", "p-read"),
+            "MATCH (n:N) RETURN count(*) AS c",
+        )
+        .await
+        .unwrap();
+    assert_eq!(count.rows, vec![QueryRow::new(vec![QueryValue::Count(3)])]);
+    shard.close().await.unwrap();
+}
+
+/// Queries without MATCH start from one empty row (openCypher TCK: ~1,200
+/// scenarios refused before), and the expression forms the TCK exercises:
+/// XOR, `^`, subscripts, slices, list concatenation, hex/octal literals.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn queries_without_match_project_one_row_of_expressions() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/patternless", object_store).await;
+    let int = |v: i64| QueryValue::Property(VertexPropertyValue::from_i64(v));
+    let list = |v: &[i64]| QueryValue::List(v.iter().map(|x| int(*x)).collect());
+    let boolean = |v: bool| QueryValue::Property(VertexPropertyValue::Bool(v));
+    let cases: Vec<(&str, Vec<Vec<QueryValue>>)> =
+        vec![
+        ("RETURN 1 + 2 AS a", vec![vec![int(3)]]),
+        (
+            "RETURN 1 AS x UNION RETURN 2 AS x",
+            vec![vec![int(1)], vec![int(2)]],
+        ),
+        (
+            "WITH [1, 2, 3] AS xs UNWIND xs AS x RETURN x",
+            vec![vec![int(1)], vec![int(2)], vec![int(3)]],
+        ),
+        (
+            "RETURN true XOR false AS a, true XOR true AS b, null XOR true AS c",
+            vec![vec![
+                QueryValue::Property(VertexPropertyValue::Bool(true)),
+                QueryValue::Property(VertexPropertyValue::Bool(false)),
+                QueryValue::Null,
+            ]],
+        ),
+        (
+            "RETURN 2 ^ 3 AS a",
+            vec![vec![QueryValue::Property(VertexPropertyValue::Float(
+                QueryFloat(8.0),
+            ))]],
+        ),
+        (
+            "RETURN [1, 2, 3][1] AS a, [1, 2, 3][-1] AS b, {k: 7}['k'] AS c",
+            vec![vec![int(2), int(3), int(7)]],
+        ),
+        (
+            "RETURN [1, 2, 3, 4][1..3] AS a, [1, 2, 3][..-1] AS b, [1, 2, 3][2..] AS c",
+            vec![vec![list(&[2, 3]), list(&[1, 2]), list(&[3])]],
+        ),
+        (
+            "RETURN [1] + [2, 3] AS a, [1] + 2 AS b, 0 + [1] AS c",
+            vec![vec![list(&[1, 2, 3]), list(&[1, 2]), list(&[0, 1])]],
+        ),
+        ("RETURN 0x1F AS a, 0o17 AS b", vec![vec![int(31), int(15)]]),
+        (
+            "RETURN range(1, 3) AS a, range(0, 10, 5) AS b, range(3, 1) AS c, range(5, 1, -2) AS d",
+            vec![vec![list(&[1, 2, 3]), list(&[0, 5, 10]), list(&[]), list(&[5, 3, 1])]],
+        ),
+        (
+            "RETURN rand() >= 0 AND rand() < 1 AS a",
+            vec![vec![boolean(true)]],
+        ),
+        (
+            "UNWIND range(1, 2) AS x WITH rand() AS r RETURN count(DISTINCT r) AS c",
+            vec![vec![QueryValue::Count(2)]],
+        ),
+        (
+            "RETURN any(x IN [1, 2] WHERE x = 2) AS a, all(x IN [1, 2] WHERE x > 0) AS b, \
+             none(x IN [1, 2] WHERE x > 1) AS c, single(x IN [1, 2] WHERE x > 1) AS d, \
+             any(x IN [null, 1] WHERE x = 2) AS e, all(x IN [] WHERE x = 1) AS f, \
+             single(x IN [1, 2] WHERE x > 0) AS g",
+            vec![vec![
+                boolean(true),
+                boolean(true),
+                boolean(false),
+                boolean(true),
+                QueryValue::Null,
+                boolean(true),
+                boolean(false),
+            ]],
+        ),
+        (
+            "WITH [[1, 2], [3]] AS ls UNWIND ls AS l WITH l WHERE any(x IN l WHERE x = 3) RETURN l",
+            vec![vec![list(&[3])]],
+        ),
+    ];
+    for (query, expected) in cases {
+        let rows = shard
+            .execute_cypher_rows(QueryContext::new("cell-a", "patternless"), query)
+            .await
+            .unwrap_or_else(|error| panic!("{query}: {error}"));
+        let got: Vec<Vec<QueryValue>> = rows.rows.into_iter().map(|row| row.values).collect();
+        assert_eq!(got, expected, "{query}");
+    }
+    shard.close().await.unwrap();
+}
+
+/// Late materialisation in the streaming top-k: candidates decode only the
+/// properties the query reads. Nulls sort first in DESC, ties fall to the
+/// second key, a WHERE on another property filters, and a projected third
+/// property still comes back — checked against an independent sort.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn streaming_top_k_decodes_only_the_properties_it_reads() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/top-k-projected",
+        object_store,
+        GraphOpenOptions::default(),
+    )
+    .await
+    .unwrap();
+    const PEOPLE: u64 = 5_000;
+    let person = |id: u64| {
+        let mut properties = BTreeMap::from([
+            (
+                "name".to_string(),
+                VertexPropertyValue::String(format!("p{id}")),
+            ),
+            (
+                "city".to_string(),
+                VertexPropertyValue::String(format!("c{}", id % 3)),
+            ),
+            (
+                "bio".to_string(),
+                VertexPropertyValue::String("x".repeat(64)),
+            ),
+        ]);
+        if !id.is_multiple_of(97) {
+            properties.insert(
+                "age".to_string(),
+                VertexPropertyValue::from_i64((id % 90) as i64),
+            );
+        }
+        VertexMetadata {
+            labels: BTreeSet::from(["Person".to_string()]),
+            properties,
+        }
+    };
+    shard
+        .merge_vertex_metadata_batch("cell-a", (0..PEOPLE).map(|id| (id, person(id))), None)
+        .await
+        .unwrap();
+
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new("cell-a", "top-k-projected"),
+            "MATCH (p:Person) WHERE p.city <> 'c1' \
+             RETURN p.name AS name, p.age AS age ORDER BY p.age DESC, name LIMIT 9",
+        )
+        .await
+        .unwrap();
+    let mut expected: Vec<(Option<i64>, String)> = (0..PEOPLE)
+        .filter(|id| id % 3 != 1)
+        .map(|id| {
+            (
+                (!id.is_multiple_of(97)).then_some((id % 90) as i64),
+                format!("p{id}"),
+            )
+        })
+        .collect();
+    // DESC puts null first; then larger ages; ties by name ascending.
+    expected.sort_by(|a, b| match (a.0, b.0) {
+        (None, None) => a.1.cmp(&b.1),
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (Some(x), Some(y)) => y.cmp(&x).then_with(|| a.1.cmp(&b.1)),
+    });
+    let expected: Vec<QueryRow> = expected
+        .into_iter()
+        .take(9)
+        .map(|(age, name)| {
+            QueryRow::new(vec![
+                QueryValue::Property(VertexPropertyValue::String(name)),
+                age.map_or(QueryValue::Null, |age| {
+                    QueryValue::Property(VertexPropertyValue::from_i64(age))
+                }),
+            ])
+        })
+        .collect();
+    assert_eq!(rows.rows, expected);
+    shard.close().await.unwrap();
+}
+
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn streamed_queries_page_a_label_larger_than_the_candidate_limit() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/streamed-label-pages",
+        object_store,
+        GraphOpenOptions {
+            limits: GraphLimits {
+                max_query_index_candidates: 4_500,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    // 5,000 `Msg` seeds: more than one stream chunk (4,096) and than the
+    // candidate limit, which collecting the label up front was refused on.
+    const MESSAGES: u64 = 5_000;
+    shard
+        .merge_vertex_metadata_batch(
+            "reddit-home",
+            (0..MESSAGES).map(|id| {
+                (
+                    id,
+                    VertexMetadata {
+                        labels: BTreeSet::from(["Msg".to_string()]),
+                        properties: BTreeMap::new(),
+                    },
+                )
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut mutations: Vec<_> = (0..MESSAGES)
+        .map(|m| typed_mutation("reddit-home", "T", m, 10_000 + m % 50, &format!("t-{m}")))
+        .collect();
+    mutations.extend((0..50_u64).flat_map(|t| {
+        [1, 2].map(|k| {
+            typed_mutation(
+                "reddit-home",
+                "U",
+                10_000 + t,
+                20_000 + t * 2 + k,
+                &format!("u-{t}-{k}"),
+            )
+        })
+    }));
+    shard
+        .write_edge_mutations_batch("reddit-home", mutations)
+        .await
+        .unwrap();
+
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "streamed-label-count"),
+            "MATCH (m:Msg)-[:T]->(t)-[:U]->(u) RETURN count(*) AS c",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.rows,
+        vec![QueryRow::new(vec![QueryValue::Count(MESSAGES * 2)])]
+    );
+
+    // Top-k over the same seeds keeps the full sort's answer.
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "streamed-label-top-k"),
+            "MATCH (m:Msg)-[:T]->(t)-[:U]->(u) RETURN m.id AS m, u.id AS u ORDER BY m DESC, u LIMIT 3",
+        )
+        .await
+        .unwrap();
+    let id = |v: u64| QueryValue::VertexId(v);
+    // m = 4999 → t = 10049 → u ∈ {20099, 20100}; then m = 4998 → t = 10048 → u = 20097.
+    assert_eq!(
+        rows.rows,
+        vec![
+            QueryRow::new(vec![id(4_999), id(20_099)]),
+            QueryRow::new(vec![id(4_999), id(20_100)]),
+            QueryRow::new(vec![id(4_998), id(20_097)]),
+        ]
+    );
+    shard.close().await.unwrap();
+}
+
+/// Pattern predicates — LSQB q8/q9's anti-joins and an existence filter on a
+/// write — against answers computed here from the written edges.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn pattern_predicates_match_independent_answers() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-pattern-predicates", object_store).await;
+    let (knows, _) = write_scale_gap_graph(&shard).await;
+    let p = |id: u64| !id.is_multiple_of(5);
+    let count_of = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            match shard
+                .execute_cypher_rows(
+                    QueryContext::new("reddit-home", "pattern-predicates"),
+                    query,
+                )
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+                .as_slice()
+            {
+                [row] => match row.values.as_slice() {
+                    [QueryValue::Count(count)] => *count as usize,
+                    other => panic!("{query}: {other:?}"),
+                },
+                other => panic!("{query}: {other:?}"),
+            }
+        }
+    };
+    // Undirected K: each relationship from both ends, a self-loop once.
+    let halves: Vec<(usize, u64, u64)> = knows
+        .iter()
+        .enumerate()
+        .flat_map(|(r, &(s, d))| {
+            if s == d {
+                vec![(r, s, d)]
+            } else {
+                vec![(r, s, d), (r, d, s)]
+            }
+        })
+        .collect();
+    let adjacent = |a: u64, b: u64| {
+        knows
+            .iter()
+            .any(|&(s, d)| (s, d) == (a, b) || (s, d) == (b, a))
+    };
+    let mut two_hop = 0;
+    let mut open_two_hop = 0;
+    for &(r1, p1, p2) in &halves {
+        for &(r2, from, p3) in &halves {
+            if r1 == r2 || from != p2 || !(p(p1) && p(p2) && p(p3)) || p1 == p3 {
+                continue;
+            }
+            two_hop += 1;
+            if !adjacent(p1, p3) {
+                open_two_hop += 1;
+            }
+        }
+    }
+    assert_eq!(
+        count_of("MATCH (a:P)-[:K]-(b:P)-[:K]-(c:P) WHERE a <> c RETURN count(*) AS n").await,
+        two_hop
+    );
+    // LSQB q9's shape: the anti-join drops the closed wedges.
+    assert_eq!(
+        count_of("MATCH (a:P)-[:K]-(b:P)-[:K]-(c:P) WHERE NOT (a)-[:K]-(c) AND a <> c RETURN count(*) AS n")
+            .await,
+        open_two_hop
+    );
+    // q8's shape on directed edges: a -> b -> c with no a -> c.
+    let directed = knows
+        .iter()
+        .enumerate()
+        .flat_map(|(r1, &(a, b))| {
+            knows
+                .iter()
+                .enumerate()
+                .filter(move |&(r2, &(from, _))| r1 != r2 && from == b)
+                .map(move |(_, &(_, c))| (a, c))
+        })
+        .filter(|&(a, c)| !knows.contains(&(a, c)))
+        .count();
+    assert_eq!(
+        count_of("MATCH (a)-[:K]->(b)-[:K]->(c) WHERE NOT (a)-[:K]->(c) RETURN count(*) AS n")
+            .await,
+        directed
+    );
+    // A write filtered by a pattern: vertices with no outgoing K. Every vertex
+    // here has one, so the label lands on none, then on all once negated.
+    let sinks = (0..300_u64)
+        .filter(|v| !knows.iter().any(|(s, _)| s == v))
+        .count();
+    shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "pattern-predicate-write"),
+            "MATCH (a:Q) WHERE NOT (a)-[:K]->() SET a.sink = true",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        count_of("MATCH (a:Q) WHERE a.sink = true RETURN count(*) AS n").await,
+        sinks
+    );
+    shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "pattern-predicate-write-2"),
+            "MATCH (a:Q) WHERE (a)-[:K]->() SET a.source = true",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        count_of("MATCH (a:Q) WHERE a.source = true RETURN count(*) AS n").await,
+        300 - sinks
+    );
+    shard.close().await.unwrap();
+}
+
+/// Counting with multiplicities (`try_execute_factorized_count`) against
+/// answers computed here: chains over distinct types, the same type twice
+/// where a conjunct proves the relationships differ, `count(DISTINCT …)`,
+/// and a same-type shape it must leave to the row path.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn factorized_counts_match_independent_answers() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-factorized-counts", object_store).await;
+    let (knows, rated) = write_scale_gap_graph(&shard).await;
+    let p = |id: u64| !id.is_multiple_of(5);
+    let count_of = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            let rows = shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "factorized-counts"), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows;
+            match rows.as_slice() {
+                [row] => match row.values.as_slice() {
+                    [QueryValue::Count(count)] => *count as usize,
+                    other => panic!("{query}: {other:?}"),
+                },
+                other => panic!("{query}: {other:?}"),
+            }
+        }
+    };
+    let rated_from = |v: u64| rated.iter().filter(move |(s, _)| *s == v);
+
+    // a -K-> b -R-> c: every R relationship counts, parallel ones too.
+    let chain: usize = knows.iter().map(|&(_, b)| rated_from(b).count()).sum();
+    assert_eq!(
+        count_of("MATCH (a)-[:K]->(b)-[:R]->(c) RETURN count(*) AS n").await,
+        chain
+    );
+    assert_eq!(
+        count_of("MATCH (a)-[:K]->(b)-[:R]->(c) RETURN count(c) AS n").await,
+        chain
+    );
+    let distinct_c: BTreeSet<u64> = knows
+        .iter()
+        .flat_map(|&(_, b)| rated_from(b).map(|&(_, c)| c))
+        .collect();
+    assert_eq!(
+        count_of("MATCH (a)-[:K]->(b)-[:R]->(c) RETURN count(DISTINCT c) AS n").await,
+        distinct_c.len()
+    );
+    // Labels on the chain's ends.
+    let labelled: usize = knows
+        .iter()
+        .filter(|&&(a, _)| p(a))
+        .map(|&(_, b)| rated_from(b).filter(|&&(_, c)| p(c)).count())
+        .sum();
+    assert_eq!(
+        count_of("MATCH (a:P)-[:K]->(b)-[:R]->(c:P) RETURN count(*) AS n").await,
+        labelled
+    );
+    // R twice into one c, its sources kept apart by `b <> d`.
+    let converging: usize = knows
+        .iter()
+        .flat_map(|&(_, b)| rated_from(b).map(move |&(_, c)| (b, c)))
+        .map(|(b, c)| rated.iter().filter(|&&(d, dst)| dst == c && d != b).count())
+        .sum();
+    assert_eq!(
+        count_of("MATCH (a)-[:K]->(b)-[:R]->(c)<-[:R]-(d) WHERE b <> d RETURN count(*) AS n").await,
+        converging
+    );
+    // Without that conjunct the two R patterns may bind one relationship
+    // (b = d), which Cypher forbids: the row path answers it.
+    let unproved: usize = knows
+        .iter()
+        .flat_map(|&(_, b)| {
+            rated
+                .iter()
+                .enumerate()
+                .filter(move |(_, (s, _))| *s == b)
+                .map(|(r1, &(_, c))| (r1, c))
+        })
+        .map(|(r1, c)| {
+            rated
+                .iter()
+                .enumerate()
+                .filter(|&(r2, &(_, dst))| dst == c && r2 != r1)
+                .count()
+        })
+        .sum();
+    assert_eq!(
+        count_of("MATCH (a)-[:K]->(b)-[:R]->(c)<-[:R]-(d) RETURN count(*) AS n").await,
+        unproved
+    );
+    // GAP's triangle count: one type three times, kept apart by an order on
+    // ids. Mutual pairs are two relationships between one pair of vertices;
+    // the second triangle has one.
+    let triangle_edges = [
+        (500, 501),
+        (501, 502),
+        (502, 500),
+        (503, 504),
+        (504, 503),
+        (504, 505),
+        (505, 503),
+    ];
+    shard
+        .write_edge_mutations_batch(
+            "reddit-home",
+            triangle_edges
+                .iter()
+                .map(|&(s, d)| typed_mutation("reddit-home", "K", s, d, &format!("tri-{s}-{d}")))
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+    let knows: Vec<(u64, u64)> = knows.iter().copied().chain(triangle_edges).collect();
+    let between = |u: u64, v: u64| {
+        knows
+            .iter()
+            .filter(|&&(s, d)| (s, d) == (u, v) || (s, d) == (v, u))
+            .count()
+    };
+    let mut neighbours: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    for &(s, d) in &knows {
+        if s != d {
+            neighbours.entry(s).or_default().insert(d);
+            neighbours.entry(d).or_default().insert(s);
+        }
+    }
+    let mut triangles = 0;
+    for (&a, around) in &neighbours {
+        for &b in around.iter().filter(|&&b| b > a) {
+            for &c in neighbours[&b]
+                .iter()
+                .filter(|&&c| c > b && around.contains(&c))
+            {
+                triangles += between(a, b) * between(b, c) * between(c, a);
+            }
+        }
+    }
+    assert!(triangles > 0);
+    assert_eq!(
+        count_of(
+            "MATCH (a)-[:K]-(b)-[:K]-(c)-[:K]-(a) WHERE a.id < b.id AND b.id < c.id RETURN count(*) AS n"
+        )
+        .await,
+        triangles
+    );
+    shard.close().await.unwrap();
+}
+
+/// `SET x.p = <expression>` read from the row: each row sees what earlier
+/// rows of the same write left (three rows binding one node increment it
+/// three times, as in Cypher), a null result removes the property, and the
+/// value may be a CASE or another node's property.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn set_expressions_read_the_row_and_earlier_rows() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-set-expressions", object_store).await;
+    shard
+        .merge_vertex_metadata_batch(
+            "reddit-home",
+            [(1, 1), (2, 10), (3, 100)].map(|(id, v): (u64, u64)| {
+                (
+                    id,
+                    VertexMetadata::default()
+                        .with_label("C")
+                        .with_property("v", VertexPropertyValue::Integer(v))
+                        .with_property("w", VertexPropertyValue::Integer(5)),
+                )
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let write = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(QueryContext::new("reddit-home", query), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"));
+        }
+    };
+    write("MATCH (n:C) SET n.v = n.v + 1").await;
+    write("MATCH (a:C {id: 1}), (b:C {id: 2}) SET a.v = b.v * 10").await;
+    write("MATCH (n:C {id: 1}), (m:C) SET n.v = n.v + 1").await;
+    write("MATCH (n:C {id: 3}) SET n.w = n.missing").await;
+    write("MATCH (n:C) SET n.size = CASE WHEN n.v > 50 THEN 'big' ELSE 'small' END").await;
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "set-expressions-read"),
+            "MATCH (n:C) RETURN n.id AS id, n.v AS v, n.w AS w, n.size AS size ORDER BY id",
+        )
+        .await
+        .unwrap()
+        .rows;
+    let int = |v: u64| QueryValue::Property(VertexPropertyValue::Integer(v));
+    let text = |v: &str| QueryValue::Property(VertexPropertyValue::String(v.to_string()));
+    assert_eq!(
+        rows,
+        vec![
+            // 1 -> 2, then 11 * 10 = 110, then +1 per row of three.
+            QueryRow::new(vec![QueryValue::VertexId(1), int(113), int(5), text("big")]),
+            QueryRow::new(vec![
+                QueryValue::VertexId(2),
+                int(11),
+                int(5),
+                text("small")
+            ]),
+            QueryRow::new(vec![
+                QueryValue::VertexId(3),
+                int(101),
+                QueryValue::Null,
+                text("big")
+            ]),
+        ]
+    );
+    shard.close().await.unwrap();
+}
+
+/// B1: one statement's metadata changes commit together. `SET a.v, b.v` used
+/// to commit once per vertex, so a reader between the commits saw one side
+/// changed; a relationship change in the same statement was a third commit.
+/// And each change is a delta on the stored record, so a key written by
+/// someone else after this statement read the vertex is kept.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn a_statement_commits_its_metadata_once_as_deltas() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-set-atomic", object_store).await;
+    shard
+        .merge_vertex_metadata_batch(
+            "reddit-home",
+            [1u64, 2].map(|id| {
+                (
+                    id,
+                    VertexMetadata::default()
+                        .with_label("C")
+                        .with_property("v", VertexPropertyValue::Integer(0)),
+                )
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let run = |key: &'static str, query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(QueryContext::new("reddit-home", key), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"));
+        }
+    };
+    run(
+        "set-atomic-create",
+        "MATCH (a:C {id: 1}), (b:C {id: 2}) CREATE (a)-[:R]->(b)",
+    )
+    .await;
+    let commits = || {
+        shard
+            .operation_metrics
+            .write_commits
+            .load(Ordering::Relaxed)
+    };
+
+    let before = commits();
+    run(
+        "set-atomic-set",
+        "MATCH (a:C {id: 1})-[r:R]->(b:C {id: 2}) SET a.v = 7, b.v = 7, r.w = 7",
+    )
+    .await;
+    assert_eq!(
+        commits() - before,
+        1,
+        "two vertices and a relationship, one commit"
+    );
+
+    // A delta from a statement that read the vertex before `y` was written.
+    shard
+        .merge_vertex_metadata_batch(
+            "reddit-home",
+            [(
+                1u64,
+                VertexMetadata::default().with_property("y", VertexPropertyValue::Integer(5)),
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+    let mut delta = crate::shard::VertexDelta::default();
+    delta
+        .properties
+        .set
+        .insert("x".to_string(), VertexPropertyValue::Integer(1));
+    shard
+        .apply_statement_metadata(
+            "reddit-home",
+            vec![(1, delta)],
+            Vec::new(),
+            &Default::default(),
+            1,
+        )
+        .await
+        .unwrap();
+
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "set-atomic-read"),
+            "MATCH (a:C {id: 1})-[r:R]->(b:C {id: 2}) RETURN a.v, b.v, r.w, a.x, a.y",
+        )
+        .await
+        .unwrap()
+        .rows;
+    let int = |v: u64| QueryValue::Property(VertexPropertyValue::Integer(v));
+    assert_eq!(
+        rows,
+        vec![QueryRow::new(vec![int(7), int(7), int(7), int(1), int(5)])]
+    );
+    shard.close().await.unwrap();
+}
+
+/// `MATCH (n:L) RETURN count(*)` reads a transactional per-label counter. The
+/// first count backfills the counters (data written before them included),
+/// and every later label change — create, SET/REMOVE label, delete, detach
+/// delete — keeps them equal to an independent count of the label index.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn label_counts_stay_equal_to_the_label_index() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/label-counts", object_store).await;
+    shard
+        .merge_vertex_metadata_batch(
+            "reddit-home",
+            (1u64..=20).map(|id| {
+                let metadata = VertexMetadata::default().with_label("P");
+                let metadata = if id % 2 == 0 {
+                    metadata.with_label("Q")
+                } else {
+                    metadata
+                };
+                (id, metadata)
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let count = |query: String| {
+        let shard = &shard;
+        async move {
+            match shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "label-count"), &query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+                .as_slice()
+            {
+                [row] => match row.values.as_slice() {
+                    [QueryValue::Count(count)] => *count,
+                    other => panic!("{query}: {other:?}"),
+                },
+                other => panic!("{query}: {other:?}"),
+            }
+        }
+    };
+    let check = |label: &'static str| {
+        let count = &count;
+        async move {
+            let fast = count(format!("MATCH (n:{label}) RETURN count(*)")).await;
+            let fast_named = count(format!("MATCH (n:{label}) RETURN count(n)")).await;
+            let scanned = count(format!("MATCH (n:{label}) WHERE n.id >= 0 RETURN count(*)")).await;
+            assert_eq!((fast, fast_named), (scanned, scanned), "label {label}");
+            fast
+        }
+    };
+    let write = |key: &'static str, query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(QueryContext::new("reddit-home", key), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"));
+        }
+    };
+    // The first count backfills (and answers by scanning); later ones use it.
+    assert_eq!(check("P").await, 20);
+    assert!(shard
+        .read_remote(&keys::vertex_label_counts_ready("reddit-home"))
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(check("Q").await, 10);
+    assert_eq!(check("Missing").await, 0);
+
+    write("label-count-create", "CREATE (:P {id: 100})").await;
+    write("label-count-add", "MATCH (n:P {id: 1}) SET n:Q").await;
+    write("label-count-remove", "MATCH (n:P {id: 2}) REMOVE n:Q").await;
+    shard
+        .delete_vertex("reddit-home", 3, "label-count-delete")
+        .await
+        .unwrap();
+    shard
+        .detach_delete_vertex("reddit-home", 4, "label-count-detach")
+        .await
+        .unwrap();
+    assert_eq!(check("P").await, 19);
+    assert_eq!(check("Q").await, 9);
+    shard.close().await.unwrap();
+}
+
+/// A batched relationship CREATE between labelled endpoints skips rows whose
+/// endpoint is missing or lacks the label (they match nothing, as in Neo4j)
+/// and creates the rest, instead of failing the whole batch.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn a_batched_create_skips_rows_whose_endpoints_do_not_match() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/batched-create-unmatched", object_store).await;
+    shard
+        .merge_vertex_metadata_batch(
+            "reddit-home",
+            [(1u64, "P"), (2, "P"), (3, "Q")]
+                .map(|(id, label)| (id, VertexMetadata::default().with_label(label))),
+            None,
+        )
+        .await
+        .unwrap();
+    let relationship = |src: u64, dst: u64| RelationshipMutation {
+        cell_id: "reddit-home".to_string(),
+        edge_type: "R".to_string(),
+        src,
+        dst,
+        relationship_id: 0,
+        metadata: EdgeMetadata::default().with_property("w", VertexPropertyValue::Integer(src)),
+    };
+    let result = shard
+        .create_relationships_batch_between_labeled_vertices(
+            "reddit-home",
+            "R",
+            // 1->2 matches; 1->9 has no endpoint; 2->3 has the wrong label.
+            [relationship(1, 2), relationship(1, 9), relationship(2, 3)],
+            "batched-create-unmatched",
+            "P",
+            "P",
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.relationships_inserted, 1);
+    assert!(shard.edge_exists("reddit-home", "R", 1, 2).await.unwrap());
+    assert!(!shard.edge_exists("reddit-home", "R", 1, 9).await.unwrap());
+    assert!(!shard.edge_exists("reddit-home", "R", 2, 3).await.unwrap());
+    shard.close().await.unwrap();
+}
+
+/// `count(x)` over a bare node variable counts by identity without hydrating
+/// `x`: rows for `count`, nodes for `count(DISTINCT)`, nothing for an
+/// unmatched OPTIONAL, and a node with no properties still counts.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn counting_a_node_variable_counts_identities() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-count-identity", object_store).await;
+    shard
+        .merge_vertex_metadata_batch(
+            "reddit-home",
+            [1u64, 2, 3, 4].map(|id| {
+                let metadata = VertexMetadata::default().with_label("C");
+                let metadata = if id == 4 {
+                    metadata
+                } else {
+                    metadata.with_property("v", VertexPropertyValue::Integer(id))
+                };
+                (id, metadata)
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    for (key, query) in [
+        (
+            "count-id-e1",
+            "MATCH (a:C {id: 1}), (b:C {id: 2}) CREATE (a)-[:R]->(b)",
+        ),
+        (
+            "count-id-e2",
+            "MATCH (a:C {id: 1}), (b:C {id: 2}) CREATE (a)-[:R]->(b)",
+        ),
+        (
+            "count-id-e3",
+            "MATCH (a:C {id: 1}), (b:C {id: 4}) CREATE (a)-[:R]->(b)",
+        ),
+    ] {
+        shard
+            .execute_cypher(QueryContext::new("reddit-home", key), query)
+            .await
+            .unwrap_or_else(|err| panic!("{query}: {err}"));
+    }
+    let one = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "count-id-read"), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+        }
+    };
+    let count = QueryValue::Count;
+    assert_eq!(
+        one("MATCH (a:C {id: 1})-[:R]->(x) RETURN count(x), count(DISTINCT x)").await,
+        vec![QueryRow::new(vec![count(3), count(2)])]
+    );
+    assert_eq!(
+        one("MATCH (a:C {id: 3}) OPTIONAL MATCH (a)-[:R]->(x) RETURN count(x)").await,
+        vec![QueryRow::new(vec![count(0)])]
+    );
+    shard.close().await.unwrap();
+}
+
+/// `shortestPath` against breadth-first search done here: the length for
+/// directed and undirected searches, a returned path that walks real edges
+/// from its start to its end, and no row when nothing connects the pair.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn shortest_paths_match_an_independent_breadth_first_search() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-shortest-paths", object_store).await;
+    const N: u64 = 200;
+    let edges: Vec<(u64, u64)> = (0..N)
+        .flat_map(|v| [(v, (v * 7 + 3) % N), (v, (v * 13 + 11) % N)])
+        .filter(|(s, d)| s != d && *s < 190)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    shard
+        .write_edge_mutations_batch(
+            "reddit-home",
+            edges
+                .iter()
+                .map(|&(s, d)| typed_mutation("reddit-home", "E", s, d, &format!("e-{s}-{d}")))
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+    let distance = |from: u64, to: u64, undirected: bool| {
+        let mut seen = BTreeMap::from([(from, 0_u64)]);
+        let mut frontier = vec![from];
+        while !frontier.is_empty() && !seen.contains_key(&to) {
+            let mut next = Vec::new();
+            for &v in &frontier {
+                for &(s, d) in &edges {
+                    let w = if s == v {
+                        d
+                    } else if undirected && d == v {
+                        s
+                    } else {
+                        continue;
+                    };
+                    if !seen.contains_key(&w) {
+                        seen.insert(w, seen[&v] + 1);
+                        next.push(w);
+                    }
+                }
+            }
+            frontier = next;
+        }
+        seen.get(&to).copied()
+    };
+    for (from, to) in (0..30_u64)
+        .map(|k| ((k * 17) % N, (k * 31 + 5) % N))
+        .filter(|(a, b)| a != b)
+    {
+        for undirected in [false, true] {
+            let arrow = if undirected { "-" } else { "->" };
+            let query = format!(
+                "MATCH p = shortestPath((a {{id: {from}}})-[:E*]{arrow}(b {{id: {to}}})) RETURN length(p) AS len, nodes(p) AS ns"
+            );
+            let rows = shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "shortest-paths"), &query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows;
+            let expected = distance(from, to, undirected);
+            let Some(expected) = expected else {
+                assert!(rows.is_empty(), "{query}: {rows:?}");
+                continue;
+            };
+            let [row] = rows.as_slice() else {
+                panic!("{query}: {rows:?}");
+            };
+            assert_eq!(row.values[0], QueryValue::Count(expected), "{query}");
+            let QueryValue::List(nodes) = &row.values[1] else {
+                panic!("{query}: {row:?}");
+            };
+            let ids: Vec<u64> = nodes
+                .iter()
+                .map(|node| match node {
+                    QueryValue::Node(node) => node.id,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(
+                (ids.first(), ids.last()),
+                (Some(&from), Some(&to)),
+                "{query}"
+            );
+            for pair in ids.windows(2) {
+                let forward = edges.contains(&(pair[0], pair[1]));
+                let backward = undirected && edges.contains(&(pair[1], pair[0]));
+                assert!(forward || backward, "{query}: no edge {pair:?}");
+            }
+        }
+    }
+    shard.close().await.unwrap();
+}
+
+/// A counted query whose live rows for a whole chunk of seeds pass the
+/// intermediate-row limit halves the chunk until they fit — hubs, as in a
+/// Kronecker graph's triangle count — and still counts exactly.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn factorized_counts_halve_seed_chunks_that_overflow() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/factorized-halving",
+        object_store,
+        GraphOpenOptions {
+            limits: GraphLimits {
+                max_query_intermediate_rows: 30,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    shard
+        .merge_vertex_metadata_batch(
+            "reddit-home",
+            (0..10_u64).map(|hub| (hub, VertexMetadata::default().with_label("S"))),
+            None,
+        )
+        .await
+        .unwrap();
+    // Hub h -A-> spoke 100 + 10h + k -B-> back to h: 10 hubs x 10 spokes.
+    let mutations: Vec<_> = (0..10_u64)
+        .flat_map(|hub| {
+            (0..10_u64).flat_map(move |k| {
+                let spoke = 100 + 10 * hub + k;
+                [
+                    typed_mutation("reddit-home", "A", hub, spoke, &format!("a-{spoke}")),
+                    typed_mutation("reddit-home", "B", spoke, hub, &format!("b-{spoke}")),
+                ]
+            })
+        })
+        .collect();
+    shard
+        .write_edge_mutations_batch("reddit-home", mutations)
+        .await
+        .unwrap();
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "factorized-halving"),
+            "MATCH (s:S)-[:A]->(t)-[:B]->(s) RETURN count(*) AS n",
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![QueryRow::new(vec![QueryValue::Count(100)])]);
+    shard.close().await.unwrap();
+}
+
+/// Counting where nothing proves two same-type relationships apart, and
+/// across MATCH clauses — against answers computed here. One clause never
+/// binds a relationship twice; separate clauses may.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn factorized_counts_keep_uniqueness_per_clause() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/factorized-uniqueness", object_store).await;
+    let (knows, _) = write_scale_gap_graph(&shard).await;
+    // A few triangles, one with a mutual pair, and each vertex in a place.
+    let extra = [
+        (500, 501),
+        (501, 502),
+        (502, 500),
+        (503, 504),
+        (504, 503),
+        (504, 505),
+        (505, 503),
+    ];
+    shard
+        .write_edge_mutations_batch(
+            "reddit-home",
+            extra
+                .iter()
+                .map(|&(s, d)| typed_mutation("reddit-home", "K", s, d, &format!("x-{s}-{d}")))
+                .chain((0..300_u64).chain(500..506).map(|v| {
+                    typed_mutation("reddit-home", "IN", v, 1_000 + v % 3, &format!("in-{v}"))
+                }))
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+    let knows: Vec<(u64, u64)> = knows.iter().copied().chain(extra).collect();
+    let count_of = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            match shard
+                .execute_cypher_rows(
+                    QueryContext::new("reddit-home", "factorized-uniqueness"),
+                    query,
+                )
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+                .as_slice()
+            {
+                [row] => match row.values.as_slice() {
+                    [QueryValue::Count(count)] => *count as usize,
+                    other => panic!("{query}: {other:?}"),
+                },
+                other => panic!("{query}: {other:?}"),
+            }
+        }
+    };
+    // Undirected halves: (relationship, from, to); a self-loop once.
+    let halves: Vec<(usize, u64, u64)> = knows
+        .iter()
+        .enumerate()
+        .flat_map(|(r, &(s, d))| {
+            if s == d {
+                vec![(r, s, d)]
+            } else {
+                vec![(r, s, d), (r, d, s)]
+            }
+        })
+        .collect();
+    // (a)-[:K]-(b)-[:K]-(c): two different relationships through b.
+    let two_hop = halves
+        .iter()
+        .flat_map(|&(r1, _, b)| {
+            halves
+                .iter()
+                .filter(move |&&(r2, from, _)| from == b && r2 != r1)
+        })
+        .count();
+    assert_eq!(
+        count_of("MATCH (a)-[:K]-(b)-[:K]-(c) RETURN count(*) AS n").await,
+        two_hop
+    );
+    // Two clauses: the same relationship may serve both.
+    let indegree = |v: u64| knows.iter().filter(|&&(_, d)| d == v).count();
+    let across: usize = (0..300_u64)
+        .chain(500..506)
+        .map(|b| indegree(b) * indegree(b))
+        .sum();
+    assert_eq!(
+        count_of("MATCH (a)-[:K]->(b) MATCH (b)<-[:K]-(c) RETURN count(*) AS n").await,
+        across
+    );
+    // LSQB q3's shape: a K triangle (three different relationships, one
+    // clause) whose vertices share a place, each place from its own clause.
+    let place = |v: u64| 1_000 + v % 3;
+    let mut triangles = 0;
+    for &(r1, a, b) in &halves {
+        for &(r2, from_b, c) in &halves {
+            if from_b != b || r2 == r1 {
+                continue;
+            }
+            for &(r3, from_c, back) in &halves {
+                if from_c == c
+                    && back == a
+                    && r3 != r1
+                    && r3 != r2
+                    && place(a) == place(b)
+                    && place(b) == place(c)
+                {
+                    triangles += 1;
+                }
+            }
+        }
+    }
+    assert!(triangles > 0);
+    assert_eq!(
+        count_of(
+            "MATCH (a)-[:IN]->(p) MATCH (b)-[:IN]->(p) MATCH (c)-[:IN]->(p) \
+             MATCH (a)-[:K]-(b)-[:K]-(c)-[:K]-(a) RETURN count(*) AS n"
+        )
+        .await,
+        triangles
+    );
+    shard.close().await.unwrap();
+}
+
+/// A dense vertex's `DETACH DELETE` removes its structural edges and the
+/// relationships on them in a few batched transactions, reports both counts,
+/// leaves its neighbours' other edges and degree counters right, and is
+/// idempotent on retry.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn detach_delete_of_a_dense_vertex_batches_and_counts() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/detach-dense", object_store).await;
+    shard
+        .set_vertex_metadata(
+            "reddit-home",
+            1,
+            VertexMetadata::default().with_label("Hub"),
+        )
+        .await
+        .unwrap();
+    // 30 structural edges out, 10 in, and on 6 more pairs two parallel
+    // relationships each; neighbour 100 also keeps an edge of its own.
+    let mut mutations: Vec<_> = (100..130_u64)
+        .map(|v| typed_mutation("reddit-home", "OUT", 1, v, &format!("out-{v}")))
+        .chain(
+            (200..210_u64).map(|v| typed_mutation("reddit-home", "IN", v, 1, &format!("in-{v}"))),
+        )
+        .collect();
+    mutations.push(typed_mutation("reddit-home", "OUT", 100, 101, "other"));
+    shard
+        .write_edge_mutations_batch("reddit-home", mutations)
+        .await
+        .unwrap();
+    shard
+        .import_relationships_batch(
+            "reddit-home",
+            "REL",
+            (300..306_u64).flat_map(|v| {
+                (0..2_u64).map(move |k| RelationshipMutation {
+                    cell_id: "reddit-home".to_string(),
+                    edge_type: "REL".to_string(),
+                    src: 1,
+                    dst: v,
+                    relationship_id: 10_000 + v * 2 + k,
+                    metadata: EdgeMetadata::default(),
+                })
+            }),
+            "dense-rels",
+        )
+        .await
+        .unwrap();
+
+    let deleted = shard
+        .detach_delete_vertex("reddit-home", 1, "detach-dense")
+        .await
+        .unwrap();
+    assert!(deleted.vertex_deleted);
+    assert_eq!(deleted.incident_edges_deleted, 30 + 10 + 6);
+    assert_eq!(deleted.relationships_deleted, 12);
+    for v in 100..130_u64 {
+        assert!(!shard.edge_exists("reddit-home", "OUT", 1, v).await.unwrap());
+    }
+    for v in 300..306_u64 {
+        assert!(!shard.edge_exists("reddit-home", "REL", 1, v).await.unwrap());
+    }
+    assert!(shard
+        .edge_exists("reddit-home", "OUT", 100, 101)
+        .await
+        .unwrap());
+    // Degree counters: the hub's are gone, its neighbour's own edge stays.
+    assert_eq!(shard.out_degree("reddit-home", "OUT", 1).await.unwrap(), 0);
+    assert_eq!(
+        shard.out_degree("reddit-home", "OUT", 100).await.unwrap(),
+        1
+    );
+    assert_eq!(shard.out_degree("reddit-home", "IN", 205).await.unwrap(), 0);
+    let count = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", query), query)
+                .await
+                .unwrap()
+                .rows
+        }
+    };
+    let one = vec![QueryRow::new(vec![QueryValue::Count(1)])];
+    let none = vec![QueryRow::new(vec![QueryValue::Count(0)])];
+    assert_eq!(
+        count("MATCH ()-[r:OUT]->() RETURN count(r) AS n").await,
+        one
+    );
+    assert_eq!(
+        count("MATCH ()-[r:REL]->() RETURN count(r) AS n").await,
+        none
+    );
+    assert_eq!(
+        count("MATCH ()-[r:IN]->() RETURN count(r) AS n").await,
+        none
+    );
+    assert_eq!(
+        count("MATCH (a {id: 101})<-[:OUT]-(b) RETURN count(b) AS n").await,
+        one
+    );
+    // A retry with the same key answers what the delete did.
+    let retry = shard
+        .detach_delete_vertex("reddit-home", 1, "detach-dense")
+        .await
+        .unwrap();
+    assert_eq!(retry, deleted);
+    shard.close().await.unwrap();
+}
+
+/// Counting through OPTIONAL MATCH (LSQB q7's shape): each required row
+/// counts once per optional match, or once when there is none — against
+/// answers computed here, with a WHERE inside the OPTIONAL clause, two
+/// OPTIONAL clauses multiplying, and `count(x)` of an optional variable
+/// skipping its nulls.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn factorized_counts_through_optional_matches() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/factorized-optional", object_store).await;
+    let (knows, rated) = write_scale_gap_graph(&shard).await;
+    let p = |id: u64| !id.is_multiple_of(5);
+    let g = |id: u64| id % 4;
+    let count_of = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            match shard
+                .execute_cypher_rows(
+                    QueryContext::new("reddit-home", "factorized-optional"),
+                    query,
+                )
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+                .as_slice()
+            {
+                [row] => match row.values.as_slice() {
+                    [QueryValue::Count(count)] => *count as usize,
+                    other => panic!("{query}: {other:?}"),
+                },
+                other => panic!("{query}: {other:?}"),
+            }
+        }
+    };
+    let rated_into = |v: u64| rated.iter().filter(move |&&(_, d)| d == v);
+    let rated_from = |v: u64| rated.iter().filter(move |&&(s, _)| s == v);
+    let required: Vec<(u64, u64)> = knows.iter().copied().filter(|&(a, _)| p(a)).collect();
+    let one: usize = required
+        .iter()
+        .map(|&(_, b)| rated_into(b).count().max(1))
+        .sum();
+    assert_eq!(
+        count_of("MATCH (a:P)-[:K]->(b) OPTIONAL MATCH (b)<-[:R]-(c) RETURN count(*) AS n").await,
+        one
+    );
+    let two: usize = required
+        .iter()
+        .map(|&(_, b)| rated_into(b).count().max(1) * rated_from(b).count().max(1))
+        .sum();
+    assert_eq!(
+        count_of(
+            "MATCH (a:P)-[:K]->(b) OPTIONAL MATCH (b)<-[:R]-(c) OPTIONAL MATCH (b)-[:R]->(d) RETURN count(*) AS n"
+        )
+        .await,
+        two
+    );
+    let filtered: usize = required
+        .iter()
+        .map(|&(_, b)| rated_from(b).filter(|&&(_, d)| g(d) == 1).count().max(1))
+        .sum();
+    assert_eq!(
+        count_of(
+            "MATCH (a:P)-[:K]->(b) OPTIONAL MATCH (b)-[:R]->(d) WHERE d.g = 1 RETURN count(*) AS n"
+        )
+        .await,
+        filtered
+    );
+    let distinct: BTreeSet<u64> = required
+        .iter()
+        .flat_map(|&(_, b)| rated_into(b).map(|&(c, _)| c))
+        .collect();
+    assert_eq!(
+        count_of(
+            "MATCH (a:P)-[:K]->(b) OPTIONAL MATCH (b)<-[:R]-(c) RETURN count(DISTINCT c) AS n"
+        )
+        .await,
+        distinct.len()
+    );
+    let non_null: usize = required.iter().map(|&(_, b)| rated_into(b).count()).sum();
+    assert_eq!(
+        count_of("MATCH (a:P)-[:K]->(b) OPTIONAL MATCH (b)<-[:R]-(c) RETURN count(c) AS n").await,
+        non_null
+    );
+    shard.close().await.unwrap();
+}
+
+/// Triangle counts by intersection, against answers computed here: labels on
+/// some vertices only, two types, mutual pairs and self-loops counted as
+/// Cypher counts relationships, and a type with relationship records (parallel
+/// relationships) left to the matcher.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn counted_intersections_match_independent_triangle_counts() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/counted-intersections", object_store).await;
+    const N: u64 = 60;
+    shard
+        .merge_vertex_metadata_batch(
+            "reddit-home",
+            (0..N)
+                .filter(|v| v % 7 != 0)
+                .map(|v| (v, VertexMetadata::default().with_label("V"))),
+            None,
+        )
+        .await
+        .unwrap();
+    // Structural edges of two types, mutual pairs and self-loops included.
+    let mut structural: Vec<(&str, u64, u64)> = (0..N)
+        .flat_map(|v| {
+            [
+                ("K", v, (v * 7 + 3) % N),
+                ("K", v, (v + 1) % N),
+                ("J", v, (v * 11 + 5) % N),
+            ]
+        })
+        .collect();
+    structural.extend((0..N).step_by(5).map(|v| ("K", (v + 1) % N, v)));
+    structural.extend((0..N).step_by(13).map(|v| ("K", v, v)));
+    // Explicit triangles, one through every sixth vertex.
+    structural.extend(
+        (0..N - 2)
+            .step_by(6)
+            .flat_map(|v| [("K", v, v + 1), ("K", v + 1, v + 2), ("K", v + 2, v)]),
+    );
+    structural.sort_unstable();
+    structural.dedup();
+    shard
+        .write_edge_mutations_batch(
+            "reddit-home",
+            structural
+                .iter()
+                .map(|&(t, s, d)| typed_mutation("reddit-home", t, s, d, &format!("{t}-{s}-{d}")))
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+    // The same K edges again as R relationship records, every third twice.
+    let records: Vec<(u64, u64)> = structural
+        .iter()
+        .filter(|(t, _, _)| *t == "K")
+        .flat_map(|&(_, s, d)| {
+            if s % 3 == 0 {
+                vec![(s, d), (s, d)]
+            } else {
+                vec![(s, d)]
+            }
+        })
+        .collect();
+    shard
+        .import_relationships_batch(
+            "reddit-home",
+            "R",
+            records
+                .iter()
+                .enumerate()
+                .map(|(n, &(s, d))| RelationshipMutation {
+                    cell_id: "reddit-home".to_string(),
+                    edge_type: "R".to_string(),
+                    src: s,
+                    dst: d,
+                    relationship_id: 50_000 + n as u64,
+                    metadata: EdgeMetadata::default(),
+                }),
+            "counted-records",
+        )
+        .await
+        .unwrap();
+    let count_of = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            match shard
+                .execute_cypher_rows(
+                    QueryContext::new("reddit-home", "counted-intersections"),
+                    query,
+                )
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+                .as_slice()
+            {
+                [row] => match row.values.as_slice() {
+                    [QueryValue::Count(count)] => *count as usize,
+                    other => panic!("{query}: {other:?}"),
+                },
+                other => panic!("{query}: {other:?}"),
+            }
+        }
+    };
+    // Undirected relationships between u and v over the given edges.
+    let between = |edges: &[(u64, u64)], u: u64, v: u64| {
+        edges
+            .iter()
+            .filter(|&&(s, d)| (s, d) == (u, v) || (s, d) == (v, u))
+            .count()
+    };
+    let labelled = |v: u64| !v.is_multiple_of(7);
+    let triangles = |edges: &[(u64, u64)], label: bool| {
+        let mut total = 0;
+        for a in 0..N {
+            for b in a + 1..N {
+                for c in b + 1..N {
+                    if label && !(labelled(a) && labelled(b) && labelled(c)) {
+                        continue;
+                    }
+                    total += between(edges, a, b) * between(edges, b, c) * between(edges, c, a);
+                }
+            }
+        }
+        total
+    };
+    let of_types = |types: &[&str]| -> Vec<(u64, u64)> {
+        structural
+            .iter()
+            .filter(|(t, _, _)| types.contains(t))
+            .map(|&(_, s, d)| (s, d))
+            .collect()
+    };
+    let k = of_types(&["K"]);
+    let kj = of_types(&["K", "J"]);
+    assert!(triangles(&k, false) > 0);
+    assert_eq!(
+        count_of("MATCH (a)-[:K]-(b)-[:K]-(c)-[:K]-(a) WHERE a.id < b.id AND b.id < c.id RETURN count(*) AS n").await,
+        triangles(&k, false)
+    );
+    assert_eq!(
+        count_of(
+            "MATCH (a:V)-[:K]-(b:V)-[:K]-(c:V)-[:K]-(a) WHERE a.id < b.id AND b.id < c.id RETURN count(*) AS n"
+        )
+        .await,
+        triangles(&k, true)
+    );
+    assert_eq!(
+        count_of(
+            "MATCH (a)-[:K|J]-(b)-[:K|J]-(c)-[:K|J]-(a) WHERE a.id < b.id AND b.id < c.id RETURN count(*) AS n"
+        )
+        .await,
+        triangles(&kj, false)
+    );
+    assert_eq!(
+        count_of("MATCH (a)-[:R]-(b)-[:R]-(c)-[:R]-(a) WHERE a.id < b.id AND b.id < c.id RETURN count(*) AS n").await,
+        triangles(&records, false)
+    );
+    // The eliminated vertex filtered by a literal, alongside a conjunct that
+    // never reads it; then kept live by count(DISTINCT c), so not eliminated.
+    let mut filtered = 0;
+    let mut distinct_c = BTreeSet::new();
+    for a in 0..N {
+        for b in a + 1..N {
+            for c in b + 1..N {
+                let weight = between(&k, a, b) * between(&k, b, c) * between(&k, c, a);
+                if weight > 0 {
+                    distinct_c.insert(c);
+                    if c != 7 && a > 3 {
+                        filtered += weight;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        count_of(
+            "MATCH (a)-[:K]-(b)-[:K]-(c)-[:K]-(a) WHERE a.id < b.id AND b.id < c.id AND c.id <> 7 AND a.id > 3 RETURN count(*) AS n"
+        )
+        .await,
+        filtered
+    );
+    assert_eq!(
+        count_of(
+            "MATCH (a)-[:K]-(b)-[:K]-(c)-[:K]-(a) WHERE a.id < b.id AND b.id < c.id RETURN count(DISTINCT c) AS n"
+        )
+        .await,
+        distinct_c.len()
+    );
+    shard.close().await.unwrap();
+}
+
+async fn open_early_release_shard(path: &str) -> Arc<GraphShard> {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    Arc::new(
+        GraphShard::open_standalone_writer_with_options(
+            path,
+            object_store,
+            GraphOpenOptions {
+                durability: GraphDurabilityConfig::default().with_early_lock_release(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
+    )
+}
+
+/// With the write guard released before durability, a write is still
+/// acknowledged only once durable: the writer's durable sequence covers the
+/// epoch it returns.
+#[tokio::test]
+async fn early_lock_release_acknowledges_only_durable_writes() {
+    let shard = open_early_release_shard("graph/early-release-ack").await;
+    let durable = || shard.db.writer().unwrap().subscribe().borrow().durable_seq;
+    for i in 0..20_u64 {
+        let result = shard
+            .write_edge(typed_mutation(
+                "reddit-home",
+                "T",
+                i,
+                i + 1,
+                &format!("ack-{i}"),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            durable() >= result.epoch,
+            "write {i} acknowledged before durable"
+        );
+        let created = shard
+            .create_relationship(
+                typed_mutation("reddit-home", "R", i, i + 1, &format!("ack-rel-{i}")),
+                EdgeMetadata::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            durable() >= created.epoch,
+            "relationship {i} acknowledged before durable"
+        );
+    }
+}
+
+/// Concurrent writers with the guard released early: each holder must read
+/// the commits its predecessors left in flight, or counters lose updates and
+/// retries apply twice. Degree counters, relationship counts and idempotent
+/// retries come out exact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn early_lock_release_keeps_concurrent_writes_exact() {
+    let shard = open_early_release_shard("graph/early-release-concurrent").await;
+    let mut tasks = Vec::new();
+    for worker in 0..16_u64 {
+        let shard = Arc::clone(&shard);
+        tasks.push(tokio::spawn(async move {
+            for i in 0..10_u64 {
+                // One shared source: every write updates its degree counter.
+                let dst = 1_000 + worker * 10 + i;
+                let first = shard
+                    .write_edge(typed_mutation(
+                        "reddit-home",
+                        "T",
+                        1,
+                        dst,
+                        &format!("w-{worker}-{i}"),
+                    ))
+                    .await
+                    .unwrap();
+                // Parallel relationships on one pair: a shared relationship count.
+                shard
+                    .create_relationship(
+                        typed_mutation("reddit-home", "R", 2, 3, &format!("r-{worker}-{i}")),
+                        EdgeMetadata::default(),
+                    )
+                    .await
+                    .unwrap();
+                // A retry of the same key replays its result and changes nothing.
+                let again = shard
+                    .write_edge(typed_mutation(
+                        "reddit-home",
+                        "T",
+                        1,
+                        dst,
+                        &format!("w-{worker}-{i}"),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(again, first);
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    assert_eq!(shard.out_degree("reddit-home", "T", 1).await.unwrap(), 160);
+    // The stored count of parallel relationships: a lost update shows here.
+    let key = keys::relationship_count("reddit-home", "R", 2, 3);
+    let count = shard.read_remote(&key).await.unwrap().unwrap();
+    assert_eq!(decode_u64(&key, &count).unwrap(), 160);
+}
+
+/// Early-release state is per store. A task inside one store's durable-ack
+/// scope that writes another store gets that write acknowledged only once it
+/// is durable there: its wait is not deferred to a scope that waits on the
+/// first store's writer (whose sequence numbers say nothing about the second).
+#[cfg(feature = "opencypher")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_release_never_defers_a_write_to_another_stores_ack() {
+    // Early release engages only inside a task; a test's body is not one.
+    tokio::spawn(early_release_never_defers_a_write_to_another_stores_ack_task())
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "opencypher")]
+async fn early_release_never_defers_a_write_to_another_stores_ack_task() {
+    let a = open_early_release_shard("graph/early-release-store-a").await;
+    // B flushes its WAL only every 300 ms, so a write acknowledged without
+    // waiting is caught not yet durable.
+    let b = Arc::new(
+        GraphShard::open_standalone_writer_with_options(
+            "graph/early-release-store-b",
+            Arc::new(InMemory::new()),
+            GraphOpenOptions {
+                durability: GraphDurabilityConfig::low_latency_durable(300)
+                    .with_early_lock_release(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    assert_ne!(a.db.writer_identity(), b.db.writer_identity());
+    // Store A far ahead in sequence numbers, so waiting on A's writer for B's
+    // sequence would return at once.
+    for i in 0..40_u64 {
+        a.write_edge(typed_mutation(
+            "reddit-home",
+            "T",
+            i,
+            i + 1,
+            &format!("a-{i}"),
+        ))
+        .await
+        .unwrap();
+    }
+    let b_durable = || b.db.writer().unwrap().subscribe().borrow().durable_seq;
+    let epochs = a
+        .with_durable_ack(async {
+            let mut epochs = Vec::new();
+            for i in 0..5_u64 {
+                let result = b
+                    .write_edge(typed_mutation(
+                        "reddit-home",
+                        "T",
+                        i,
+                        i + 1,
+                        &format!("b-{i}"),
+                    ))
+                    .await?;
+                assert!(
+                    b_durable() >= result.epoch,
+                    "write {i} to store B acknowledged before durable inside store A's scope"
+                );
+                epochs.push(result.epoch);
+            }
+            Ok(epochs)
+        })
+        .await
+        .unwrap();
+    assert!(epochs.iter().all(|epoch| b_durable() >= *epoch));
+}
+
+/// A guard's holder sees in-flight commits only on its own store; on any
+/// other store it reads durable data, as every reader does.
+#[tokio::test]
+async fn early_release_widens_reads_only_on_the_guarded_store() {
+    // A test's body is not a task: run the holder as one.
+    tokio::spawn(early_release_widens_reads_only_on_the_guarded_store_task())
+        .await
+        .unwrap();
+}
+
+async fn early_release_widens_reads_only_on_the_guarded_store_task() {
+    let task = tokio::task::try_id().unwrap();
+    let (guarded, other) = (0x1000_usize, 0x2000_usize);
+    assert_eq!(
+        crate::codec::writer_read_level(guarded),
+        slatedb::config::DurabilityLevel::Remote
+    );
+    crate::codec::register_early_release(task, guarded);
+    assert!(crate::codec::holds_early_release_guard_for(guarded));
+    assert!(!crate::codec::holds_early_release_guard_for(other));
+    assert_eq!(
+        crate::codec::writer_read_level(guarded),
+        slatedb::config::DurabilityLevel::Memory
+    );
+    assert_eq!(
+        crate::codec::writer_read_level(other),
+        slatedb::config::DurabilityLevel::Remote
+    );
+    // Another task (a spawned one included) is not the holder.
+    let elsewhere =
+        tokio::spawn(async move { crate::codec::holds_early_release_guard_for(guarded) })
+            .await
+            .unwrap();
+    assert!(!elsewhere);
+    crate::codec::unregister_early_release(task, guarded);
+    assert!(!crate::codec::holds_early_release_guard_for(guarded));
+}
+
+/// A write transaction reads its whole snapshot, whichever task reads: a
+/// commit still on its way to durability is in the snapshot, so a read that
+/// missed it would let serializable validation accept a lost update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transaction_reads_see_in_flight_commits_in_their_snapshot() {
+    let shard = open_early_release_shard("graph/txn-reads-whole-snapshot").await;
+    let writer = shard.db.writer().unwrap();
+    for i in 0..50_u64 {
+        let key = format!("probe/{i}");
+        writer
+            .put_with_options(
+                key.as_bytes(),
+                b"v",
+                &slatedb::config::PutOptions::default(),
+                &slatedb::config::WriteOptions {
+                    await_durable: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let txn = shard.db.begin_txn().await.unwrap();
+        // Read from a spawned task: no guard, no registration.
+        let txn = Arc::new(txn);
+        let seen = {
+            let txn = Arc::clone(&txn);
+            tokio::spawn(async move { crate::codec::read_txn_remote(&txn, &key).await })
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        assert!(seen.is_some(), "commit {i} in the snapshot was not read");
+    }
+}
+
+/// Every fast path agrees with the general path (G5): the same queries,
+/// once as planned and once with every fast path declining
+/// (`GENERAL_PATH_ONLY`), on a graph built to break shortcuts — self-loops,
+/// parallel relationships, nodes with two labels, several types, nulls and a
+/// hub. Two implementations of one semantics must answer alike.
+#[cfg(feature = "opencypher")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fast_paths_agree_with_the_general_path() {
+    let shard = open_early_release_shard("graph/fast-vs-general").await;
+    let setup = [
+        "UNWIND range(1, 12) AS i CREATE (:A {id: i, grp: i % 3, name: 'n' + toString(13 - i)})",
+        "MATCH (n:A) WHERE n.id % 4 = 0 SET n:B",
+        "CREATE (:B {id: 100}), (:C {id: 101, grp: null})",
+        // A hub, a chain, self-loops, parallel and mixed-type relationships.
+        "MATCH (h:A {id: 1}), (o:A) WHERE o.id > 1 CREATE (h)-[:K {w: o.id}]->(o)",
+        "MATCH (a:A), (b:A) WHERE b.id = a.id + 1 CREATE (a)-[:K {w: 0}]->(b)",
+        "MATCH (a:A) WHERE a.id % 5 = 0 CREATE (a)-[:K {w: 7}]->(a)",
+        "MATCH (a:A {id: 2}), (b:A {id: 3}) CREATE (a)-[:K {w: 1}]->(b), (a)-[:K {w: 2}]->(b)",
+        "MATCH (a:A), (b:B) WHERE a.id < 4 CREATE (a)-[:L]->(b)",
+        "MATCH (a:B {id: 100}), (c:C) CREATE (a)-[:L]->(c), (c)-[:K]->(a)",
+    ];
+    for (i, statement) in setup.iter().enumerate() {
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("fvg-setup-{i}")),
+                statement,
+            )
+            .await
+            .unwrap();
+    }
+    let queries = [
+        "MATCH (n:A) RETURN count(n)",
+        "MATCH (n:B) RETURN count(*)",
+        "MATCH ()-[r]->() RETURN type(r), count(*)",
+        "MATCH ()-[r:K]->() RETURN count(r)",
+        "MATCH (a:A)-[:K]->(b) RETURN a.id, b.id",
+        "MATCH (a {id: 1})-[r:K]->(b) RETURN r.w, b.id",
+        "MATCH (a)-[:K*1..3]->(b) RETURN count(*)",
+        "MATCH (a {id: 1})-[:K*1..3]->(b) RETURN count(DISTINCT b)",
+        "MATCH (a)-[:K]->(b) RETURN a.id, count(*) AS d ORDER BY d DESC, a.id LIMIT 5",
+        "MATCH (n:A) RETURN n.id ORDER BY n.id LIMIT 4",
+        "MATCH (n:A) RETURN n.name ORDER BY n.name LIMIT 3",
+        "MATCH (a)-[:K]->(b)-[:K]->(c) RETURN count(*)",
+        "MATCH (a)-[r:K]->(a) RETURN count(r)",
+        "MATCH (a)-[r1:K]->(b)<-[r2:K]-(a) RETURN count(*)",
+        "MATCH (a:A)-[:K|L]->(b:B) RETURN a.id, b.id",
+        "MATCH (a)-[:K]-(b) RETURN count(*)",
+        "MATCH (n:A) WITH n.grp AS g, count(*) AS c RETURN g, c",
+        "MATCH (a)-[:K]->(b) WITH a, collect(b.id) AS xs RETURN a.id, size(xs)",
+        "MATCH (a {id: 2})-[:K]->(b) RETURN b.id ORDER BY b.id SKIP 1 LIMIT 2",
+        "MATCH (a)-[r]->(b) RETURN type(r), a.id, b.id ORDER BY a.id, b.id, type(r)",
+        // A row value as a relationship pattern property: `r.w = k`.
+        "UNWIND [1, 2, 7] AS k MATCH (a)-[r:K {w: k}]->(b) RETURN k, a.id, b.id",
+        "UNWIND [7] AS k MATCH (a)-[:K {w: k}]->(b) RETURN count(*)",
+        // ... and on a variable-length one: every hop has it.
+        "UNWIND [0, 7] AS k MATCH (a)-[:K*1..2 {w: k}]->(b) RETURN k, a.id, b.id",
+        "UNWIND [0] AS k MATCH (a {id: 2})-[:K*0..2 {w: k}]->(b) RETURN b.id",
+    ];
+    let run = |query: &'static str, general: bool| {
+        let shard = Arc::clone(&shard);
+        async move {
+            let execute =
+                shard.execute_cypher_rows(QueryContext::new("reddit-home", "fvg-query"), query);
+            let result = crate::core::state::GENERAL_PATH_ONLY
+                .scope(general, execute)
+                .await;
+            match result {
+                Ok(result) => {
+                    let mut rows: Vec<String> = result
+                        .rows
+                        .iter()
+                        .map(|row| format!("{:?}", row.values))
+                        .collect();
+                    // Row order is the query's only under ORDER BY.
+                    if !query.contains("ORDER BY") {
+                        rows.sort();
+                    }
+                    Ok(rows)
+                }
+                Err(error) => Err(format!("{error}")),
+            }
+        }
+    };
+    let mut differ = Vec::new();
+    for query in queries {
+        let fast = run(query, false).await;
+        let general = run(query, true).await;
+        assert!(fast.is_ok(), "{query}: {fast:?}");
+        if fast != general {
+            differ.push(format!(
+                "{query}\n  fast:    {fast:?}\n  general: {general:?}"
+            ));
+        }
+    }
+    assert!(
+        differ.is_empty(),
+        "fast and general paths differ:\n{}",
+        differ.join("\n")
+    );
+}
+
+/// A MERGE matching several nodes, with no row read after it, applies its
+/// SET / ON MATCH to every one (Cypher's one row per match), as Neo4j does.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn a_merge_matching_several_nodes_updates_each() {
+    let shard = open_early_release_shard("graph/merge-several").await;
+    let run = |query: &'static str| {
+        let shard = Arc::clone(&shard);
+        async move {
+            shard
+                .execute_cypher(QueryContext::new("reddit-home", "merge-several"), query)
+                .await
+        }
+    };
+    run("CREATE (:M {k: 1, n: 1}), (:M {k: 1, n: 2}), (:M {k: 2, n: 3})")
+        .await
+        .unwrap();
+    run("UNWIND [1, 3] AS k MERGE (m:M {k: k}) SET m.seen = true")
+        .await
+        .unwrap();
+    run("MERGE (m:M {k: 1}) ON MATCH SET m.hit = true ON CREATE SET m.made = true")
+        .await
+        .unwrap();
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "merge-several-read"),
+            "MATCH (m:M) WHERE m.seen AND m.hit RETURN count(m)",
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows[0].values,
+        vec![QueryValue::Count(2)],
+        "both k=1 nodes updated"
+    );
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "merge-several-made"),
+            "MATCH (m:M {k: 3}) RETURN count(m)",
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows[0].values,
+        vec![QueryValue::Count(1)],
+        "k=3 created once"
+    );
+}
+
+/// A WITH segment refused as it is runs split after its MERGE too
+/// (`plan_write_segments`), as a whole statement does: the openCypher TCK's
+/// Create3 [11] and [12], each in a graph of its own.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn a_with_segment_refused_as_it_is_runs_split_after_its_merge() {
+    for (name, query, nodes, relationships) in [
+        (
+            "graph/segment-merge-node",
+            "CREATE (a) WITH a MERGE () CREATE (b) CREATE (a)<-[:T]-(b)",
+            2,
+            1,
+        ),
+        (
+            "graph/segment-merge-pattern",
+            "CREATE (a) WITH a MERGE (x) MERGE (y) MERGE (x)-[:T]->(y) CREATE (b) CREATE (a)<-[:T]-(b)",
+            2,
+            2,
+        ),
+    ] {
+        let shard = open_early_release_shard(name).await;
+        shard
+            .execute_cypher(QueryContext::new("reddit-home", "segments"), query)
+            .await
+            .unwrap_or_else(|error| panic!("{query}: {error}"));
+        let count = |query: &'static str| {
+            let shard = Arc::clone(&shard);
+            async move {
+                shard
+                    .execute_cypher_rows(QueryContext::new("reddit-home", "count"), query)
+                    .await
+                    .unwrap()
+                    .rows[0]
+                    .values
+                    .clone()
+            }
+        };
+        assert_eq!(
+            count("MATCH (n) RETURN count(n)").await,
+            vec![QueryValue::Count(nodes)],
+            "{query}"
+        );
+        assert_eq!(
+            count("MATCH ()-[r]->() RETURN count(r)").await,
+            vec![QueryValue::Count(relationships)],
+            "{query}"
+        );
+    }
+}
+
+/// A relationship property a row value gives (`-[r:R {k: row.k}]->`) is
+/// matched per distinct value (`RowEdgePattern::join_on`): it returns what the
+/// same equality written in WHERE returns, for repeated values, nulls, an
+/// integer against a float, variable-length patterns with and without zero
+/// hops, and an untyped pattern (which keeps the product and WHERE).
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn row_valued_relationship_properties_match_as_where_does() {
+    let shard = open_early_release_shard("graph/rel-row-props").await;
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "setup"),
+            "CREATE (a:N {n: 1})-[:R {k: 1}]->(b:N {n: 2})-[:R {k: 1}]->(c:N {n: 3})-[:R {k: 2.0}]->(d:N {n: 4}), \
+             (a)-[:R {k: 'x'}]->(d), (b)-[:S {k: 1}]->(d), (c)-[:R]->(a)",
+        )
+        .await
+        .unwrap();
+    let rows = "[{k: 1}, {k: 1}, {k: 2}, {k: null}, {k: 'x'}, {}, {k: 3}]";
+    let rows_of = |query: String| {
+        let shard = &shard;
+        async move {
+            let mut rows: Vec<String> = shard
+                .execute_cypher_rows(QueryContext::new(cell, "read"), &query)
+                .await
+                .unwrap_or_else(|error| panic!("{query}: {error}"))
+                .rows
+                .into_iter()
+                .map(|row| format!("{:?}", row.values))
+                .collect();
+            rows.sort();
+            rows
+        }
+    };
+    for (pattern, filtered) in [
+        (
+            "MATCH (s)-[r:R {k: row.k}]->(t)",
+            "MATCH (s)-[r:R]->(t) WHERE r.k = row.k",
+        ),
+        (
+            "MATCH (s)-[r:R*1..2 {k: row.k}]->(t)",
+            "MATCH (s)-[r:R*1..2]->(t) WHERE all(x IN r WHERE x.k = row.k)",
+        ),
+        (
+            "MATCH (s)-[r:R*0..2 {k: row.k}]->(t)",
+            "MATCH (s)-[r:R*0..2]->(t) WHERE all(x IN r WHERE x.k = row.k)",
+        ),
+        (
+            "MATCH (s)-[r {k: row.k}]->(t)",
+            "MATCH (s)-[r]->(t) WHERE r.k = row.k",
+        ),
+    ] {
+        let tail = "RETURN row.k, s.n, t.n";
+        let by_pattern = rows_of(format!("UNWIND {rows} AS row {pattern} {tail}")).await;
+        let by_where = rows_of(format!("UNWIND {rows} AS row {filtered} {tail}")).await;
+        assert_eq!(by_pattern, by_where, "{pattern}");
+        assert!(!by_pattern.is_empty(), "{pattern}");
+    }
+}
+
+/// In a cell whose integer ids are shared, a lone node merged by id takes
+/// the template first (`SHARED_ID_MERGE_TEMPLATE`) and the general path when
+/// the rows must fan out over several matches: each statement leaves the
+/// graph, and returns the rows, the general path alone does, and a re-run
+/// never writes twice.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn shared_id_merges_take_the_template_and_agree_with_the_general_path() {
+    let statements = [
+        "CREATE (:A {id: 1}), (:B {id: 1}), (:A {id: 3})",
+        "UNWIND [1, 2, 3] AS i MERGE (n {id: i}) SET n.seen = coalesce(n.seen, 0) + 1",
+        "UNWIND [1, 4] AS i MERGE (n {id: i}) ON CREATE SET n.made = true ON MATCH SET n.hit = true",
+        "UNWIND [1, 5] AS i MERGE (n {id: i}) SET n.r = true RETURN i, n.id",
+        "UNWIND [1, 6] AS i MERGE (n:A {id: i}) RETURN count(*)",
+    ];
+    let dump = "MATCH (n) RETURN n.id, labels(n), n.seen, n.made, n.hit, n.r";
+    let mut runs = Vec::new();
+    for general in [false, true] {
+        let shard = open_early_release_shard(&format!("graph/shared-id-template-{general}")).await;
+        let mut outputs = Vec::new();
+        for (i, statement) in statements.iter().enumerate() {
+            let run = shard.execute_cypher(
+                QueryContext::new("reddit-home", format!("shared-{i}")),
+                statement,
+            );
+            let output = crate::core::state::GENERAL_PATH_ONLY
+                .scope(general, run)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+            let mut rows: Vec<String> = match output {
+                QueryOutput::Rows(rows) => rows
+                    .rows
+                    .iter()
+                    .map(|row| format!("{:?}", row.values))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            rows.sort();
+            outputs.push(rows);
+        }
+        let mut graph: Vec<String> = shard
+            .execute_cypher_rows(QueryContext::new("reddit-home", "dump"), dump)
+            .await
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| format!("{:?}", row.values))
+            .collect();
+        graph.sort();
+        runs.push((outputs, graph));
+    }
+    assert_eq!(runs[0], runs[1]);
+    // Both nodes holding id 1 were merged into, each once per statement.
+    assert_eq!(runs[0].1.len(), 7, "{:?}", runs[0].1);
+}
+
+/// MERGE of a relationship that already exists changes nothing and says so:
+/// it reports a no-op, as the write path did before ids could be shared, and
+/// creates nothing.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn merging_an_existing_relationship_reports_a_noop() {
+    let shard = open_early_release_shard("graph/merge-existing-noop").await;
+    let statement = |verb: &str| format!("{verb} (a {{id: 7001}})-[:FOLLOWS]->(b {{id: 7002}})");
+    let counts = |output: QueryOutput| match output {
+        QueryOutput::Mutation(result) => (result.created_edges, result.noops),
+        other => panic!("expected a mutation result, got {other:?}"),
+    };
+    let created = shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "merge-noop-0"),
+            &statement("CREATE"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(counts(created), (1, 0));
+    let merged = shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "merge-noop-1"),
+            &statement("MERGE"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(counts(merged), (0, 1));
+    // A retry under the same key replays the recorded result, and says the same.
+    let replayed = shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "merge-noop-1"),
+            &statement("MERGE"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(counts(replayed), (0, 1));
+    let edges = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "merge-noop-count"),
+            "MATCH (a {id: 7001})-[r:FOLLOWS]->(b {id: 7002}) RETURN count(r)",
+        )
+        .await
+        .unwrap();
+    assert_eq!(edges.rows[0].values, vec![QueryValue::Count(1)]);
+}
+
+/// A read remembers an unmarked cell only as of the durable sequence it saw:
+/// the statement that marks the cell (a second node with id 1) moves the
+/// sequence, and the next read lowers `id` unpinned and finds both nodes.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn a_cell_remembered_as_unmarked_is_reread_after_a_mark() {
+    let shard = open_early_release_shard("graph/unshared-ids-cache").await;
+    let run = |key: &'static str, statement: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(QueryContext::new("reddit-home", key), statement)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        }
+    };
+    let by_id = || async {
+        let mut labels: Vec<String> = shard
+            .execute_cypher_rows(
+                QueryContext::new("reddit-home", "unshared-read"),
+                "MATCH (n {id: 1}) RETURN labels(n)",
+            )
+            .await
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| format!("{:?}", row.values))
+            .collect();
+        labels.sort();
+        labels
+    };
+    run("unshared-a", "CREATE (:A {id: 1})").await;
+    assert_eq!(by_id().await.len(), 1);
+    let remembered = shard.unshared_integer_ids_at("reddit-home");
+    assert!(remembered.is_some(), "the read did not remember the cell");
+    assert_eq!(by_id().await.len(), 1);
+    assert_eq!(shard.unshared_integer_ids_at("reddit-home"), remembered);
+    run("unshared-b", "CREATE (:B {id: 1})").await;
+    assert_eq!(
+        by_id().await.len(),
+        2,
+        "a stale unmarked cell hid the second node"
+    );
+}
+
+/// The CREATE pipeline (`UNWIND … CREATE`) stores list properties as every
+/// other write does: a homogeneous list without nulls, refused otherwise.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn the_create_pipeline_stores_list_properties() {
+    let shard = open_early_release_shard("graph/create-pipeline-lists").await;
+    shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "lists-create"),
+            "UNWIND [1, 2] AS i CREATE (:L {id: i, xs: [i, i * 10], tags: []})",
+        )
+        .await
+        .unwrap();
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "lists-read"),
+            "MATCH (n:L) WHERE 20 IN n.xs RETURN size(n.xs)",
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    for bad in [
+        "UNWIND [1] AS i CREATE (:Bad {xs: [i, 'a']})",
+        "UNWIND [1] AS i CREATE (:Bad {xs: [i, null]})",
+    ] {
+        assert!(
+            shard
+                .execute_cypher(QueryContext::new("reddit-home", "lists-bad"), bad)
+                .await
+                .is_err(),
+            "{bad}"
+        );
+    }
+}
+
+/// `MERGE … RETURN` whose RETURN fails writes nothing, as in Neo4j: the
+/// MERGE's write waits in the statement's transaction for its tail.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn a_patternless_merge_whose_return_fails_writes_nothing() {
+    let shard = open_early_release_shard("graph/patternless-merge-tail").await;
+    assert!(shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "merge-tail-fails"),
+            "MERGE (n:P {id: 1}) RETURN 1 / (n.id - 1)",
+        )
+        .await
+        .is_err());
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "merge-tail-count"),
+            "MATCH (n:P) RETURN count(n)",
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0].values, vec![QueryValue::Count(0)]);
+    // A tail that succeeds still sees and returns the merged node.
+    let QueryOutput::Rows(result) = shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "merge-tail-ok"),
+            "MERGE (n:P {id: 2}) RETURN n.id",
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("MERGE … RETURN returns rows");
+    };
+    let rows = result.rows;
+    assert!(
+        matches!(
+            rows[0].values.as_slice(),
+            // A pinned integer id comes back as the vertex it names.
+            [QueryValue::VertexId(2)]
+                | [QueryValue::Property(
+                    VertexPropertyValue::Integer(2) | VertexPropertyValue::SignedInteger(2)
+                )]
+        ),
+        "{rows:?}"
+    );
+}
+
+/// The write path's idempotency records expire (G2); canonical records do not.
+#[tokio::test]
+async fn write_paths_put_expiring_idempotency_records_and_lasting_edges() {
+    let shard = open_early_release_shard("graph/idempotency-expiry").await;
+    shard
+        .write_edge(typed_mutation("reddit-home", "T", 1, 2, "expiring-key"))
+        .await
+        .unwrap();
+    let writer = shard.db.writer().unwrap();
+    let idem = keys::idempotency("reddit-home", "create", "expiring-key");
+    let record = writer
+        .get_key_value(idem.as_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(record.expire_ts.is_some(), "the idempotency record expires");
+    let edge = keys::out_edge("reddit-home", "T", 1, 2);
+    let edge = writer
+        .get_key_value(edge.as_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(edge.expire_ts, None, "the edge itself never expires");
+}
+
+/// An explicit transaction that times out is dropped with its lock: what it
+/// wrote is never visible, its COMMIT fails, and other writers proceed.
+#[cfg(feature = "opencypher")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_explicit_transaction_writes_nothing_and_frees_the_store() {
+    let shard = open_early_release_shard("graph/explicit-expiry").await;
+    let explicit = Arc::new(crate::core::state::ExplicitTransaction::default());
+    crate::core::state::EXPLICIT_TRANSACTION
+        .scope(
+            Arc::clone(&explicit),
+            shard.execute_cypher(
+                QueryContext::new("reddit-home", "explicit-expiry-write"),
+                "CREATE (:Order {ref: 'expired'})",
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(
+        crate::core::state::EXPLICIT_TRANSACTION.sync_scope(Arc::clone(&explicit), || shard
+            .db
+            .explicit_holds_write_lock())
+    );
+    explicit.expire();
+    // Further writes in it, and its COMMIT, fail.
+    assert!(crate::core::state::EXPLICIT_TRANSACTION
+        .scope(
+            Arc::clone(&explicit),
+            shard.execute_cypher(
+                QueryContext::new("reddit-home", "explicit-expiry-late"),
+                "CREATE (:Order {ref: 'late'})",
+            ),
+        )
+        .await
+        .is_err());
+    assert!(explicit.commit().await.is_err());
+    // The store is free: an ordinary write goes through at once.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        shard.execute_cypher(
+            QueryContext::new("reddit-home", "explicit-expiry-after"),
+            "CREATE (:Order {ref: 'after'})",
+        ),
+    )
+    .await
+    .expect("the expired transaction released the store's lock")
+    .unwrap();
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "explicit-expiry-count"),
+            "MATCH (o:Order) RETURN o.ref",
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1, "only the write after the expiry: {rows:?}");
+}
+
+/// A client's writer behind an explicit transaction that holds the store's
+/// write lock waits at most `max_write_lock_wait_ms`, then fails retryably;
+/// with the lock free it writes at once. A write outside client statements
+/// (the library's own, maintenance) is not bounded: it waits for the COMMIT.
+#[cfg(feature = "opencypher")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writers_wait_for_the_write_lock_at_most_the_configured_time() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let limits = GraphLimits {
+        max_write_lock_wait_ms: Some(200),
+        ..GraphLimits::default()
+    };
+    let shard = Arc::new(
+        GraphShard::open_standalone_writer_with_limits(
+            "graph/write-lock-wait",
+            object_store,
+            limits,
+        )
+        .await
+        .unwrap(),
+    );
+    let cell = "reddit-home";
+    let explicit = Arc::new(crate::core::state::ExplicitTransaction::default());
+    crate::core::state::EXPLICIT_TRANSACTION
+        .scope(
+            Arc::clone(&explicit),
+            shard.execute_cypher(QueryContext::new(cell, "holder"), "CREATE (:Held)"),
+        )
+        .await
+        .unwrap();
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        shard.execute_cypher(QueryContext::new(cell, "waiter"), "CREATE (:Waiter)"),
+    )
+    .await
+    .expect("the writer stopped waiting for the lock")
+    .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            GraphError::AdmissionRejected {
+                operation: "write_lock_wait_ms",
+                ..
+            }
+        ) && error.admission_is_shared(),
+        "{error:?}"
+    );
+    let library = tokio::spawn({
+        let shard = Arc::clone(&shard);
+        async move {
+            shard
+                .set_vertex_metadata(cell, 77, VertexMetadata::default().with_label("Lib"))
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert!(
+        !library.is_finished(),
+        "the library write waits for the lock"
+    );
+    explicit.commit().await.unwrap();
+    library.await.unwrap().unwrap();
+    shard
+        .execute_cypher(QueryContext::new(cell, "after"), "CREATE (:Waiter)")
+        .await
+        .unwrap();
+}
+
+/// Atomic statements (here `CREATE … RETURN`, a write pipeline with a tail)
+/// run concurrently queue on the store's write lock instead of conflicting:
+/// every one commits, none is retried. Optimistic, each commit pinned to its
+/// snapshot + 1 refused the others: 128 clients lost half their throughput
+/// to retries and waited up to 6 s.
+#[cfg(feature = "opencypher")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_atomic_statements_queue_instead_of_retrying() {
+    let shard = open_early_release_shard("graph/atomic-queue").await;
+    let retries_before = shard
+        .operation_metrics
+        .write_retries
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let mut tasks = Vec::new();
+    for client in 0..16 {
+        let shard = Arc::clone(&shard);
+        tasks.push(tokio::spawn(async move {
+            for i in 0..10 {
+                shard
+                    .execute_cypher(
+                        QueryContext::new("reddit-home", format!("atomic-{client}-{i}")),
+                        &format!("CREATE (n:Q {{c: {client}, i: {i}}}) RETURN n.i"),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "count"),
+            "MATCH (n:Q) RETURN count(n)",
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0].values, vec![QueryValue::Count(160)]);
+    let retries = shard
+        .operation_metrics
+        .write_retries
+        .load(std::sync::atomic::Ordering::Relaxed)
+        - retries_before;
+    assert_eq!(retries, 0, "atomic statements retried {retries} times");
+}
+
+/// An explicit transaction holds the store's write lock to its COMMIT, and
+/// no commit may land in between (its commit is pinned to its snapshot + 1).
+/// A statement committing in its own statement transaction (here a
+/// multi-pattern CREATE) took no lock to commit, so it landed under the
+/// explicit transaction and its COMMIT failed ("invalid sequence number").
+/// Now that statement's commit waits for the lock; both commit.
+#[cfg(feature = "opencypher")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn statement_transactions_never_commit_under_an_explicit_transaction() {
+    let shard = open_early_release_shard("graph/explicit-vs-statement").await;
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "setup"),
+            "CREATE ({id: 1}), ({id: 2})",
+        )
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "seeds"),
+            "UNWIND range(1, 20000) AS i CREATE (:Seed {i: i})",
+        )
+        .await
+        .unwrap();
+    // The statement writes at once, then scans before it commits: the
+    // explicit transaction takes the lock in between.
+    let statement = tokio::spawn({
+        let shard = Arc::clone(&shard);
+        async move {
+            shard
+                .execute_cypher(
+                    QueryContext::new(cell, "pair"),
+                    "MATCH (a {id: 1}), (b {id: 2}) CREATE (a)-[:T]->(b), (b)-[:T]->(a) \
+                     WITH count(*) AS k MATCH (m:Seed) RETURN count(m)",
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let explicit = Arc::new(crate::core::state::ExplicitTransaction::default());
+    crate::core::state::EXPLICIT_TRANSACTION
+        .scope(
+            Arc::clone(&explicit),
+            shard.execute_cypher(QueryContext::new(cell, "explicit"), "CREATE (:Held)"),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    explicit
+        .commit()
+        .await
+        .expect("the explicit transaction commits");
+    statement.await.unwrap().unwrap();
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "count"),
+            "MATCH ()-[r:T]->() RETURN count(r)",
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0].values, vec![QueryValue::Count(2)]);
+}
+
+/// A write's tail that starts with MATCH after a `WITH` passing its
+/// bindings through matches it (from the written rows), in every write
+/// route: the pipeline, a MATCH … SET, and write segments. The MATCH was
+/// dropped, and the RETURN failed with "unbound variable m".
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn write_tails_starting_with_match_match_it() {
+    let shard = open_early_release_shard("graph/write-tail-match").await;
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "setup"),
+            "UNWIND range(1, 5) AS i CREATE (:Seed {i: i})",
+        )
+        .await
+        .unwrap();
+    let int = |value: u64| QueryValue::Property(VertexPropertyValue::Integer(value));
+    for (i, (statement, expected)) in [
+        (
+            "CREATE (n:H {i: 1}) WITH n MATCH (m:Seed) RETURN count(m)",
+            vec![vec![QueryValue::Count(5)]],
+        ),
+        (
+            "MATCH (s:Seed {i: 2}) SET s.seen = true WITH s MATCH (m:Seed) WHERE m.i > s.i RETURN count(m)",
+            vec![vec![QueryValue::Count(3)]],
+        ),
+        (
+            "CREATE (a:P {i: 1})-[:R]->(b:P {i: 2}) WITH a, b MATCH (a)-[r]->(b) RETURN b.i",
+            vec![vec![int(2)]],
+        ),
+        (
+            "CREATE (a:Q {i: 1}) WITH a OPTIONAL MATCH (a)-[r]->(x) RETURN a.i, x",
+            vec![vec![int(1), QueryValue::Null]],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rows = match shard
+            .execute_cypher(QueryContext::new(cell, format!("tail-{i}")), statement)
+            .await
+            .unwrap_or_else(|error| panic!("{statement}: {error}"))
+        {
+            QueryOutput::Rows(rows) => rows.rows.into_iter().map(|row| row.values).collect::<Vec<_>>(),
+            other => panic!("{statement}: {other:?}"),
+        };
+        assert_eq!(rows, expected, "{statement}");
+    }
+}
+
+/// A lone MERGE whose SET or ON CREATE / ON MATCH computes from the merged
+/// node (`SET n.m = n.m + 1`) runs as the same statement over one row
+/// (`single_row_merge_statement`; the patternless MERGE writes only
+/// literals), and the template declines a value read off the node it is
+/// merging (`add_template_merge_action`). Both were refused. Concurrent
+/// increments through it lose none.
+#[cfg(feature = "opencypher")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn merges_computing_from_the_merged_node_run_and_lose_no_updates() {
+    let shard = open_early_release_shard("graph/merge-computed").await;
+    let cell = "reddit-home";
+    let statements = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let run = |query: &'static str| {
+        let shard = Arc::clone(&shard);
+        let key = format!(
+            "merge-computed-{}",
+            statements.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        async move {
+            match shard
+                .execute_cypher(QueryContext::new(cell, key), query)
+                .await
+                .unwrap_or_else(|error| panic!("{query}: {error}"))
+            {
+                QueryOutput::Rows(rows) => rows.rows.into_iter().map(|row| row.values).collect(),
+                _ => Vec::new(),
+            }
+        }
+    };
+    let int = |value: u64| {
+        vec![vec![QueryValue::Property(VertexPropertyValue::Integer(
+            value,
+        ))]]
+    };
+    run("CREATE (:K {id: 1, m: 5})").await;
+    assert_eq!(
+        run("MERGE (n:K {id: 1}) SET n.m = n.m + 1 RETURN n.m").await,
+        int(6)
+    );
+    run("MERGE (n:K {id: 1}) SET n.m = n.m + 1").await;
+    assert_eq!(
+        run("MERGE (n:K {id: 1}) ON CREATE SET n.m = 0 ON MATCH SET n.m = n.m + 1 RETURN n.m")
+            .await,
+        int(8)
+    );
+    assert_eq!(
+        run("MERGE (n:K {id: 2}) ON CREATE SET n.m = 0 ON MATCH SET n.m = n.m + 1 RETURN n.m")
+            .await,
+        int(0)
+    );
+    assert_eq!(
+        run("MERGE (n:K {id: 2}) ON CREATE SET n.m = 0 ON MATCH SET n.m = n.m + 1 RETURN n.m")
+            .await,
+        int(1)
+    );
+    assert_eq!(
+        run("UNWIND [3, 3] AS i MERGE (n:K {id: i}) ON CREATE SET n.m = 1 ON MATCH SET n.m = n.m + 1 RETURN n.m").await,
+        // Neo4j 5.26 too: every row's write lands before the RETURN reads.
+        vec![
+            vec![QueryValue::Property(VertexPropertyValue::Integer(2))],
+            vec![QueryValue::Property(VertexPropertyValue::Integer(2))],
+        ]
+    );
+    // An undefined variable in ON MATCH is a compile-time error, as before
+    // the single-row form took the statement (TCK Merge3 [5]).
+    let undefined = shard
+        .execute_cypher(
+            QueryContext::new(cell, "merge-undefined"),
+            "MERGE (n) ON MATCH SET x.num = 1",
+        )
+        .await
+        .unwrap_err();
+    assert!(undefined.to_string().contains("not defined"), "{undefined}");
+    // The hidden row variable is never a column: `RETURN *` is left as it was.
+    assert!(crate::query::opencypher::single_row_merge_statement(
+        "MERGE (n:K {id: 1}) SET n.m = n.m + 1 RETURN *"
+    )
+    .is_none());
+    let mut tasks = Vec::new();
+    for client in 0..8 {
+        let shard = Arc::clone(&shard);
+        tasks.push(tokio::spawn(async move {
+            for i in 0..25 {
+                shard
+                    .execute_cypher(
+                        QueryContext::new(cell, format!("inc-{client}-{i}")),
+                        "MERGE (n:K {id: 9}) ON CREATE SET n.m = 1 ON MATCH SET n.m = n.m + 1",
+                    )
+                    .await
+                    .unwrap();
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    assert_eq!(
+        run("MATCH (n:K {id: 9}) RETURN n.m").await,
+        int(200),
+        "no lost update"
+    );
+}
+
+/// A store is contended for a short window after a lost commit, so writes
+/// start under its lock then (MOCC's temperature), and cold again after it,
+/// so a store gone quiet returns to optimistic writes.
+#[tokio::test]
+async fn a_lost_commit_marks_the_store_contended_for_a_short_window() {
+    let shard = open_early_release_shard("graph/contention-window").await;
+    assert!(!shard.write_contended(), "a fresh store is cold");
+    shard.note_write_conflict();
+    assert!(shard.write_contended(), "hot right after a lost commit");
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert!(!shard.write_contended(), "cold once the window has passed");
+}
+
+/// A write whose predecessor is still in flight sees it: inserting edges at a
+/// vertex while detach-deleting the vertex never leaves an edge behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn early_lock_release_lets_dependent_writes_see_in_flight_commits() {
+    let shard = open_early_release_shard("graph/early-release-dependent").await;
+    for round in 0..20_u64 {
+        let vertex = 10_000 + round;
+        shard
+            .set_vertex_metadata(
+                "reddit-home",
+                vertex,
+                VertexMetadata::default().with_label("V"),
+            )
+            .await
+            .unwrap();
+        let writer = {
+            let shard = Arc::clone(&shard);
+            tokio::spawn(async move {
+                for k in 0..5_u64 {
+                    let _ = shard
+                        .write_edge(typed_mutation(
+                            "reddit-home",
+                            "T",
+                            vertex,
+                            20_000 + k,
+                            &format!("dep-{vertex}-{k}"),
+                        ))
+                        .await;
+                }
+            })
+        };
+        tokio::task::yield_now().await;
+        let deleted = shard
+            .detach_delete_vertex("reddit-home", vertex, &format!("dep-delete-{vertex}"))
+            .await
+            .unwrap();
+        writer.await.unwrap();
+        // Edges written before the delete went with it; any after it stay,
+        // and each is a whole edge with its counter — never a half-delete.
+        let left = shard.out_degree("reddit-home", "T", vertex).await.unwrap();
+        let mut present = 0;
+        for k in 0..5_u64 {
+            if shard
+                .edge_exists("reddit-home", "T", vertex, 20_000 + k)
+                .await
+                .unwrap()
+            {
+                present += 1;
+            }
+        }
+        assert_eq!(
+            left, present,
+            "round {round}: degree counter disagrees with edges"
+        );
+        assert!(deleted.incident_edges_deleted + present <= 5);
+    }
+}
+
+/// A Cypher write under early lock release waits once, after its actions have
+/// released their permits and lanes, and returns only once all of them are
+/// durable.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn early_lock_release_acknowledges_cypher_writes_once_durable() {
+    let shard = open_early_release_shard("graph/early-release-cypher").await;
+    let writer = shard.db.writer().unwrap();
+    for i in 0..10_u64 {
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("elr-cypher-{i}")),
+                &format!("MERGE (n {{id: {i}}}) SET n:V, n.v = {i}"),
+            )
+            .await
+            .unwrap();
+        let committed = writer.snapshot().await.unwrap().seq();
+        assert!(
+            writer.subscribe().borrow().durable_seq >= committed,
+            "statement {i} returned before its commits were durable"
+        );
+    }
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "elr-cypher-read"),
+            "MATCH (n:V) RETURN count(*) AS c",
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![QueryRow::new(vec![QueryValue::Count(10)])]);
+}
+
+/// An object store whose WAL writes start failing on demand, over a shared
+/// inner store a healthy writer can reopen afterwards.
+mod faulty_wal {
+    use super::*;
+    use async_trait::async_trait;
+    use futures::stream::BoxStream;
+    use slatedb::object_store::path::Path;
+    use slatedb::object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+    use std::fmt;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    pub(super) struct FaultyWal {
+        pub(super) inner: Arc<InMemory>,
+        failing: AtomicBool,
+    }
+
+    impl FaultyWal {
+        pub(super) fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(InMemory::new()),
+                failing: AtomicBool::new(false),
+            })
+        }
+
+        pub(super) fn fail_wal_writes(&self) {
+            self.failing.store(true, AtomicOrdering::SeqCst);
+        }
+
+        fn fails(&self, location: &Path) -> bool {
+            self.failing.load(AtomicOrdering::SeqCst) && location.as_ref().contains("/wal/")
+        }
+    }
+
+    impl fmt::Display for FaultyWal {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "FaultyWal({})", self.inner)
+        }
+    }
+
+    impl fmt::Debug for FaultyWal {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "FaultyWal({:?})", self.inner)
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for FaultyWal {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> slatedb::object_store::Result<PutResult> {
+            if self.fails(location) {
+                return Err(slatedb::object_store::Error::Generic {
+                    store: "FaultyWal",
+                    source: "injected WAL write failure".into(),
+                });
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> slatedb::object_store::Result<Box<dyn MultipartUpload>> {
+            if self.fails(location) {
+                return Err(slatedb::object_store::Error::Generic {
+                    store: "FaultyWal",
+                    source: "injected WAL write failure".into(),
+                });
+            }
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> slatedb::object_store::Result<GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, slatedb::object_store::Result<Path>>,
+        ) -> BoxStream<'static, slatedb::object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, slatedb::object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> slatedb::object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> slatedb::object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+}
+
+/// A cache entry is kept only under a durable sequence
+/// (`GraphStore::cacheable_at`): a writer that fails loses the sequences not
+/// yet durable, and its successor numbers new commits from the last durable
+/// one, so an entry under a lost sequence would answer for other data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn caches_are_kept_only_under_durable_sequences() {
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/cacheable-durable",
+        Arc::new(InMemory::new()),
+        GraphOpenOptions {
+            durability: GraphDurabilityConfig {
+                wal_flush_interval_ms: Some(60_000),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let writer = shard.db.writer().unwrap();
+    let no_wait = slatedb::config::WriteOptions {
+        await_durable: false,
+        ..Default::default()
+    };
+    let put = |key: &'static str| {
+        let writer = writer.clone();
+        let no_wait = no_wait.clone();
+        async move {
+            writer
+                .put_with_options(key.as_bytes(), b"1", &Default::default(), &no_wait)
+                .await
+                .unwrap()
+                .seqnum()
+        }
+    };
+    let durable = put("cell/c/meta/probe-a").await;
+    writer.flush().await.unwrap();
+    assert!(shard.db.cacheable_at(durable));
+    let in_flight = put("cell/c/meta/probe-b").await;
+    assert!(
+        !shard.db.cacheable_at(in_flight),
+        "a sequence not yet durable must not key a cache entry"
+    );
+    writer.flush().await.unwrap();
+    assert!(shard.db.cacheable_at(in_flight));
+    // A plain read's sequence (the writer's durable snapshot) always qualifies:
+    // the memos and caches serve reads as before.
+    let plain = shard.db.snapshot().await.unwrap().seq();
+    assert!(
+        shard.db.cacheable_at(plain),
+        "plain read at {plain}, durable {}",
+        writer.status().durable_seq
+    );
+    put("cell/c/meta/probe-c").await;
+    writer.flush().await.unwrap();
+    let plain = shard.db.snapshot().await.unwrap().seq();
+    assert!(
+        shard.db.cacheable_at(plain),
+        "plain read after another write at {plain}, durable {}",
+        writer.status().durable_seq
+    );
+    shard.close().await.unwrap();
+}
+
+/// A durable-ack scope waits for each early commit on the writer that made
+/// it. Waiting on the store's current writer instead acknowledged a lost
+/// write: the first writer fails before the commit is durable, the store
+/// reopens a second from the last durable sequence, and its own commits carry
+/// its durable sequence past the lost one's.
+#[cfg(feature = "opencypher")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_durable_ack_scope_never_acknowledges_a_write_its_writer_lost() {
+    tokio::spawn(a_durable_ack_scope_never_acknowledges_a_write_its_writer_lost_task())
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "opencypher")]
+async fn a_durable_ack_scope_never_acknowledges_a_write_its_writer_lost_task() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let path = "graph/durable-ack-lost-writer";
+    // A flushes its WAL only on demand (every 60 s), so its commit inside the
+    // scope stays in memory until the takeover below loses it.
+    // A node's shard, which reopens its writer after losing it (a standalone
+    // writer stays read-only once fenced, so its scope could only fail).
+    let a = Arc::new(
+        GraphShard::open_promotable_for_node_with_memory_options(
+            path,
+            Arc::clone(&store),
+            GraphOpenOptions {
+                durability: GraphDurabilityConfig {
+                    wal_flush_interval_ms: Some(60_000),
+                    ..Default::default()
+                }
+                .with_early_lock_release(true),
+                ..Default::default()
+            },
+            GraphMemoryConfig::default(),
+            "node-a",
+            Arc::new(crate::ProcessWriterRegistry::new()),
+        )
+        .await
+        .unwrap(),
+    );
+    // As the cluster does before each routed write.
+    a.promote_to_writer("reddit-home", "test").await.unwrap();
+    a.write_edge(typed_mutation("reddit-home", "T", 1, 2, "base"))
+        .await
+        .unwrap_or_else(|err| panic!("A's first write: {err}"));
+    a.db.writer().unwrap().flush().await.unwrap();
+    let scope = a
+        .with_durable_ack(async {
+            let lost = a
+                .write_edge(typed_mutation("reddit-home", "T", 1, 3, "lost"))
+                .await?;
+            // B takes the store over (fencing A's writer) and commits durably
+            // past the sequence A's commit had.
+            let b = GraphShard::open_standalone_writer_with_options(
+                path,
+                Arc::clone(&store),
+                GraphOpenOptions::default(),
+            )
+            .await
+            .unwrap();
+            let mut i = 0_u64;
+            while b.db.writer().unwrap().status().durable_seq < lost.epoch + 2 {
+                i += 1;
+                b.write_edge(typed_mutation(
+                    "reddit-home",
+                    "T",
+                    20 + i,
+                    21 + i,
+                    &format!("b-{i}"),
+                ))
+                .await
+                .unwrap();
+            }
+            b.close().await.unwrap();
+            // A's writer finds itself fenced: its commit is lost.
+            assert!(a.db.writer().unwrap().flush().await.is_err());
+            // A reopens a writer, which starts from B's durable state.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+            let mut last = None;
+            loop {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "A never reopened a writer: {last:?}"
+                );
+                if let Err(err) = a.promote_to_writer("reddit-home", "test").await {
+                    last = Some(err.to_string());
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    continue;
+                }
+                match a
+                    .write_edge(typed_mutation("reddit-home", "T", 40, 41, "after"))
+                    .await
+                {
+                    Ok(_) => break,
+                    Err(err) => last = Some(err.to_string()),
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(a.db.writer().unwrap().status().durable_seq >= lost.epoch);
+            Ok(lost)
+        })
+        .await;
+    assert!(
+        matches!(scope, Err(GraphError::WriteNotDurable { .. })),
+        "a write its writer lost was acknowledged: {scope:?}"
+    );
+    assert!(
+        !a.edge_exists("reddit-home", "T", 1, 3).await.unwrap(),
+        "the lost write is not in the store"
+    );
+}
+
+/// Segment compaction rewrites a source's degree from what it reads, which is
+/// durable data. Under early lock release the write lock's previous holder
+/// may still have a commit in flight: compaction must count it, not overwrite
+/// the degree that commit raised with a smaller one.
+#[cfg(feature = "opencypher")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compaction_counts_edges_committed_before_it_but_not_yet_durable() {
+    tokio::spawn(compaction_counts_edges_committed_before_it_but_not_yet_durable_task())
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "opencypher")]
+async fn compaction_counts_edges_committed_before_it_but_not_yet_durable_task() {
+    let shard = Arc::new(
+        GraphShard::open_standalone_writer_with_options(
+            "graph/compaction-in-flight",
+            Arc::new(InMemory::new()),
+            GraphOpenOptions {
+                index_policy: GraphIndexPolicy::OutboundOnly,
+                // Flushed every 2 s, so a commit can be caught in flight.
+                durability: GraphDurabilityConfig {
+                    wal_flush_interval_ms: Some(2_000),
+                    ..Default::default()
+                }
+                .with_early_lock_release(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    let (cell_id, edge_type) = ("reddit-home", "T");
+    // Writes during setup wait for durability: flush for them.
+    let flushing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flusher = {
+        let (shard, flushing) = (Arc::clone(&shard), Arc::clone(&flushing));
+        tokio::spawn(async move {
+            while flushing.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = shard.db.writer().unwrap().flush().await;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+    };
+    shard
+        .bulk_append_out_adjacency_segment_trusted(cell_id, edge_type, 1, [2, 3], "seed")
+        .await
+        .unwrap();
+    let base_epoch = shard.current_epoch(cell_id).await.unwrap();
+    shard
+        .build_matrix_tiles(cell_id, edge_type, base_epoch, 4)
+        .await
+        .unwrap();
+    flushing.store(false, std::sync::atomic::Ordering::SeqCst);
+    flusher.await.unwrap();
+    let writer = shard.db.writer().unwrap();
+    let before = writer.snapshot().await.unwrap().seq();
+    // A write to source 1 as a statement makes it (`with_durable_ack`): it
+    // commits, releases the write lock and the writer lane, and only then
+    // waits for durability.
+    let in_flight = {
+        let shard = Arc::clone(&shard);
+        tokio::spawn(async move {
+            shard
+                .with_durable_ack(shard.write_edge(typed_mutation(
+                    "reddit-home",
+                    "T",
+                    1,
+                    9,
+                    "in-flight",
+                )))
+                .await
+        })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while writer.snapshot().await.unwrap().seq() == before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the write never committed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    assert!(writer.status().durable_seq < writer.snapshot().await.unwrap().seq());
+    shard
+        .compact_out_adjacency_segments(cell_id, edge_type, 1, base_epoch, "compact")
+        .await
+        .unwrap();
+    in_flight.await.unwrap().unwrap();
+    assert_eq!(
+        shard.out_neighbors(cell_id, edge_type, 1).await.unwrap(),
+        vec![2, 3, 9]
+    );
+    assert_eq!(shard.out_degree(cell_id, edge_type, 1).await.unwrap(), 3);
+    shard.close().await.unwrap();
+}
+
+/// With the write guard released early and WAL writes failing mid-run, no
+/// write is acknowledged that a healthy writer reopening the store cannot
+/// find: an acknowledgement still means durable. Writes after the failure
+/// fail or time out; none is acknowledged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn early_lock_release_never_acknowledges_a_lost_write() {
+    let store = faulty_wal::FaultyWal::new();
+    let path = "graph/early-release-faulty-wal";
+    let shard = Arc::new(
+        GraphShard::open_standalone_writer_with_options(
+            path,
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            GraphOpenOptions {
+                durability: GraphDurabilityConfig::default().with_early_lock_release(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    let failed_at = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+    let mut writers = Vec::new();
+    for worker in 0..8_u64 {
+        let shard = Arc::clone(&shard);
+        let failed_at = Arc::clone(&failed_at);
+        writers.push(tokio::spawn(async move {
+            let mut acknowledged = Vec::new();
+            for i in 0..400_u64 {
+                let dst = 1_000_000 + worker * 1_000 + i;
+                let started = std::time::Instant::now();
+                let write = shard.write_edge(typed_mutation(
+                    "reddit-home",
+                    "T",
+                    worker,
+                    dst,
+                    &format!("faulty-{worker}-{i}"),
+                ));
+                if let Ok(Ok(_)) =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), write).await
+                {
+                    // Begun after the WAL went down for good, it must not succeed.
+                    let failed = *failed_at.lock().unwrap();
+                    assert!(
+                        failed.is_none_or(|failed| started < failed),
+                        "write {worker}/{i} begun after the WAL failed was acknowledged"
+                    );
+                    acknowledged.push(dst);
+                } else if failed_at.lock().unwrap().is_some() {
+                    break;
+                }
+            }
+            (worker, acknowledged)
+        }));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    store.fail_wal_writes();
+    *failed_at.lock().unwrap() = Some(std::time::Instant::now());
+    let mut acknowledged = Vec::new();
+    for writer in writers {
+        acknowledged.push(writer.await.unwrap());
+    }
+    let total: usize = acknowledged.iter().map(|(_, dsts)| dsts.len()).sum();
+    assert!(total > 0, "nothing was written before the failure");
+
+    // A healthy writer over the same objects (the old one is fenced by it).
+    let inner: Arc<dyn ObjectStore> = store.inner.clone();
+    let reopened =
+        GraphShard::open_standalone_writer_with_options(path, inner, GraphOpenOptions::default())
+            .await
+            .unwrap();
+    for (worker, dsts) in &acknowledged {
+        for dst in dsts {
+            assert!(
+                reopened
+                    .edge_exists("reddit-home", "T", *worker, *dst)
+                    .await
+                    .unwrap(),
+                "acknowledged edge {worker}->{dst} was lost"
+            );
+        }
+    }
+    reopened.close().await.unwrap();
+}
+
+/// `CALL algo.*` over the stored graph matches answers computed here from
+/// the edges written: the vertex set (records and edge endpoints, or a
+/// label's members), the type filter, weights from relationship properties,
+/// unreachable vertices, and paging.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn graph_algorithms_match_independent_answers() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-graph-algorithms", object_store).await;
+    let cell = "reddit-home";
+    let context = |name: &str| QueryContext::new(cell, name);
+    let mut edges: BTreeSet<(u64, u64)> = (0..60_u64)
+        .flat_map(|v| [(v, (v * 7 + 3) % 60), (v, (v * 11 + 5) % 60)])
+        .filter(|(s, d)| s != d && *s < 50)
+        .collect();
+    edges.extend([(70, 71), (71, 72), (72, 70), (72, 73)]);
+    shard
+        .write_edge_mutations_batch(
+            cell,
+            edges
+                .iter()
+                .map(|&(s, d)| typed_mutation(cell, "E", s, d, &format!("e-{s}-{d}")))
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+    // Labelled vertices; 500 has a record and no edges.
+    for id in (0..12_u64).chain([70, 71, 72, 500]) {
+        shard
+            .execute_cypher(
+                context(&format!("label-{id}")),
+                &format!("MERGE (n {{id: {id}}}) SET n:P"),
+            )
+            .await
+            .unwrap();
+    }
+    let weighted = [
+        (0_u64, 1_u64, 4_u64),
+        (0, 2, 1),
+        (2, 1, 2),
+        (1, 3, 1),
+        (2, 3, 7),
+    ];
+    for (s, d, w) in weighted {
+        shard
+            .execute_cypher(
+                context(&format!("weights-{s}-{d}")),
+                &format!(
+                    "MERGE (a {{id: {s}}}) MERGE (b {{id: {d}}}) CREATE (a)-[:W {{w: {w}}}]->(b)"
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    let run = |query: String| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "algo"), &query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let id = |value: &QueryValue| match value {
+        QueryValue::VertexId(id) => *id,
+        other => panic!("not a node id: {other:?}"),
+    };
+
+    // Every vertex: E's endpoints, the labelled records and W's endpoints.
+    let mut vertices: BTreeSet<u64> = edges.iter().flat_map(|&(s, d)| [s, d]).collect();
+    vertices.extend((0..12).chain([70, 71, 72, 500]));
+    let components = |members: &BTreeSet<u64>| -> BTreeMap<u64, u64> {
+        let inside: Vec<(u64, u64)> = edges
+            .iter()
+            .copied()
+            .filter(|(s, d)| members.contains(s) && members.contains(d))
+            .collect();
+        members
+            .iter()
+            .map(|&v| {
+                let mut seen = BTreeSet::from([v]);
+                let mut stack = vec![v];
+                while let Some(x) = stack.pop() {
+                    for &(s, d) in &inside {
+                        for (a, b) in [(s, d), (d, s)] {
+                            if a == x && seen.insert(b) {
+                                stack.push(b);
+                            }
+                        }
+                    }
+                }
+                (v, *seen.iter().next().unwrap())
+            })
+            .collect()
+    };
+    let got: BTreeMap<u64, u64> = run(
+        "CALL algo.WCC({relTypes: ['E']}) YIELD nodeId, componentId RETURN nodeId, componentId"
+            .into(),
+    )
+    .await
+    .iter()
+    .map(|row| (id(&row[0]), id(&row[1])))
+    .collect();
+    assert_eq!(got, components(&vertices));
+    let labelled: BTreeSet<u64> = (0..12).chain([70, 71, 72, 500]).collect();
+    let got: BTreeMap<u64, u64> = run(
+        "CALL algo.WCC({relTypes: ['E'], nodeLabels: ['P']}) YIELD nodeId, componentId RETURN nodeId, componentId"
+            .into(),
+    )
+    .await
+    .iter()
+    .map(|row| (id(&row[0]), id(&row[1])))
+    .collect();
+    assert_eq!(got, components(&labelled));
+
+    let undirected: BTreeSet<(u64, u64)> = edges
+        .iter()
+        .flat_map(|&(s, d)| [(s.min(d), s.max(d))])
+        .collect();
+    let mut triangles = 0_u64;
+    for &(a, b) in &undirected {
+        for &c in vertices.range(b + 1..) {
+            if undirected.contains(&(a, c)) && undirected.contains(&(b, c)) {
+                triangles += 1;
+            }
+        }
+    }
+    assert!(triangles > 0);
+    assert_eq!(
+        run("CALL algo.triangleCount({relTypes: ['E']}) YIELD triangles RETURN triangles".into())
+            .await,
+        vec![vec![QueryValue::Count(triangles)]]
+    );
+
+    let mut depth = BTreeMap::from([(0_u64, 0_u64)]);
+    let mut frontier = vec![0_u64];
+    while !frontier.is_empty() {
+        let mut next = Vec::new();
+        for v in frontier {
+            for &(_, d) in edges.range((v, 0)..(v + 1, 0)) {
+                if !depth.contains_key(&d) {
+                    depth.insert(d, depth[&v] + 1);
+                    next.push(d);
+                }
+            }
+        }
+        frontier = next;
+    }
+    let rows = run(
+        "CALL algo.bfs({sourceNode: 0, relTypes: ['E']}) YIELD nodeId, depth RETURN nodeId, depth"
+            .into(),
+    )
+    .await;
+    assert_eq!(rows.len(), vertices.len());
+    for row in &rows {
+        let expected = depth
+            .get(&id(&row[0]))
+            .map_or(QueryValue::Null, |d| QueryValue::Count(*d));
+        assert_eq!(row[1], expected, "{row:?}");
+    }
+
+    // 0→2→1→3 costs 1+2+1; 0→1 directly costs 4.
+    let rows = run(
+        "CALL algo.SSSP({sourceNode: 0, relTypes: ['W'], weightProp: 'w'}) YIELD nodeId, distance RETURN nodeId, distance"
+            .into(),
+    )
+    .await;
+    let distances: Vec<(u64, QueryValue)> = rows
+        .iter()
+        .map(|row| (id(&row[0]), row[1].clone()))
+        .collect();
+    let float = |x: f64| QueryValue::Float(QueryFloat(x));
+    assert_eq!(
+        distances
+            .iter()
+            .filter(|(v, _)| *v <= 3)
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![
+            (0, float(0.0)),
+            (1, float(3.0)),
+            (2, float(1.0)),
+            (3, float(4.0))
+        ]
+    );
+    assert!(distances
+        .iter()
+        .filter(|(v, _)| *v > 3)
+        .all(|(_, d)| *d == QueryValue::Null));
+
+    let rows = run(
+        "CALL algo.pageRank({relTypes: ['E'], iterations: 30}) YIELD nodeId, score RETURN score"
+            .into(),
+    )
+    .await;
+    assert_eq!(rows.len(), vertices.len());
+    let total: f64 = rows
+        .iter()
+        .map(|row| match row[0] {
+            QueryValue::Float(QueryFloat(score)) => score,
+            ref other => panic!("{other:?}"),
+        })
+        .sum();
+    assert!((total - 1.0).abs() < 1e-9, "{total}");
+
+    // Paging hands back every row of the whole result, once.
+    let query = "CALL algo.labelPropagation({relTypes: ['E']}) YIELD nodeId, communityId RETURN nodeId, communityId";
+    let whole = run(query.into()).await;
+    let mut paged = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = shard
+            .execute_cypher_rows_page(context("algo-page"), query, cursor, 7)
+            .await
+            .unwrap();
+        assert!(page.rows.len() <= 7);
+        paged.extend(page.rows.into_iter().map(|row| row.values));
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(paged, whole);
+
+    let err = shard
+        .execute_cypher_rows(
+            context("algo"),
+            "CALL algo.bfs({sourceNode: 9999, relTypes: ['E']}) YIELD nodeId RETURN nodeId",
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not a vertex"), "{err}");
+}
+
+/// Dates and datetimes through storage, the index, Bolt-style parameters,
+/// comparisons, ordering and field access, with Cypher's rules: datetimes at
+/// the same instant but different offsets are different values, ordered
+/// west to east.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn temporal_values_store_compare_and_order_like_cypher() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-temporal", object_store).await;
+    let cell = "reddit-home";
+    let write = |query: &'static str, parameters: BTreeMap<String, VertexPropertyValue>| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(
+                    // One key per statement: a key names one request.
+                    QueryContext::new(cell, {
+                        use std::hash::{Hash, Hasher};
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        query.hash(&mut hasher);
+                        format!("temporal-{:016x}", hasher.finish())
+                    })
+                    .with_parameters(parameters),
+                    query,
+                )
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"));
+        }
+    };
+    let rows = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "temporal"), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let date =
+        |text: &str| VertexPropertyValue::Date(crate::core::temporal::parse_date(text).unwrap());
+    let datetime = |text: &str| VertexPropertyValue::DateTime(CypherDateTime::parse(text).unwrap());
+    let p = QueryValue::Property;
+    let int = |value: u64| QueryValue::Property(VertexPropertyValue::Integer(value));
+    let id = QueryValue::VertexId;
+    let text = |value: &str| QueryValue::Property(VertexPropertyValue::String(value.into()));
+
+    write(
+        "CREATE (:P {id: 1, born: date('1990-05-17'), seen: datetime('2024-03-01T10:00:00+01:00')})",
+        BTreeMap::new(),
+    )
+    .await;
+    write(
+        "CREATE (:P {id: 2, born: date('2001-01-02'), seen: datetime({epochMillis: 1709283600000})})",
+        BTreeMap::new(),
+    )
+    .await;
+    // From parameters, as Bolt delivers them.
+    write(
+        "MERGE (n {id: 3}) SET n:P, n.born = $born, n.seen = $seen",
+        BTreeMap::from([
+            ("born".to_string(), date("1969-12-31")),
+            ("seen".to_string(), datetime("2024-03-01T08:00:00-01:00")),
+        ]),
+    )
+    .await;
+
+    assert_eq!(
+        rows("MATCH (n:P) RETURN n.id AS id, n.born AS born, n.born.year AS y ORDER BY n.born")
+            .await,
+        vec![
+            vec![id(3), p(date("1969-12-31")), int(1969)],
+            vec![id(1), p(date("1990-05-17")), int(1990)],
+            vec![id(2), p(date("2001-01-02")), int(2001)],
+        ]
+    );
+    // All three are the instant 09:00Z: equal millis, three different values,
+    // ordered by offset west to east.
+    assert_eq!(
+        rows("MATCH (n:P) RETURN n.id AS id, n.seen.epochMillis AS ms, toString(n.seen) AS s ORDER BY n.seen").await,
+        vec![
+            vec![id(3), int(1_709_283_600_000), text("2024-03-01T08:00:00-01:00")],
+            vec![id(2), int(1_709_283_600_000), text("2024-03-01T09:00:00Z")],
+            vec![id(1), int(1_709_283_600_000), text("2024-03-01T10:00:00+01:00")],
+        ]
+    );
+    assert_eq!(
+        rows("MATCH (a:P), (b:P) WHERE a.id < b.id AND a.seen = b.seen RETURN a.id").await,
+        Vec::<Vec<QueryValue>>::new()
+    );
+    assert_eq!(
+        rows("MATCH (n:P) WHERE n.seen = datetime('2024-03-01T09:00Z') RETURN n.id AS id").await,
+        vec![vec![id(2)]]
+    );
+    assert_eq!(
+        rows("MATCH (n:P) WHERE n.born < date('2000-01-01') RETURN n.id AS id ORDER BY id").await,
+        vec![vec![id(1)], vec![id(3)]]
+    );
+    // Ranges seek the index in key order, which is the comparison order.
+    assert_eq!(
+        rows("MATCH (n:P) WHERE n.born >= date('1990-05-17') AND n.born < date('2001-01-02') RETURN n.id AS id").await,
+        vec![vec![id(1)]]
+    );
+    // 09:00Z itself and the same instant east of it; west of it sorts below.
+    assert_eq!(
+        rows("MATCH (n:P) WHERE n.seen >= datetime('2024-03-01T09:00Z') RETURN n.id AS id ORDER BY id").await,
+        vec![vec![id(1)], vec![id(2)]]
+    );
+    assert_eq!(
+        rows("MATCH (n:P) WHERE n.seen < datetime('2024-03-01T09:00Z') RETURN n.id AS id").await,
+        vec![vec![id(3)]]
+    );
+    // An equality on an indexed date seeks; a date never equals a datetime or a string.
+    assert_eq!(
+        rows("MATCH (n:P {born: date('2001-01-02')}) RETURN n.id AS id").await,
+        vec![vec![id(2)]]
+    );
+    assert_eq!(
+        rows("MATCH (n:P) WHERE n.born = datetime('2001-01-02T00:00Z') OR n.born = '2001-01-02' RETURN n.id").await,
+        Vec::<Vec<QueryValue>>::new()
+    );
+    assert_eq!(
+        rows("MATCH (n:P {id: 1}) WITH n, n.seen AS s RETURN s.hour AS h, s.offset AS o, date(s) AS d, datetime(s) AS m").await,
+        vec![vec![
+            int(10),
+            text("+01:00"),
+            p(date("2024-03-01")),
+            p(datetime("2024-03-01T10:00:00+01:00")),
+        ]]
+    );
+    let err = shard
+        .execute_cypher(
+            QueryContext::new(cell, "temporal"),
+            "CREATE (:P {id: 9, born: date('2001-02-30')})",
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("cannot parse"), "{err}");
+}
+
+/// Intermediate rows are charged to a per-query memory budget: a query past
+/// it fails as too big (a client error, not a retryable one), and its charge
+/// is returned to the process pool when it ends.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn queries_past_their_memory_budget_fail_and_return_their_charge() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let limits = GraphLimits {
+        max_query_memory_bytes: 64 * 1024,
+        ..GraphLimits::default()
+    };
+    let shard = GraphShard::open_standalone_writer_with_limits(
+        "graph/query-memory-budget",
+        object_store,
+        limits,
+    )
+    .await
+    .unwrap();
+    let cell = "reddit-home";
+    let leaves: Vec<String> = (0..400)
+        .map(|i| format!("(h)-[:L]->(:X {{id: {i}}})"))
+        .collect();
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "setup"),
+            &format!("CREATE (h:Hub {{id: 100000}}), {}", leaves.join(", ")),
+        )
+        .await
+        .unwrap();
+    let error = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "big"),
+            "MATCH (h:Hub)-[a:L]->(x), (h)-[b:L]->(y) RETURN count(*)",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            GraphError::AdmissionRejected {
+                operation: "query_memory_bytes",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(
+        !error.admission_is_shared(),
+        "too big for its own budget is not retryable"
+    );
+    // A small query still runs: the failed query's charge was returned.
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "small"),
+            "MATCH (h:Hub)-[:L]->(x {id: 7}) RETURN x.id",
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    // Rows a finished stage dropped return their charge: each stage here
+    // holds 40 rows, well under the budget, but 16 stages together produce
+    // more. Charging every row ever produced refused this (and LSQB q1).
+    let leaves: Vec<String> = (1..=40)
+        .map(|i| format!("(g)-[:M]->(:Y {{id: {}}})", 200_000 + i))
+        .collect();
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "setup-small"),
+            &format!("CREATE (g:Hub2 {{id: 200000}}), {}", leaves.join(", ")),
+        )
+        .await
+        .unwrap();
+    let stages = (0..16)
+        .map(|i| format!("WITH y MATCH (y)<-[:M]-(s{i}) "))
+        .collect::<String>();
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "staged"),
+            &format!("MATCH (:Hub2)-[:M]->(y) {stages}RETURN count(*)"),
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0].values, vec![QueryValue::Count(40)]);
+}
+
+/// A write transaction past its write budget fails as too big (a client
+/// error) and writes nothing: one statement alone, or an explicit transaction
+/// over all its statements; each new transaction starts from zero.
+#[cfg(feature = "opencypher")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_transactions_past_their_byte_budget_fail_and_write_nothing() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let limits = GraphLimits {
+        max_transaction_write_bytes: 1 << 20,
+        ..GraphLimits::default()
+    };
+    let shard = GraphShard::open_standalone_writer_with_limits(
+        "graph/txn-write-budget",
+        object_store,
+        limits,
+    )
+    .await
+    .unwrap();
+    let cell = "reddit-home";
+    let pad = "x".repeat(200);
+    // A node with its record and index entries is ~1.2 KB: 1,500 are ~1.8 MB,
+    // 300 are ~350 KB.
+    let big = format!("UNWIND range(1, 1500) AS i CREATE (:Big {{i: i, pad: '{pad}'}})");
+    let small = format!("UNWIND range(1, 300) AS i CREATE (:Big {{i: i, pad: '{pad}'}})");
+    let too_big = |error: &GraphError| {
+        matches!(
+            error,
+            GraphError::AdmissionRejected {
+                operation: "transaction_write_bytes",
+                ..
+            }
+        ) && !error.admission_is_shared()
+    };
+    let count = || async {
+        shard
+            .execute_cypher_rows(
+                QueryContext::new(cell, "count"),
+                "MATCH (n:Big) RETURN count(n)",
+            )
+            .await
+            .unwrap()
+            .rows[0]
+            .values
+            .clone()
+    };
+    let error = shard
+        .execute_cypher(QueryContext::new(cell, "big"), &big)
+        .await
+        .unwrap_err();
+    assert!(too_big(&error), "{error:?}");
+    assert_eq!(count().await, vec![QueryValue::Count(0)]);
+    // Statements under the budget each start from zero: four small ones
+    // (more than the budget together) all commit.
+    for i in 0..4 {
+        shard
+            .execute_cypher(QueryContext::new(cell, format!("small-{i}")), &small)
+            .await
+            .unwrap();
+    }
+    assert_eq!(count().await, vec![QueryValue::Count(1200)]);
+    // An explicit transaction adds its statements up: the third small one
+    // takes it past the budget.
+    let explicit = Arc::new(crate::core::state::ExplicitTransaction::default());
+    let mut failed = None;
+    for i in 0..6 {
+        let run = crate::core::state::EXPLICIT_TRANSACTION
+            .scope(
+                Arc::clone(&explicit),
+                shard.execute_cypher(QueryContext::new(cell, format!("explicit-{i}")), &small),
+            )
+            .await;
+        if let Err(error) = run {
+            failed = Some((i, error));
+            break;
+        }
+    }
+    let (at, error) = failed.expect("the explicit transaction went past its budget");
+    assert!(too_big(&error) && at == 2, "statement {at}: {error:?}");
+    explicit.rollback();
+    drop(explicit);
+    assert_eq!(count().await, vec![QueryValue::Count(1200)]);
+    // A small explicit transaction commits.
+    let explicit = Arc::new(crate::core::state::ExplicitTransaction::default());
+    crate::core::state::EXPLICIT_TRANSACTION
+        .scope(
+            Arc::clone(&explicit),
+            shard.execute_cypher(QueryContext::new(cell, "explicit-small"), &small),
+        )
+        .await
+        .unwrap();
+    explicit.commit().await.unwrap();
+    assert_eq!(count().await, vec![QueryValue::Count(1500)]);
+}
+
+/// Past the process's pool of transaction write bytes a write fails
+/// retryably, and every transaction returns its bytes when it ends: ten
+/// statements in a row, together many times the pool, all commit.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn transaction_write_bytes_return_to_the_pool() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let pool = 8 << 20;
+    let limits = GraphLimits {
+        max_total_transaction_write_bytes: pool,
+        ..GraphLimits::default()
+    };
+    let shard = GraphShard::open_standalone_writer_with_limits(
+        "graph/txn-write-pool",
+        object_store,
+        limits,
+    )
+    .await
+    .unwrap();
+    let cell = "reddit-home";
+    let pad = "x".repeat(100);
+    for i in 0..10 {
+        // ~2,500 nodes of ~850 bytes: a quarter of the pool. The pool is the
+        // process's, so another test's open transaction can fill it for a
+        // moment (its refusal is shared and retryable): retry, as a client
+        // would.
+        let mut attempts = 0;
+        loop {
+            match shard
+                .execute_cypher(
+                    QueryContext::new(cell, format!("fill-{i}")),
+                    &format!("UNWIND range(1, 2500) AS i CREATE (:P{i} {{i: i, pad: '{pad}'}})"),
+                )
+                .await
+            {
+                Ok(_) => break,
+                Err(error) if error.admission_is_shared() && attempts < 600 => {
+                    attempts += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(error) => panic!("statement {i}: {error:?}"),
+            }
+        }
+    }
+    let error = shard
+        .execute_cypher(
+            QueryContext::new(cell, "over"),
+            &format!("UNWIND range(1, 20000) AS i CREATE (:Over {{i: i, pad: '{pad}'}})"),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            GraphError::AdmissionRejected {
+                operation: "transaction_write_pool_bytes",
+                ..
+            }
+        ) && error.admission_is_shared(),
+        "{error:?}"
+    );
+}
+
+/// A one-row batch matches its endpoints the way a longer one does: by the ids
+/// its row carries. Matched per row, `{id: row.a}` (a join key, not a pattern
+/// property) bound every vertex of the label, a 1.15M-row intermediate on the
+/// LongMemEval-s graph that the memory budget refused; two rows took 4 ms.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn one_row_unwind_batches_seek_their_row_values_not_the_whole_label() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = GraphShard::open_standalone_writer_with_limits(
+        "graph/one-row-unwind",
+        object_store,
+        GraphLimits {
+            // 2,000 vertices' rows are ~500 KiB: a label-wide match cannot fit.
+            max_query_memory_bytes: 64 * 1024,
+            ..GraphLimits::default()
+        },
+    )
+    .await
+    .unwrap();
+    let cell = "reddit-home";
+    for start in (1..=2_000).step_by(100) {
+        shard
+            .execute_cypher(
+                QueryContext::new(cell, format!("setup-{start}")),
+                &format!(
+                    "UNWIND range({start}, {}) AS i CREATE (:E {{id: i}})",
+                    start + 99
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    let int = |v: i64| QueryParameterValue::Scalar(VertexPropertyValue::from_i64(v));
+    let row = |a: i64, b: i64, w: i64| {
+        QueryParameterValue::Map(BTreeMap::from([
+            ("a".to_string(), int(a)),
+            ("b".to_string(), int(b)),
+            ("w".to_string(), int(w)),
+        ]))
+    };
+    let create = "UNWIND $rows AS row MATCH (a:E {id: row.a}), (b:E {id: row.b}) \
+                  CREATE (a)-[:R {w: row.w}]->(b)";
+    for (key, rows) in [
+        ("one", vec![row(3, 7, 1)]),
+        ("two", vec![row(4, 8, 2), row(5, 9, 3)]),
+        ("missing", vec![row(6, 99_999, 4)]),
+    ] {
+        shard
+            .execute_cypher(
+                QueryContext::new(cell, key).with_composite_parameters([(
+                    "rows".to_string(),
+                    QueryParameterValue::List(rows),
+                )]),
+                create,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{key}: {error}"));
+    }
+    let edges = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "edges"),
+            "MATCH (a:E)-[r:R]->(b:E) RETURN a.id, b.id, r.w ORDER BY a.id",
+        )
+        .await
+        .unwrap();
+    let triples: Vec<Vec<QueryValue>> = edges.rows.into_iter().map(|row| row.values).collect();
+    // A pinned integer `id` reads back as the vertex it names.
+    let v = |id: u64| QueryValue::VertexId(id);
+    let p = |w: i64| QueryValue::Property(VertexPropertyValue::from_i64(w));
+    assert_eq!(
+        triples,
+        vec![
+            vec![v(3), v(7), p(1)],
+            vec![v(4), v(8), p(2)],
+            vec![v(5), v(9), p(3)],
+        ],
+        "each row's edge, once; nothing for a missing endpoint"
+    );
+    // A one-row read seeks too.
+    let read = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "read").with_composite_parameters([(
+                "rows".to_string(),
+                QueryParameterValue::List(vec![row(11, 0, 0)]),
+            )]),
+            "UNWIND $rows AS row MATCH (a:E {id: row.a}) RETURN a.id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(read.rows.len(), 1);
+    assert_eq!(read.rows[0].values, vec![v(11)]);
+}
+
+/// A short `IN` list anchors the pattern, not an open range on its neighbour:
+/// with a fixed 8 per `IN` value against a flat 32 per range, `e.id IN [five]
+/// AND c.t <= $t` started from every chunk the range admitted (607 ms instead
+/// of 4 ms on FinanceBench). Here the range's candidates exceed the index
+/// candidate limit, so only the `IN` anchor answers.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn in_lists_anchor_before_open_ranges() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/in-before-range",
+        object_store,
+        GraphOpenOptions {
+            limits: GraphLimits {
+                max_query_index_candidates: 50,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let cell = "reddit-home";
+    // 200 chunks, every one inside the range; each mentions entity (i % 20).
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "entities"),
+            "UNWIND range(1, 20) AS i CREATE (:Entity {id: i})",
+        )
+        .await
+        .unwrap();
+    for start in (1..=200).step_by(50) {
+        shard
+            .execute_cypher(
+                QueryContext::new(cell, format!("chunks-{start}")),
+                &format!(
+                    "UNWIND range({start}, {}) AS i MATCH (e:Entity {{id: i % 20 + 1}}) \
+                     CREATE (:Chunk {{id: 1000 + i, t: i}})-[:MENTIONS]->(e)",
+                    start + 49
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    let result = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "rank"),
+            "MATCH (e:Entity)<-[:MENTIONS]-(c:Chunk) WHERE e.id IN [3, 4, 5, 6, 7] AND c.t <= 1000 \
+             RETURN c.id ORDER BY c.id",
+        )
+        .await
+        .unwrap();
+    // Five ids, as on FinanceBench: 5 x 8 = 40 lost to a range's 32.
+    // Chunks 1000+i with i % 20 + 1 in 3..=7.
+    let expected: Vec<Vec<QueryValue>> = (1..=200i64)
+        .filter(|i| (3..=7).contains(&(i % 20 + 1)))
+        // A pinned integer `id` reads back as the vertex it names.
+        .map(|i| vec![QueryValue::VertexId((1000 + i) as u64)])
+        .collect();
+    let got: Vec<Vec<QueryValue>> = result.rows.into_iter().map(|row| row.values).collect();
+    assert_eq!(got, expected);
+}
+
+/// `ORDER BY ... LIMIT 25` over a hub's 3,300 paths (the ERB `paths`
+/// operation): every projected row was held and charged against the client's
+/// result bytes before the limit, so the hub was refused at 64 MiB. Only the
+/// 25 rows returned need to fit, and they must be exactly the full sort's.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn ordered_limits_charge_only_the_rows_they_keep() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/ordered-limit-bytes",
+        object_store,
+        GraphOpenOptions::default(),
+    )
+    .await
+    .unwrap();
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "entities"),
+            "UNWIND range(1, 3301) AS i CREATE (:Entity {id: i, key: 'k' + toString(i % 7)})",
+        )
+        .await
+        .unwrap();
+    // Hub 1 -> 2..301; each of those -> ten of 302..3301. Commit times repeat,
+    // so ties are decided by the later sort keys and by input order.
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "hub"),
+            "UNWIND range(2, 301) AS i MATCH (a:Entity {id: 1}), (b:Entity {id: i}) \
+             CREATE (a)-[:REL {type: 'T' + toString(i % 3), t_commit: i % 17, cid: i}]->(b)",
+        )
+        .await
+        .unwrap();
+    let leaves: Vec<String> = (0..3000)
+        .map(|j| format!("{{a: {}, b: {}, j: {j}}}", 2 + j / 10, 302 + j))
+        .collect();
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "leaves"),
+            &format!(
+                "UNWIND [{}] AS row MATCH (a:Entity {{id: row.a}}), (b:Entity {{id: row.b}}) \
+                 CREATE (a)-[:REL {{type: 'T' + toString(row.j % 4), t_commit: row.j % 23, \
+                 cid: 1000 + row.j % 5}}]->(b)",
+                leaves.join(", ")
+            ),
+        )
+        .await
+        .unwrap();
+    let paths = "MATCH (s:Entity {id: 1})-[rs:REL*1..2]->(x) WHERE all(r IN rs WHERE r.t_commit <= 20) \
+                 WITH x, [r IN rs | r.cid] AS cids, [r IN rs | r.type] AS types, \
+                 reduce(m = 0, r IN rs | CASE WHEN r.t_commit > m THEN r.t_commit ELSE m END) AS latest \
+                 RETURN x.id AS x, x.key AS name, cids, types, latest \
+                 ORDER BY latest DESC, x, cids[0], coalesce(cids[1], -1), types[0], coalesce(types[1], '') LIMIT 25";
+    let unbounded = shard
+        .execute_cypher_rows(QueryContext::new(cell, "paths-unbounded"), paths)
+        .await
+        .unwrap();
+    assert_eq!(unbounded.rows.len(), 25);
+    let widest = unbounded
+        .rows
+        .iter()
+        .map(|row| row.estimated_resident_bytes())
+        .max()
+        .unwrap();
+    // Room for the rows a top-k buffers (`top_k_buffer`: 1,024 + 25), not for
+    // the ~3k paths matched.
+    let bounded = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "paths-bounded").with_max_result_bytes(widest * 1500),
+            paths,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bounded.rows, unbounded.rows);
+}
+
+/// 65 integer ids under a label without statistics: the planner guessed the
+/// label at 64 vertices and scanned every member instead (2 s on ERB's 512k
+/// chunks). The candidate limit sits between the list and the label, so a
+/// scan of the label is refused.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn id_lists_longer_than_the_guessed_label_size_still_seek() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/id-list-vs-label",
+        object_store,
+        GraphOpenOptions {
+            limits: GraphLimits {
+                max_query_index_candidates: 100,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "chunks"),
+            "UNWIND range(1, 200) AS i CREATE (:Chunk {id: i, t: i})",
+        )
+        .await
+        .unwrap();
+    let ids: Vec<String> = (101..=165).map(|i| i.to_string()).collect();
+    for query in [
+        format!(
+            "MATCH (c:Chunk) WHERE c.id IN [{}] RETURN c.t ORDER BY c.t",
+            ids.join(", ")
+        ),
+        // Ids no vertex has: the label still must not be scanned to say so.
+        format!(
+            "MATCH (c:Chunk) WHERE c.id IN [{}] RETURN c.t ORDER BY c.t",
+            (100_001..=100_065)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    ] {
+        let result = shard
+            .execute_cypher_rows(QueryContext::new(cell, "lookup"), &query)
+            .await
+            .unwrap();
+        let got: Vec<Vec<QueryValue>> = result.rows.into_iter().map(|row| row.values).collect();
+        let expected: Vec<Vec<QueryValue>> = if query.contains("100001") {
+            Vec::new()
+        } else {
+            (101..=165u64)
+                .map(|t| vec![QueryValue::Property(VertexPropertyValue::Integer(t))])
+                .collect()
+        };
+        assert_eq!(got, expected);
+    }
+}
+
+/// The ingestion form `UNWIND $rows AS row MERGE (a {id: row.a}) MERGE (b …)
+/// MERGE (a)-[:R]->(b)`: nodes upsert by id, a relationship is written once
+/// per pair, within a batch and across runs, and SET folds into the nodes.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn unwind_merge_pipelines_write_each_relationship_once() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/unwind-merge", object_store).await;
+    let cell = "reddit-home";
+    let pair = |a: i64, b: i64| {
+        QueryParameterValue::Map(BTreeMap::from([
+            (
+                "a".to_string(),
+                QueryParameterValue::Scalar(VertexPropertyValue::from_i64(a)),
+            ),
+            (
+                "b".to_string(),
+                QueryParameterValue::Scalar(VertexPropertyValue::from_i64(b)),
+            ),
+        ]))
+    };
+    let rows = QueryParameterValue::List(vec![pair(1, 2), pair(1, 2), pair(2, 3)]);
+    let ingest = |key: &'static str| {
+        let shard = &shard;
+        let rows = rows.clone();
+        async move {
+            shard
+                .execute_cypher(
+                    QueryContext::new(cell, key)
+                        .with_composite_parameters([("rows".to_string(), rows)]),
+                    "UNWIND $rows AS row MERGE (a:P {id: row.a}) MERGE (b:P {id: row.b}) MERGE (a)-[:R]->(b)",
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let count = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "count"), query)
+                .await
+                .unwrap()
+                .rows[0]
+                .values
+                .clone()
+        }
+    };
+    ingest("first").await;
+    assert_eq!(
+        count("MATCH (n:P) RETURN count(n)").await,
+        vec![QueryValue::Count(3)]
+    );
+    assert_eq!(
+        count("MATCH (:P)-[r:R]->(:P) RETURN count(r)").await,
+        vec![QueryValue::Count(2)]
+    );
+    ingest("second").await;
+    assert_eq!(
+        count("MATCH (:P)-[r:R]->(:P) RETURN count(r)").await,
+        vec![QueryValue::Count(2)]
+    );
+    // MERGE … RETURN binds the same relationship on every run.
+    let merged_id = |key: &'static str| {
+        let shard = &shard;
+        async move {
+            match shard
+                .execute_cypher(
+                    QueryContext::new(cell, key),
+                    "MERGE (a:P {id: 10}) MERGE (b:P {id: 11}) MERGE (a)-[r:R]->(b) RETURN id(r) AS id",
+                )
+                .await
+                .unwrap()
+            {
+                QueryOutput::Rows(rows) => rows.rows[0].values.clone(),
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    assert_eq!(merged_id("m1").await, merged_id("m2").await);
+    // SET after MERGE in the pipeline: a literal and a label.
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "set"),
+            "UNWIND [1, 2] AS i MERGE (n:P {id: i}) SET n:Bulk, n.v = 7",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        count("MATCH (n:Bulk) WHERE n.v = 7 RETURN count(n)").await,
+        vec![QueryValue::Count(2)]
+    );
+}
+
+/// `MERGE … ON CREATE SET … ON MATCH SET … RETURN`: the create-time sets on
+/// the first run, the match-time ones on the next, and RETURN reads the node.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn merge_on_create_and_on_match_apply_by_existence() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/merge-actions", object_store).await;
+    let cell = "reddit-home";
+    let merge = |key: &'static str| {
+        let shard = &shard;
+        async move {
+            match shard
+                .execute_cypher(
+                    QueryContext::new(cell, key),
+                    "MERGE (n:V {id: 60}) ON CREATE SET n.c = 1, n:New ON MATCH SET n.m = 2 RETURN n.c AS c, n.m AS m",
+                )
+                .await
+                .unwrap()
+            {
+                QueryOutput::Rows(rows) => rows
+                    .rows
+                    .into_iter()
+                    .map(|row| row.values)
+                    .collect::<Vec<_>>(),
+                other => panic!("MERGE … RETURN gave {other:?}"),
+            }
+        }
+    };
+    let int = |v: i64| QueryValue::Property(VertexPropertyValue::from_i64(v));
+    assert_eq!(merge("first").await, vec![vec![int(1), QueryValue::Null]]);
+    assert_eq!(merge("second").await, vec![vec![int(1), int(2)]]);
+    let labels = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "labels"),
+            "MATCH (n:New {id: 60}) RETURN count(n)",
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(labels[0].values, vec![QueryValue::Count(1)]);
+}
+
+/// Writes after a reading pipeline: `WITH … LIMIT` and `ORDER BY` before a
+/// SET, an `OPTIONAL MATCH` whose nulls are skipped, `UNWIND` before MATCH,
+/// and `WITH … DETACH DELETE`.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn writes_apply_to_the_rows_of_a_reading_pipeline() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/pipeline-writes", object_store).await;
+    let cell = "reddit-home";
+    let run = |key: &'static str, query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(QueryContext::new(cell, key), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"));
+        }
+    };
+    for id in 1..=4 {
+        shard
+            .execute_cypher(
+                QueryContext::new(cell, format!("v{id}")),
+                &format!("CREATE (:V {{id: {id}}})"),
+            )
+            .await
+            .unwrap();
+    }
+    run(
+        "t1",
+        "MATCH (a:V {id: 1}), (b:V {id: 2}) CREATE (a)-[:T {w: 1}]->(b)",
+    )
+    .await;
+    run(
+        "t2",
+        "MATCH (a:V {id: 1}), (b:V {id: 3}) CREATE (a)-[:T {w: 2}]->(b)",
+    )
+    .await;
+    let rows = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "read"), query)
+                .await
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    // WITH … LIMIT 1 SET on a relationship: exactly one of the two.
+    run(
+        "w1",
+        "MATCH (a:V {id: 1})-[r:T]->() WITH r LIMIT 1 SET r.done = true",
+    )
+    .await;
+    assert_eq!(
+        rows("MATCH (:V {id: 1})-[r:T]->() WHERE r.done = true RETURN count(r)").await,
+        vec![vec![QueryValue::Count(1)]]
+    );
+    // ORDER BY … LIMIT before SET: the two highest ids.
+    run(
+        "w2",
+        "MATCH (n:V) WITH n ORDER BY n.id DESC LIMIT 2 SET n.top = true",
+    )
+    .await;
+    assert_eq!(
+        rows("MATCH (n:V) WHERE n.top = true RETURN n.id ORDER BY n.id").await,
+        vec![vec![QueryValue::VertexId(3)], vec![QueryValue::VertexId(4)]]
+    );
+    // OPTIONAL MATCH: nothing matched sets nothing and fails nothing.
+    run("w3", "OPTIONAL MATCH (n:V {id: 99}) SET n.seen = true").await;
+    run(
+        "w4",
+        "MATCH (a:V) OPTIONAL MATCH (a)-[:T]->(b) SET b.reached = true",
+    )
+    .await;
+    assert_eq!(
+        rows("MATCH (n:V) WHERE n.reached = true RETURN n.id ORDER BY n.id").await,
+        vec![vec![QueryValue::VertexId(2)], vec![QueryValue::VertexId(3)]]
+    );
+    // UNWIND before MATCH.
+    run(
+        "w5",
+        "UNWIND [1, 4] AS i MATCH (n:V {id: i}) SET n.picked = true",
+    )
+    .await;
+    assert_eq!(
+        rows("MATCH (n:V) WHERE n.picked = true RETURN n.id ORDER BY n.id").await,
+        vec![vec![QueryValue::VertexId(1)], vec![QueryValue::VertexId(4)]]
+    );
+    // A row-map key seeks per row; a literal endpoint joins every row.
+    run(
+        "w5b",
+        "UNWIND [{id: 2}, {id: 4}, {id: 99}] AS row MATCH (a:V {id: 1}), (b:V {id: row.id}) CREATE (a)-[:U]->(b)",
+    )
+    .await;
+    assert_eq!(
+        rows("MATCH (:V {id: 1})-[:U]->(b) RETURN b.id ORDER BY b.id").await,
+        vec![vec![QueryValue::VertexId(2)], vec![QueryValue::VertexId(4)]]
+    );
+    // WITH … DETACH DELETE.
+    run(
+        "w6",
+        "MATCH (n:V) WITH n ORDER BY n.id LIMIT 1 DETACH DELETE n",
+    )
+    .await;
+    assert_eq!(
+        rows("MATCH (n:V) RETURN count(n)").await,
+        vec![vec![QueryValue::Count(3)]]
+    );
+}
+
+/// `UNWIND rows MATCH (n {id: row.id})` seeks each row's id: 600 rows over
+/// 600 candidates was a 360k-row cross join past the 250k limit.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn unwind_row_keys_seek_instead_of_cross_joining() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/unwind-row-keys", object_store).await;
+    let cell = "reddit-home";
+    let ids = (1..=600)
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let maps = (1..=600)
+        .map(|id| format!("{{id: {id}}}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    for (key, query) in [
+        ("hub", "CREATE (:Hub {id: 9000})".to_string()),
+        ("leaves", format!("UNWIND [{ids}] AS i CREATE (:Leaf {{id: i}})")),
+        ("by-map", format!("UNWIND [{maps}] AS row MATCH (h:Hub {{id: 9000}}), (n:Leaf {{id: row.id}}) CREATE (h)-[:L]->(n)")),
+        ("by-value", format!("UNWIND [{ids}] AS i MATCH (n:Leaf {{id: i}}) SET n.seen = true")),
+    ] {
+        shard
+            .execute_cypher(QueryContext::new(cell, key), &query)
+            .await
+            .unwrap_or_else(|err| panic!("{key}: {err}"));
+    }
+    for (query, expected) in [
+        ("MATCH (:Hub)-[:L]->(n) RETURN count(n)", 600),
+        ("MATCH (n:Leaf) WHERE n.seen = true RETURN count(n)", 600),
+    ] {
+        let rows = shard
+            .execute_cypher_rows(QueryContext::new(cell, "read"), query)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.rows[0].values,
+            vec![QueryValue::Count(expected)],
+            "{query}"
+        );
+    }
+}
+
+/// Label checks (`WHERE n:A`, `RETURN n:A`), `RETURN *` / `WITH *`, a
+/// relationship a write created read back by its variable, and named paths
+/// with variable-length segments, walked from either end.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn label_checks_stars_created_relationships_and_variable_length_paths() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/quick-wins", object_store).await;
+    let cell = "reddit-home";
+    for (key, query) in [
+        ("n", "CREATE (:A {id: 1}), (:B {id: 2}), (:A:B {id: 3})"),
+        ("t1", "MATCH (a {id: 1}), (b {id: 2}) CREATE (a)-[:T]->(b)"),
+        ("t2", "MATCH (a {id: 2}), (b {id: 3}) CREATE (a)-[:T]->(b)"),
+    ] {
+        shard
+            .execute_cypher(QueryContext::new(cell, key), query)
+            .await
+            .unwrap_or_else(|err| panic!("{query}: {err}"));
+    }
+    let rows = |key: &'static str, query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, key), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let id = |v: u64| QueryValue::VertexId(v);
+    let yes = QueryValue::Property(VertexPropertyValue::Bool(true));
+    let no = QueryValue::Property(VertexPropertyValue::Bool(false));
+    assert_eq!(
+        rows("r1", "MATCH (n) WHERE n:A RETURN n.id ORDER BY n.id").await,
+        vec![vec![id(1)], vec![id(3)]]
+    );
+    assert_eq!(
+        rows("r2", "MATCH (n) WHERE NOT n:A AND n:B RETURN n.id").await,
+        vec![vec![id(2)]]
+    );
+    assert_eq!(
+        rows("r3", "MATCH (n {id: 3}) RETURN n:A, n:B:A, n:C").await,
+        vec![vec![yes.clone(), yes.clone(), no]]
+    );
+    let star = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "r4"),
+            "MATCH (b {id: 2})-[:T]->(c) WITH * RETURN *",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        star.columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["b", "c"]
+    );
+    let QueryOutput::Rows(created) = shard
+        .execute_cypher(
+            QueryContext::new(cell, "w3"),
+            "MATCH (a {id: 1}), (b {id: 3}) CREATE (a)-[r:U {w: 7}]->(b) RETURN type(r), r.w",
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("a write with RETURN returns rows");
+    };
+    assert_eq!(
+        created.rows[0].values,
+        vec![
+            QueryValue::Property(VertexPropertyValue::String("U".to_string())),
+            QueryValue::Property(VertexPropertyValue::Integer(7)),
+        ]
+    );
+    let ids = |values: Vec<u64>| QueryValue::List(values.into_iter().map(id).collect());
+    // Left to right from the pinned left end, and from the pinned right end.
+    assert_eq!(
+        rows("r5", "MATCH p = (a {id: 1})-[:T*1..2]->(b) RETURN [n IN nodes(p) | n.id] AS ns ORDER BY size(ns)").await,
+        vec![vec![ids(vec![1, 2])], vec![ids(vec![1, 2, 3])]]
+    );
+    assert_eq!(
+        rows(
+            "r6",
+            "MATCH p = (c {id: 3})<-[:T*2]-(a) RETURN [n IN nodes(p) | n.id], length(p)"
+        )
+        .await,
+        vec![vec![ids(vec![3, 2, 1]), QueryValue::Count(2)]]
+    );
+}
+
+/// Lists as property values (Neo4j's homogeneous lists: one kind of simple
+/// value, no nulls) and Cypher's comparison of lists in WHERE.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn list_properties_store_read_back_and_compare() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/list-properties", object_store).await;
+    let cell = "reddit-home";
+    for (key, query) in [
+        (
+            "c1",
+            "CREATE (:L {id: 1, tags: ['a', 'b'], nums: [3, 1, 2]})",
+        ),
+        ("c2", "CREATE (:L {id: 2, tags: []})"),
+        (
+            "s1",
+            "MATCH (n:L {id: 2}) SET n.tags = ['c'], n.scores = [1.5, 2.5]",
+        ),
+    ] {
+        shard
+            .execute_cypher(QueryContext::new(cell, key), query)
+            .await
+            .unwrap_or_else(|err| panic!("{query}: {err}"));
+    }
+    let rows = |key: &'static str, query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, key), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let s = |v: &str| QueryValue::Property(VertexPropertyValue::String(v.to_string()));
+    let i = |v: u64| QueryValue::Property(VertexPropertyValue::Integer(v));
+    assert_eq!(
+        rows(
+            "r1",
+            "MATCH (n:L {id: 1}) RETURN n.tags, n.tags[0], 'b' IN n.tags"
+        )
+        .await,
+        vec![vec![
+            QueryValue::List(vec![s("a"), s("b")]),
+            s("a"),
+            QueryValue::Property(VertexPropertyValue::Bool(true)),
+        ]]
+    );
+    assert_eq!(
+        rows("r2", "MATCH (n:L {id: 1}) RETURN size(n.nums), n.nums").await,
+        vec![vec![
+            QueryValue::Count(3),
+            QueryValue::List(vec![i(3), i(1), i(2)])
+        ]]
+    );
+    assert_eq!(
+        rows("r3", "MATCH (n:L) WHERE n.tags = ['c'] RETURN n.id").await,
+        vec![vec![QueryValue::VertexId(2)]]
+    );
+    assert_eq!(
+        rows("r4", "MATCH (n:L) WHERE n.tags <> ['a', 'b'] RETURN n.id").await,
+        vec![vec![QueryValue::VertexId(2)]]
+    );
+    // Lists order element by element; a null element leaves equality unknown.
+    assert_eq!(
+        rows(
+            "r5",
+            "MATCH (n:L {id: 1}) WHERE [1, 2] < [1, 3] AND [1, 2] < [1, 2, 0] AND NOT [1] = [2] RETURN n.id"
+        )
+        .await,
+        vec![vec![QueryValue::VertexId(1)]]
+    );
+    assert!(rows(
+        "r6",
+        "MATCH (n:L {id: 1}) WHERE [1, null] = [1, 2] RETURN n.id"
+    )
+    .await
+    .is_empty());
+    assert!(rows(
+        "r7",
+        "MATCH (n:L {id: 1}) WHERE NOT ([1, null] = [1, 2]) RETURN n.id"
+    )
+    .await
+    .is_empty());
+    // A mixed list is not a storable value.
+    assert!(shard
+        .execute_cypher(
+            QueryContext::new(cell, "s2"),
+            "MATCH (n:L {id: 1}) SET n.bad = [1, 'a']"
+        )
+        .await
+        .is_err());
+}
+
+/// A text `id` is an ordinary property (Neo4j has no identity property), and
+/// a node MERGE without an integer id matches by labels and properties:
+/// created once, matched after, and exactly once under concurrent MERGEs.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn text_ids_and_merges_by_pattern() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = Arc::new(open_test_shard("graph/text-ids", object_store).await);
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "c1"),
+            "CREATE (:W {id: 'ten', n: 10})",
+        )
+        .await
+        .unwrap();
+    let rows = |key: &'static str, query: &'static str| {
+        let shard = Arc::clone(&shard);
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, key), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let s = |v: &str| QueryValue::Property(VertexPropertyValue::String(v.to_string()));
+    assert_eq!(
+        rows("r1", "MATCH (n:W {id: 'ten'}) RETURN n.id, n.n").await,
+        vec![vec![
+            s("ten"),
+            QueryValue::Property(VertexPropertyValue::Integer(10))
+        ]]
+    );
+    assert_eq!(
+        rows("r2", "MATCH (n:W) WHERE n.id = 'ten' RETURN count(n)").await,
+        vec![vec![QueryValue::Count(1)]]
+    );
+    let merge = |key: String| {
+        let shard = Arc::clone(&shard);
+        async move {
+            shard
+                .execute_cypher(
+                    QueryContext::new(cell, key),
+                    "MERGE (p:Person {name: 'Ada'}) ON CREATE SET p.created = true ON MATCH SET p.seen = true",
+                )
+                .await
+                .unwrap()
+        }
+    };
+    merge("m0".to_string()).await;
+    assert_eq!(
+        rows(
+            "r3",
+            "MATCH (p:Person {name: 'Ada'}) RETURN count(p), p.created, p.seen"
+        )
+        .await,
+        vec![vec![
+            QueryValue::Count(1),
+            QueryValue::Property(VertexPropertyValue::Bool(true)),
+            QueryValue::Null,
+        ]]
+    );
+    // Sixteen at once: one node, the rest match it.
+    let handles: Vec<_> = (1..=16)
+        .map(|index| tokio::spawn(merge(format!("m{index}"))))
+        .collect();
+    for handle in handles {
+        handle.await.unwrap();
+    }
+    assert_eq!(
+        rows("r4", "MATCH (p:Person) RETURN count(p), p.seen").await,
+        vec![vec![
+            QueryValue::Count(1),
+            QueryValue::Property(VertexPropertyValue::Bool(true)),
+        ]]
+    );
+    // A new pattern creates; the merged node is what RETURN reads.
+    let QueryOutput::Rows(created) = shard
+        .execute_cypher(
+            QueryContext::new(cell, "m-new"),
+            "MERGE (t:Tag {id: 'rust'}) RETURN t.id",
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("MERGE with RETURN returns rows");
+    };
+    assert_eq!(created.rows[0].values, vec![s("rust")]);
+}
+
+/// A statement whose later clauses read what its earlier clauses wrote
+/// (`CREATE … WITH … MERGE … WITH … MATCH … CREATE`) runs as one transaction:
+/// every part sees the writes before it, and a failure leaves nothing.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn multi_part_write_statements_run_as_one_transaction() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/write-segments", object_store).await;
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "ingest"),
+            "CREATE (ep:Episode {id: 99}) WITH ep UNWIND [{id: 20}, {id: 21}] AS e \
+             MERGE (x:Entity {id: e.id}) WITH collect(x) AS xs \
+             UNWIND [{a: 20, b: 21, id: 3}] AS f \
+             MATCH (a:Entity {id: f.a}), (b:Entity {id: f.b}) CREATE (a)-[:FACT {id: f.id}]->(b)",
+        )
+        .await
+        .unwrap_or_else(|err| panic!("ingest: {err}"));
+    let rows = |key: &'static str, query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, key), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        rows(
+            "r1",
+            "MATCH (a:Entity)-[r:FACT]->(b) RETURN a.id, b.id, r.id"
+        )
+        .await,
+        vec![vec![
+            QueryValue::VertexId(20),
+            QueryValue::VertexId(21),
+            QueryValue::Property(VertexPropertyValue::Integer(3)),
+        ]]
+    );
+    // An UNWIND … CREATE template as the first part: what it created is
+    // bound for the next.
+    let QueryOutput::Rows(created) = shard
+        .execute_cypher(
+            QueryContext::new(cell, "template-first"),
+            "UNWIND [{id: 40}, {id: 41}] AS r CREATE (t:Tag {id: r.id}) \
+             WITH t MATCH (e:Entity {id: 20}) CREATE (e)-[:TAGGED]->(t) RETURN t.id ORDER BY t.id",
+        )
+        .await
+        .unwrap_or_else(|err| panic!("template-first: {err}"))
+    else {
+        panic!("a write with RETURN returns rows");
+    };
+    assert_eq!(
+        created
+            .rows
+            .iter()
+            .map(|row| row.values.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            vec![QueryValue::VertexId(40)],
+            vec![QueryValue::VertexId(41)]
+        ]
+    );
+    assert_eq!(
+        rows(
+            "r-tag",
+            "MATCH (:Entity {id: 20})-[:TAGGED]->(t:Tag) RETURN count(t)"
+        )
+        .await,
+        vec![vec![QueryValue::Count(2)]]
+    );
+    // A failing last part rolls back the parts before it.
+    assert!(shard
+        .execute_cypher(
+            QueryContext::new(cell, "bad"),
+            "CREATE (ep:Episode {id: 101}) WITH ep UNWIND [1] AS i \
+             MERGE (x:Entity {id: 30}) WITH ep SET ep.bad = [1, 'a']",
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        // By label: an unlabelled id seek does not check that the vertex exists
+        // (vertices of edge-only loads have no record).
+        rows("r2", "MATCH (n:Episode) WHERE n.id = 101 RETURN count(n)").await,
+        vec![vec![QueryValue::Count(0)]]
+    );
+    assert_eq!(
+        rows("r3", "MATCH (n:Entity) WHERE n.id = 30 RETURN count(n)").await,
+        vec![vec![QueryValue::Count(0)]]
+    );
+}
+
+/// Every vertex has a record: an edge's write gives its endpoints one (an
+/// edge-only load still works), so `MATCH (n)` sees them, and an id seek
+/// answers only for a vertex that exists.
+/// `UNWIND … MERGE … ON CREATE SET … ON MATCH SET …`: row by row, so a
+/// later row of the same id matches what an earlier one created; RETURN sees
+/// the final state on every row, as Neo4j's eager MERGE does.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn unwind_merge_applies_on_create_and_on_match_per_row() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/unwind-merge-actions", object_store).await;
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(QueryContext::new(cell, "seed"), "CREATE (:K {id: 5, c: 0})")
+        .await
+        .unwrap();
+    let output = shard
+        .execute_cypher(
+            QueryContext::new(cell, "merge"),
+            "UNWIND [{id: 1, v: 1}, {id: 1, v: 2}, {id: 2, v: 3}, {id: 5, v: 9}] AS row \
+             MERGE (n:K {id: row.id}) ON CREATE SET n.c = row.v ON MATCH SET n.m = row.v, n:Seen \
+             RETURN n.id AS id, n.c AS c, n.m AS m",
+        )
+        .await
+        .unwrap();
+    let QueryOutput::Rows(rows) = output else {
+        panic!("expected rows, got {output:?}");
+    };
+    let values = |rows: Vec<QueryRow>| {
+        rows.into_iter()
+            .map(|row| format!("{:?}", row.values))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert_eq!(
+        values(rows.rows),
+        "[VertexId(1), Property(Integer(1)), Property(Integer(2))] \
+         [VertexId(1), Property(Integer(1)), Property(Integer(2))] \
+         [VertexId(2), Property(Integer(3)), Null] \
+         [VertexId(5), Property(Integer(0)), Property(Integer(9))]"
+    );
+    let stored = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "read"),
+            "MATCH (n:K) RETURN n.id, n.c, n.m, n:Seen ORDER BY n.id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        values(stored.rows),
+        "[VertexId(1), Property(Integer(1)), Property(Integer(2)), Property(Bool(true))] \
+         [VertexId(2), Property(Integer(3)), Null, Property(Bool(false))] \
+         [VertexId(5), Property(Integer(0)), Property(Integer(9)), Property(Bool(true))]"
+    );
+}
+
+/// `CALL { … } IN TRANSACTIONS`: each batch commits on its own, so a failing
+/// batch leaves the ones before it written; ON ERROR says what happens next.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn in_transactions_commits_each_batch() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/in-transactions", object_store).await;
+    let cell = "reddit-home";
+    let rows = |ids: &[i64]| {
+        QueryParameterValue::List(
+            ids.iter()
+                .map(|id| {
+                    QueryParameterValue::Map(BTreeMap::from([(
+                        "id".to_string(),
+                        // `i64::MIN` stands for a null id.
+                        if *id == i64::MIN {
+                            QueryParameterValue::Null
+                        } else {
+                            QueryParameterValue::Scalar(VertexPropertyValue::from_i64(*id))
+                        },
+                    )]))
+                })
+                .collect(),
+        )
+    };
+    let ids = |label: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(
+                    QueryContext::new(cell, format!("read-{label}")),
+                    &format!("MATCH (n:{label}) RETURN n.id ORDER BY n.id"),
+                )
+                .await
+                .unwrap()
+                .rows
+                .into_iter()
+                // A node whose `id` another node held first stores it (`C`'s
+                // MERGE matches no `F` node, so 1 and 2 are new nodes there).
+                .map(|row| match &row.values[0] {
+                    QueryValue::Property(VertexPropertyValue::Integer(id)) => {
+                        format!("VertexId({id})")
+                    }
+                    other => format!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    };
+    let import = |label: &'static str, mode: &'static str, given: &[i64]| {
+        let shard = &shard;
+        let rows = rows(given);
+        async move {
+            shard
+                .execute_cypher(
+                    QueryContext::new(cell, format!("import-{label}"))
+                        .with_composite_parameters([("rows".to_string(), rows)]),
+                    &format!(
+                        "UNWIND $rows AS row CALL (row) {{ MERGE (n:{label} {{id: row.id}}) }} \
+                         IN TRANSACTIONS OF 2 ROWS{mode}"
+                    ),
+                )
+                .await
+        }
+    };
+    // A null id cannot be merged on: the second batch fails.
+    let given = [1, 2, 3, i64::MIN, 5, 6];
+    assert!(import("F", "", &given).await.is_err());
+    assert_eq!(ids("F").await, "VertexId(1) VertexId(2)");
+    assert!(import("C", " ON ERROR CONTINUE", &given).await.is_ok());
+    assert_eq!(
+        ids("C").await,
+        "VertexId(1) VertexId(2) VertexId(5) VertexId(6)"
+    );
+    assert!(import("B", " ON ERROR BREAK", &given).await.is_ok());
+    assert_eq!(ids("B").await, "VertexId(1) VertexId(2)");
+    // A batched delete of what a MATCH finds.
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "old"),
+            "UNWIND range(100, 106) AS i CREATE (:Old {v: i})",
+        )
+        .await
+        .unwrap();
+    let deleted = shard
+        .execute_cypher(
+            QueryContext::new(cell, "purge"),
+            "MATCH (n:Old) WHERE n.v > 101 CALL (n) { DETACH DELETE n } IN TRANSACTIONS OF 2 ROWS",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(deleted, QueryOutput::Mutation(_)), "{deleted:?}");
+    // Any reads before it: their rows, then the writes in batches — nodes
+    // created without an id are found again by their vertex ids.
+    shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "fresh"),
+            "UNWIND range(1, 5) AS i CREATE (:Fresh {v: i})",
+        )
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "mark"),
+            "MATCH (n:Fresh) WHERE n.v > 1 CALL (n) { SET n.marked = n.v * 10 } IN TRANSACTIONS OF 2 ROWS",
+        )
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "values"),
+            "UNWIND [7, 8, 9] AS i CALL (i) { CREATE (:Valued {v: i}) } IN TRANSACTIONS OF 2 ROWS",
+        )
+        .await
+        .unwrap();
+    let marked = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "marked"),
+            "MATCH (n:Fresh) RETURN n.v, n.marked ORDER BY n.v",
+        )
+        .await
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|row| format!("{:?}", row.values))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        marked,
+        "[Property(Integer(1)), Null] [Property(Integer(2)), Property(Integer(20))] \
+         [Property(Integer(3)), Property(Integer(30))] [Property(Integer(4)), Property(Integer(40))] \
+         [Property(Integer(5)), Property(Integer(50))]"
+    );
+    assert_eq!(
+        shard
+            .execute_cypher_rows(
+                QueryContext::new("reddit-home", "valued"),
+                "MATCH (n:Valued) RETURN count(n)"
+            )
+            .await
+            .unwrap()
+            .rows[0]
+            .values,
+        vec![QueryValue::Count(3)]
+    );
+    assert_eq!(
+        shard
+            .execute_cypher_rows(
+                QueryContext::new(cell, "left"),
+                "MATCH (n:Old) RETURN n.v ORDER BY n.v"
+            )
+            .await
+            .unwrap()
+            .rows
+            .len(),
+        2
+    );
+}
+
+/// `MATCH … MERGE (a)-[:T]->(q:Q {id: …})`: the id names the node, merged
+/// first, then the relationship merged onto it, per row and either way round.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn merge_after_match_reaches_nodes_named_by_id() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/merge-named-endpoint", object_store).await;
+    let cell = "reddit-home";
+    let run = |key: &'static str, query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(QueryContext::new(cell, key), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+        }
+    };
+    let read = |key: &'static str, query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, key), query)
+                .await
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| format!("{:?}", row.values))
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    };
+    run("seed", "CREATE (:P {id: 1}), (:P {id: 2})").await;
+    run("m1", "MATCH (a:P {id: 1}) MERGE (a)-[:R]->(:Q {id: 77})").await;
+    // Again: the relationship and the node exist, nothing new.
+    run("m2", "MATCH (a:P {id: 1}) MERGE (a)-[:R]->(:Q {id: 77})").await;
+    run("m3", "MATCH (a:P {id: 2}) MERGE (q:Q {id: 77})-[:S]->(a)").await;
+    run(
+        "m4",
+        "UNWIND [{a: 1, b: 78}, {a: 2, b: 78}] AS row MATCH (a:P {id: row.a}) MERGE (a)<-[:U]-(q:Q {id: row.b})",
+    )
+    .await;
+    assert_eq!(
+        read("r1", "MATCH (a:P)-[:R]->(q:Q) RETURN a.id, q.id").await,
+        "[VertexId(1), VertexId(77)]"
+    );
+    assert_eq!(
+        read("r2", "MATCH (q:Q)-[:S]->(a:P) RETURN q.id, a.id").await,
+        "[VertexId(77), VertexId(2)]"
+    );
+    assert_eq!(
+        read(
+            "r3",
+            "MATCH (q:Q)-[:U]->(a:P) RETURN q.id, a.id ORDER BY a.id"
+        )
+        .await,
+        "[VertexId(78), VertexId(1)] [VertexId(78), VertexId(2)]"
+    );
+    assert_eq!(
+        read("r4", "MATCH (q:Q) RETURN count(q)").await,
+        "[Count(2)]"
+    );
+    assert_eq!(
+        read("r5", "MATCH ()-[r:R]->() RETURN count(r)").await,
+        "[Count(1)]"
+    );
+}
+
+/// `MATCH … MERGE (p)-[:R]->(a:A {v: …})` with `a` new: Neo4j's whole-pattern
+/// MERGE, checked against Neo4j 5.26 — rows in order, a later row matching
+/// what an earlier one created; an unconnected `A {v: 9}` is not reused;
+/// two matching paths give two rows.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn merge_after_match_merges_the_whole_path() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/merge-path", object_store).await;
+    let cell = "reddit-home";
+    let write = |key: &'static str, query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(QueryContext::new(cell, key), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+        }
+    };
+    let read = |key: &'static str, query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, key), query)
+                .await
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| format!("{:?}", row.values))
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    };
+    write("seed", "CREATE (:P {id: 1}), (:P {id: 2}), (:A {v: 9})").await;
+    let output = write(
+        "merge",
+        "UNWIND [1, 1, 2] AS x MATCH (p:P {id: 1}) MERGE (p)-[:R]->(a:A {v: x}) RETURN x, a.v AS v",
+    )
+    .await;
+    let QueryOutput::Rows(rows) = output else {
+        panic!("expected rows, got {output:?}");
+    };
+    assert_eq!(rows.rows.len(), 3);
+    assert_eq!(
+        read("a", "MATCH (a:A) RETURN a.v ORDER BY a.v").await,
+        "[Property(Integer(1))] [Property(Integer(2))] [Property(Integer(9))]"
+    );
+    assert_eq!(
+        read("r", "MATCH (:P)-[:R]->(a) RETURN a.v ORDER BY a.v").await,
+        "[Property(Integer(1))] [Property(Integer(2))]"
+    );
+    // An A {v: 9} exists but is not connected: a new one is made.
+    write("nine", "MATCH (p:P {id: 2}) MERGE (p)-[:R]->(a:A {v: 9})").await;
+    assert_eq!(
+        read("n", "MATCH (a:A {v: 9}) RETURN count(a)").await,
+        "[Count(2)]"
+    );
+    // Two matching paths: two rows; and the reverse direction.
+    write(
+        "link",
+        "MATCH (p:P {id: 2}), (a:A {v: 9}) WHERE NOT (p)-->(a) CREATE (p)-[:R]->(a)",
+    )
+    .await;
+    let output = write(
+        "multi",
+        "MATCH (p:P {id: 2}) MERGE (p)-[:R]->(a:A {v: 9}) RETURN count(*) AS c",
+    )
+    .await;
+    let QueryOutput::Rows(rows) = output else {
+        panic!("expected rows, got {output:?}");
+    };
+    assert_eq!(format!("{:?}", rows.rows[0].values), "[Count(2)]");
+    write(
+        "back",
+        "MATCH (p:P {id: 1}) MERGE (p)<-[:OWNS {since: 2020}]-(o:Owner {name: 'z'})",
+    )
+    .await;
+    write(
+        "back2",
+        "MATCH (p:P {id: 1}) MERGE (p)<-[:OWNS {since: 2020}]-(o:Owner {name: 'z'})",
+    )
+    .await;
+    assert_eq!(
+        read(
+            "o",
+            "MATCH (o:Owner)-[r:OWNS]->(p:P) RETURN o.name, r.since, p.id"
+        )
+        .await,
+        "[Property(String(\"z\")), Property(Integer(2020)), VertexId(1)]"
+    );
+}
+
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn backfill_gives_old_edge_endpoints_vertex_records() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/vertex-backfill", object_store).await;
+    let cell = "reddit-home";
+    shard
+        .write_edge_mutations_batch(
+            cell,
+            [
+                typed_mutation(cell, "X", 1, 2, "edge-1-2"),
+                typed_mutation(cell, "Y", 2, 3, "edge-2-3"),
+            ],
+        )
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "c"),
+            "CREATE (:P {id: 4, name: 'kept'})",
+        )
+        .await
+        .unwrap();
+    // A store from before edges wrote records: the endpoints have none.
+    let mut batch = WriteBatch::new();
+    for id in [1, 2, 3] {
+        batch.delete(keys::vertex(cell, id).as_bytes());
+    }
+    shard.write_strict_for_test(batch).await.unwrap();
+    let ids = |key: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(
+                    QueryContext::new(cell, key),
+                    "MATCH (n) RETURN n.id ORDER BY n.id",
+                )
+                .await
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let expect = |values: &[u64]| {
+        values
+            .iter()
+            .map(|id| vec![QueryValue::VertexId(*id)])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids("before").await, expect(&[4]));
+    assert_eq!(shard.backfill_vertex_records(cell).await.unwrap(), 3);
+    assert_eq!(ids("after").await, expect(&[1, 2, 3, 4]));
+    // Done once: the marker skips the pass, and existing records are kept.
+    assert_eq!(shard.backfill_vertex_records(cell).await.unwrap(), 0);
+    assert_eq!(
+        shard
+            .execute_cypher_rows(QueryContext::new(cell, "kept"), "MATCH (n:P) RETURN n.name")
+            .await
+            .unwrap()
+            .rows[0]
+            .values,
+        vec![QueryValue::Property(VertexPropertyValue::String(
+            "kept".to_string()
+        ))]
+    );
+    // An empty cell is marked too.
+    assert_eq!(
+        shard.backfill_vertex_records("empty-cell").await.unwrap(),
+        0
+    );
+    assert!(shard
+        .read_remote(&keys::vertex_records_backfilled("empty-cell"))
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn edge_endpoints_are_vertices_and_id_seeks_check_existence() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/vertex-existence", object_store).await;
+    let cell = "reddit-home";
+    shard
+        .write_edge_mutations_batch(
+            cell,
+            [
+                typed_mutation(cell, "X", 1, 2, "edge-1-2"),
+                typed_mutation(cell, "X", 2, 3, "edge-2-3"),
+            ],
+        )
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "c"),
+            "CREATE (a {id: 10})-[:F]->(b {id: 11})",
+        )
+        .await
+        .unwrap();
+    let rows = |key: &'static str, query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, key), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let ids = |values: &[u64]| {
+        values
+            .iter()
+            .map(|id| vec![QueryValue::VertexId(*id)])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rows("r1", "MATCH (n) RETURN n.id ORDER BY n.id").await,
+        ids(&[1, 2, 3, 10, 11])
+    );
+    assert!(rows("r2", "MATCH (n {id: 99}) RETURN n.id")
+        .await
+        .is_empty());
+    assert_eq!(
+        rows(
+            "r3",
+            "MATCH (n) WHERE n.id IN [1, 99, 11] RETURN n.id ORDER BY n.id"
+        )
+        .await,
+        ids(&[1, 11])
+    );
+    assert_eq!(
+        rows("r4", "MATCH (n {id: 99}) RETURN count(n)").await,
+        vec![vec![QueryValue::Count(0)]]
+    );
+}
+
+/// `CALL { … }` subqueries (`cypher_rewrite`, then a per-row Apply).
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn call_subqueries_apply_per_row() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/call-subquery", object_store).await;
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "seed"),
+            "CREATE (a:A {id: 1, age: 30}), (b:B {id: 2, age: 40}), (c:A:B {id: 3, age: 20}), \
+             (d:C {id: 4, age: 50}), (a)-[:T]->(b), (a)-[:T]->(c), (b)-[:T]->(c)",
+        )
+        .await
+        .unwrap();
+    let rows = |key: &'static str, query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, key), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+                .into_iter()
+                .map(|row| format!("{:?}", row.values))
+                .collect::<Vec<_>>()
+        }
+    };
+    let expect = [
+        ("c1", "MATCH (n) CALL (n) { MATCH (n)-[:T]->(m) RETURN count(m) AS c } RETURN n.id, c ORDER BY n.id",
+         "[VertexId(1), Count(2)] [VertexId(2), Count(1)] [VertexId(3), Count(0)] [VertexId(4), Count(0)]"),
+        ("c2", "MATCH (n) CALL (n) { MATCH (n)-[:T]->(m) RETURN m } RETURN n.id, m.id ORDER BY n.id, m.id",
+         "[VertexId(1), VertexId(2)] [VertexId(1), VertexId(3)] [VertexId(2), VertexId(3)]"),
+        // OPTIONAL CALL keeps a row the subquery answers nothing for.
+        ("c3", "MATCH (n) OPTIONAL CALL (n) { MATCH (n)-[:T]->(m) RETURN m } RETURN n.id, m.id ORDER BY n.id, m.id",
+         "[VertexId(1), VertexId(2)] [VertexId(1), VertexId(3)] [VertexId(2), VertexId(3)] [VertexId(3), Null] [VertexId(4), Null]"),
+        // The older importing-WITH form; ORDER BY and LIMIT per outer row.
+        ("c4", "MATCH (n) CALL { WITH n MATCH (n)-[:T]->(m) RETURN m.age AS age ORDER BY age DESC LIMIT 1 } RETURN n.id, age ORDER BY n.id",
+         "[VertexId(1), Property(Integer(40))] [VertexId(2), Property(Integer(20))]"),
+        // Without an importing WITH the inner `n` is its own variable.
+        ("c5", "MATCH (n:C) CALL { MATCH (n:A) RETURN count(n) AS k } RETURN k",
+         "[Count(2)]"),
+        ("c6", "MATCH (n {id: 1}) CALL (n) { MATCH (n)-[:T]->(m) RETURN m.id AS v UNION MATCH (n)-[:T]->()-[:T]->(m) RETURN m.id AS v } RETURN v ORDER BY v",
+         "[VertexId(2)] [VertexId(3)]"),
+        ("c7", "MATCH (n {id: 1}) CALL (n) { MATCH (n)-[:T]->(m) RETURN m.id AS v UNION ALL MATCH (n)-[:T]->()-[:T]->(m) RETURN m.id AS v } RETURN v ORDER BY v",
+         "[VertexId(2)] [VertexId(3)] [VertexId(3)]"),
+        ("c8", "MATCH (n {id: 1}) CALL (n) { MATCH (n)-[r:T]->(m) RETURN r, m } RETURN type(r), m.id ORDER BY m.id",
+         "[Property(String(\"T\")), VertexId(2)] [Property(String(\"T\")), VertexId(3)]"),
+        ("c9", "MATCH (n {id: 1}) CALL (n) { MATCH (n)-[:T]->(m) RETURN m } MATCH (m)-[:T]->(k) RETURN m.id, k.id",
+         "[VertexId(2), VertexId(3)]"),
+        ("c10", "MATCH (n) CALL (n) { MATCH (n)-->(m) RETURN m } RETURN count(*)", "[Count(3)]"),
+        ("c11", "UNWIND [1, 2, 3] AS x CALL (x) { RETURN x * 10 AS y } RETURN x, y",
+         "[Property(Integer(1)), Property(Integer(10))] [Property(Integer(2)), Property(Integer(20))] [Property(Integer(3)), Property(Integer(30))]"),
+        ("c12", "MATCH (n) CALL (n) { MATCH (n)<-[:T]-(p) RETURN collect(p.id) AS ps } RETURN n.id, ps ORDER BY n.id",
+         "[VertexId(1), List([])] [VertexId(2), List([VertexId(1)])] [VertexId(3), List([VertexId(1), VertexId(2)])] [VertexId(4), List([])]"),
+        ("c13", "MATCH (n:C) CALL () { CALL () { MATCH (x:B) RETURN x } RETURN x.id AS b } RETURN b ORDER BY b",
+         "[VertexId(2)] [VertexId(3)]"),
+        // Variable-length patterns match once per trail and bind their
+        // relationships: 1 reaches 3 directly and through 2.
+        ("c14", "MATCH (n {id: 1}) CALL (n) { MATCH (n)-[*1..2]->(m {id: 3}) RETURN count(*) AS trails } RETURN trails",
+         "[Count(2)]"),
+        ("c15", "MATCH (n {id: 1}) RETURN [p = (n)-[*]->({id: 2}) | [r IN relationships(p) | type(r)]] AS ts",
+         "[List([List([Property(String(\"T\"))])])]"),
+    ];
+    for (key, query, expected) in expect {
+        assert_eq!(rows(key, query).await.join(" "), expected, "{query}");
+    }
+    // A returned name may not shadow one in scope; writes and IN
+    // TRANSACTIONS inside are refused, not run wrongly.
+    for query in [
+        "MATCH (n) CALL (n) { RETURN 1 AS n } RETURN n",
+        "MATCH (n) CALL (m) { RETURN 1 AS x } RETURN x",
+        "MATCH (n) CALL (n) { CREATE (n)-[:T]->(:D) RETURN 1 AS x } RETURN x",
+        "MATCH (n) CALL (n) { MATCH (n)-->(m) SET m.x = 1 } RETURN n",
+        "UNWIND [1] AS x CALL (x) { CREATE ({v: x}) } IN TRANSACTIONS",
+    ] {
+        assert!(
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "bad"), query)
+                .await
+                .is_err(),
+            "{query}"
+        );
+    }
+    // A unit subquery that only writes runs once per row, the row passing on.
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "u1"),
+            "UNWIND [7, 8] AS x CALL (x) { MERGE (u:U {id: x}) SET u.c = 1, u.v = x * 2 }",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows("u2", "MATCH (u:U) RETURN u.id, u.c, u.v ORDER BY u.id").await.join(" "),
+        "[VertexId(7), Property(Integer(1)), Property(Integer(14))] [VertexId(8), Property(Integer(1)), Property(Integer(16))]"
+    );
+    // Last in the statement, a unit subquery may read and merge relationships.
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "u3"),
+            "MATCH (a:A) CALL (a) { MATCH (a)-[:T]->(b) WHERE b.age > 25 SET b.seen = true }",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows("u4", "MATCH (b) WHERE b.seen RETURN b.id ORDER BY b.id")
+            .await
+            .join(" "),
+        "[VertexId(2)]"
+    );
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "u5"),
+            "MATCH (a {id: 4}) CALL (a) { MATCH (q {id: 3}) MERGE (a)-[:R]->(q) }",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows("u6", "MATCH ({id: 4})-[:R]->(q) RETURN q.id")
+            .await
+            .join(" "),
+        "[VertexId(3)]"
+    );
+    // A write after the subquery, from its answers.
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "w1"),
+            "MATCH (n) CALL (n) { MATCH (n)-[:T]->(m) RETURN count(m) AS c } SET n.out = c",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows("w2", "MATCH (n) RETURN n.id, n.out ORDER BY n.id").await.join(" "),
+        "[VertexId(1), Property(Integer(2))] [VertexId(2), Property(Integer(1))] [VertexId(3), Property(Integer(0))] [VertexId(4), Property(Integer(0))] [VertexId(7), Property(Integer(0))] [VertexId(8), Property(Integer(0))]"
+    );
+}
+
+/// Cypher 5 forms rewritten before parsing (`cypher_rewrite`): `EXISTS { }`
+/// subqueries with and without a WHERE (an existential pattern whose matches
+/// must also satisfy it) and node label expressions.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn exists_subqueries_and_label_expressions_execute() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-5", object_store).await;
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "seed"),
+            "CREATE (a:A {id: 1, age: 30}), (b:B {id: 2, age: 40}), (c:A:B {id: 3, age: 20}), \
+             (d:C {id: 4, age: 50}), (a)-[:T]->(b), (a)-[:T]->(c), (b)-[:T]->(c)",
+        )
+        .await
+        .unwrap();
+    let rows = |key: &'static str, query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, key), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let ids = |values: &[u64]| {
+        values
+            .iter()
+            .map(|id| vec![QueryValue::VertexId(*id)])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rows(
+            "e1",
+            "MATCH (n) WHERE EXISTS { (n)-[:T]->() } RETURN n.id ORDER BY n.id"
+        )
+        .await,
+        ids(&[1, 2])
+    );
+    assert_eq!(
+        rows(
+            "e2",
+            "MATCH (n) WHERE EXISTS { MATCH (n)-[:T]->(m) WHERE m.age > n.age } RETURN n.id ORDER BY n.id"
+        )
+        .await,
+        ids(&[1])
+    );
+    assert_eq!(
+        rows(
+            "e3",
+            "MATCH (n) WHERE NOT EXISTS { (n)-[:T]->(:A) } RETURN n.id ORDER BY n.id"
+        )
+        .await,
+        ids(&[3, 4])
+    );
+    assert_eq!(
+        rows(
+            "e4",
+            "MATCH (n:A {id: 1}) RETURN EXISTS { MATCH (n)-[:T]->(m) WHERE m.age > 35 } AS e"
+        )
+        .await,
+        vec![vec![QueryValue::Property(VertexPropertyValue::Bool(true))]]
+    );
+    // The condition may read a value from outside the subquery.
+    assert_eq!(
+        rows(
+            "e5",
+            "MATCH (n) WITH n, 25 AS floor WHERE EXISTS { MATCH (n)-[:T]->(m) WHERE m.age < floor } RETURN n.id ORDER BY n.id"
+        )
+        .await,
+        ids(&[1, 2])
+    );
+    assert_eq!(
+        rows("l1", "MATCH (n:B|C) RETURN n.id ORDER BY n.id").await,
+        ids(&[2, 3, 4])
+    );
+    assert_eq!(
+        rows("l2", "MATCH (n:A&!B) RETURN n.id ORDER BY n.id").await,
+        ids(&[1])
+    );
+    assert_eq!(
+        rows(
+            "l3",
+            "MATCH (:A|C)-[:T]->(m:(A|B)&!C) WHERE m.age < 35 RETURN m.id ORDER BY m.id"
+        )
+        .await,
+        ids(&[3])
+    );
+    // EXISTS beyond one pattern: a subquery per row.
+    for (key, query, expected) in [
+        ("g1", "MATCH (n) WHERE EXISTS { (n)-[:T]->(m), (m)-[:T]->(k) } RETURN n.id ORDER BY n.id", &[1][..]),
+        ("g2", "MATCH (n) WHERE EXISTS { MATCH (n)-[:T]->(m) WITH m WHERE m.age > 35 RETURN m } RETURN n.id ORDER BY n.id", &[1]),
+        ("g3", "MATCH (n) WHERE EXISTS { MATCH (n)-[:T]->(:C) RETURN 1 AS x UNION MATCH (n)<-[:T]-(:B) RETURN 1 AS x } RETURN n.id ORDER BY n.id", &[3]),
+        ("g4", "MATCH (n) WHERE EXISTS { (n)-[:T]->(:A|C) } RETURN n.id ORDER BY n.id", &[1, 2]),
+        ("g4b", "MATCH (n) WHERE EXISTS { MATCH (n)-->(m) WITH m RETURN m } RETURN n.id ORDER BY n.id", &[1, 2]),
+        ("g5", "MATCH (n) WHERE NOT EXISTS { MATCH (n)-[:T]->(m) WITH m RETURN m } RETURN n.id ORDER BY n.id", &[3, 4]),
+        ("g6", "MATCH (n) WITH n, 35 AS floor WHERE EXISTS { MATCH (n)-[:T]->(m) WHERE m.age > floor RETURN m } RETURN n.id ORDER BY n.id", &[1]),
+        ("g7", "MATCH (n) WHERE n:A|C RETURN n.id ORDER BY n.id", &[1, 3, 4]),
+    ] {
+        assert_eq!(rows(key, query).await, ids(expected), "{query}");
+    }
+    let flags = |values: &[bool]| {
+        values
+            .iter()
+            .map(|value| vec![QueryValue::Property(VertexPropertyValue::Bool(*value))])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rows("g8", "MATCH (n) RETURN n:A&!B AS x ORDER BY n.id").await,
+        flags(&[true, false, false, false])
+    );
+    assert_eq!(
+        rows("g9", "MATCH (n) RETURN EXISTS { MATCH (n)-[:T]->(m) WITH m RETURN m.age AS a } AS e ORDER BY n.id").await,
+        flags(&[true, true, false, false])
+    );
+    // COUNT { } and COLLECT { }, per row.
+    let values = |key: &'static str, query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, key), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+                .into_iter()
+                .map(|row| format!("{:?}", row.values))
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    };
+    assert_eq!(
+        values("k1", "MATCH (n) RETURN n.id, COUNT { (n)-[:T]->() } AS c ORDER BY n.id").await,
+        "[VertexId(1), Count(2)] [VertexId(2), Count(1)] [VertexId(3), Count(0)] [VertexId(4), Count(0)]"
+    );
+    assert_eq!(
+        values(
+            "k2",
+            "MATCH (n) WHERE COUNT { (n)-[:T]->() } > 1 RETURN n.id"
+        )
+        .await,
+        "[VertexId(1)]"
+    );
+    // Distinct across a UNION: c is reached from 1 and from 2.
+    assert_eq!(
+        values("k3", "MATCH (n {id: 1}) RETURN COUNT { MATCH (n)-[:T]->(m) RETURN m UNION MATCH (n)-[:T]->()-[:T]->(m) RETURN m } AS c").await,
+        "[Count(2)]"
+    );
+    assert_eq!(
+        values("k4", "MATCH (n) RETURN n.id, COLLECT { MATCH (n)-[:T]->(m) RETURN m.age ORDER BY m.age } AS ages ORDER BY n.id").await,
+        "[VertexId(1), List([Property(Integer(20)), Property(Integer(40))])] [VertexId(2), List([Property(Integer(20))])] [VertexId(3), List([])] [VertexId(4), List([])]"
+    );
+    // A label expression in a pattern predicate and a pattern comprehension.
+    assert_eq!(
+        values(
+            "p1",
+            "MATCH (n) WHERE (n)-[:T]->(:C|B) RETURN n.id ORDER BY n.id"
+        )
+        .await,
+        "[VertexId(1)] [VertexId(2)]"
+    );
+    assert_eq!(
+        values(
+            "p2",
+            "MATCH (n) WHERE NOT (n)-[:T]->(:A&!B) RETURN n.id ORDER BY n.id"
+        )
+        .await,
+        "[VertexId(1)] [VertexId(2)] [VertexId(3)] [VertexId(4)]"
+    );
+    assert_eq!(
+        values(
+            "p3",
+            "MATCH (n {id: 1}) RETURN [(n)-[:T]->(m:A|C) | m.id] AS ms"
+        )
+        .await,
+        "[List([VertexId(3)])]"
+    );
+    // count() the aggregate still counts rows.
+    assert_eq!(
+        values("k5", "MATCH (n) RETURN count(n)").await,
+        "[Count(4)]"
+    );
+    assert_eq!(
+        values("k6", "MATCH (n) WHERE EXISTS { MATCH (n)-[:T]->(:A) RETURN 1 AS x UNION MATCH (n)<-[:T]-(:A) RETURN 1 AS x } RETURN n.id ORDER BY n.id").await,
+        "[VertexId(1)] [VertexId(2)] [VertexId(3)]"
+    );
+    shard
+        .execute_cypher(QueryContext::new(cell, "g10"), "CREATE (:Y&Z {id: 9})")
+        .await
+        .unwrap();
+    assert_eq!(rows("g11", "MATCH (z:Y:Z) RETURN z.id").await, ids(&[9]));
+}
+
+/// List and map parameters lower to list and map values: `IN $ids` (seekable
+/// like a literal list), `UNWIND $maps`, nested map access and `size($xs)`.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn list_and_map_parameters_are_values() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/composite-parameters", object_store).await;
+    let cell = "reddit-home";
+    for id in 1..=5 {
+        shard
+            .execute_cypher(
+                QueryContext::new(cell, format!("v{id}")),
+                &format!("CREATE (:V {{id: {id}, name: 'v{id}'}})"),
+            )
+            .await
+            .unwrap();
+    }
+    let int = |v: i64| QueryParameterValue::Scalar(VertexPropertyValue::from_i64(v));
+    let rows = |query: &'static str, params: Vec<(&'static str, QueryParameterValue)>| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(
+                    QueryContext::new(cell, "params").with_composite_parameters(
+                        params
+                            .into_iter()
+                            .map(|(name, value)| (name.to_string(), value)),
+                    ),
+                    query,
+                )
+                .await
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let ids = QueryParameterValue::List(vec![int(2), int(4), int(9)]);
+    assert_eq!(
+        rows(
+            "MATCH (n:V) WHERE n.id IN $ids RETURN n.id ORDER BY n.id",
+            vec![("ids", ids.clone())]
+        )
+        .await,
+        vec![vec![QueryValue::VertexId(2)], vec![QueryValue::VertexId(4)]]
+    );
+    assert_eq!(
+        rows("RETURN size($ids) AS n", vec![("ids", ids)]).await,
+        vec![vec![QueryValue::Count(3)]]
+    );
+    let maps = QueryParameterValue::List(vec![
+        QueryParameterValue::Map(BTreeMap::from([("k".to_string(), int(1))])),
+        QueryParameterValue::Map(BTreeMap::from([("k".to_string(), int(2))])),
+    ]);
+    assert_eq!(
+        rows(
+            "UNWIND $ms AS m RETURN m.k AS k ORDER BY k",
+            vec![("ms", maps)]
+        )
+        .await,
+        vec![
+            vec![QueryValue::Property(VertexPropertyValue::from_i64(1))],
+            vec![QueryValue::Property(VertexPropertyValue::from_i64(2))],
+        ]
+    );
+    let nested = QueryParameterValue::Map(BTreeMap::from([(
+        "a".to_string(),
+        QueryParameterValue::Map(BTreeMap::from([("b".to_string(), int(7))])),
+    )]));
+    assert_eq!(
+        rows("WITH $m AS m RETURN m.a.b AS v", vec![("m", nested)]).await,
+        vec![vec![QueryValue::Property(VertexPropertyValue::from_i64(7))]]
+    );
+}
+
+/// String predicates against another expression, not only a literal, with
+/// Cypher's nulls; and `timestamp()`, one reading of the statement clock.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn string_predicates_take_expressions_and_timestamp_reads_the_statement_clock() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/string-predicates", object_store).await;
+    let cell = "reddit-home";
+    for (key, query) in [
+        ("a", "CREATE (:W {id: 1, name: 'alpha', tag: 'al'})"),
+        ("b", "CREATE (:W {id: 2, name: 'beta', tag: 'ta'})"),
+        ("c", "CREATE (:W {id: 3, tag: 'x'})"),
+    ] {
+        shard
+            .execute_cypher(QueryContext::new(cell, key), query)
+            .await
+            .unwrap();
+    }
+    let ids = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "strings"), query)
+                .await
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let id = |v: u64| vec![QueryValue::VertexId(v)];
+    assert_eq!(
+        ids("MATCH (w:W) WHERE w.name STARTS WITH w.tag RETURN w.id").await,
+        vec![id(1)]
+    );
+    assert_eq!(
+        ids("MATCH (w:W) WHERE w.name ENDS WITH w.tag RETURN w.id").await,
+        vec![id(2)]
+    );
+    assert_eq!(
+        ids("MATCH (w:W) WITH w, 'et' AS part WHERE w.name CONTAINS part RETURN w.id").await,
+        vec![id(2)]
+    );
+    // A missing name is null, never a match, and NOT of null is still null.
+    assert_eq!(
+        ids("MATCH (w:W) WHERE NOT (w.name CONTAINS w.tag) RETURN w.id").await,
+        Vec::<Vec<QueryValue>>::new()
+    );
+    let clock =
+        ids("RETURN timestamp() > 1700000000000 AS now, timestamp() = timestamp() AS same").await;
+    let yes = QueryValue::Property(VertexPropertyValue::Bool(true));
+    assert_eq!(clock, vec![vec![yes.clone(), yes]]);
+}
+
+/// The fast paths answer `v.id` and its order with vertex numbers, which only
+/// a node whose integer `id` names its vertex has. A node without an `id`, or
+/// with a string one, is numbered from `AUTO_VERTEX_ID_BASE`: its `id` is null
+/// or the string, which sorts before numbers (nulls last), as in Neo4j. Every
+/// shape here took a fast path that returned the vertex number, or null for
+/// the string. And `v.ID` is another property than `v.id`.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn fast_paths_answer_ids_that_are_not_vertex_numbers_as_neo4j_does() {
+    let shard = open_test_shard("graph/odd-ids", Arc::new(InMemory::new())).await;
+    let cell = "cell-a";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "odd-ids"),
+            "CREATE (a {id: 1}), (a)-[:T]->({id: 3}), (a)-[:T]->(:X), (a)-[:T]->({id: 'x'})",
+        )
+        .await
+        .unwrap();
+    let show = |value: &QueryValue| match value {
+        QueryValue::VertexId(id) | QueryValue::Count(id) => id.to_string(),
+        QueryValue::Property(VertexPropertyValue::Integer(id)) => id.to_string(),
+        QueryValue::Property(VertexPropertyValue::String(text)) => format!("'{text}'"),
+        QueryValue::Null => "null".to_string(),
+        other => format!("{other:?}"),
+    };
+    let rows = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "odd-ids-rows"), query)
+                .await
+                .unwrap()
+                .rows
+                .iter()
+                .map(|row| row.values.iter().map(show).collect::<Vec<_>>().join(","))
+                .collect::<Vec<_>>()
+        }
+    };
+    let pages = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            let mut all = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = shard
+                    .execute_cypher_rows_page(
+                        QueryContext::new(cell, "odd-ids-page"),
+                        query,
+                        cursor,
+                        2,
+                    )
+                    .await
+                    .unwrap();
+                all.extend(
+                    page.rows
+                        .iter()
+                        .map(|row| row.values.iter().map(show).collect::<Vec<_>>().join(",")),
+                );
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => break all,
+                }
+            }
+        }
+    };
+    let sorted = |mut values: Vec<String>| {
+        values.sort();
+        values
+    };
+    let ascending = vec!["'x'", "3", "null"];
+    let descending = vec!["null", "3", "'x'"];
+    for hops in ["*1..2", ""] {
+        let ordered = format!("MATCH (u {{id: 1}})-[:T{hops}]->(v) RETURN v.id ORDER BY v.id");
+        let ordered: &'static str = Box::leak(ordered.into_boxed_str());
+        let reversed: &'static str = Box::leak(format!("{} DESC", ordered).into_boxed_str());
+        let plain: &'static str =
+            Box::leak(format!("MATCH (u {{id: 1}})-[:T{hops}]->(v) RETURN v.id").into_boxed_str());
+        assert_eq!(rows(ordered).await, ascending, "{ordered}");
+        assert_eq!(pages(ordered).await, ascending, "{ordered} (pages)");
+        assert_eq!(rows(reversed).await, descending, "{reversed}");
+        assert_eq!(pages(reversed).await, descending, "{reversed} (pages)");
+        assert_eq!(
+            sorted(rows(plain).await),
+            sorted(ascending.iter().map(|v| v.to_string()).collect()),
+            "{plain}"
+        );
+        assert_eq!(
+            sorted(pages(plain).await),
+            sorted(ascending.iter().map(|v| v.to_string()).collect()),
+            "{plain} (pages)"
+        );
+    }
+    assert_eq!(
+        rows("MATCH (u {id: 1})-[:T*1..2]->(v) RETURN count(*) AS c").await,
+        vec!["3"]
+    );
+    assert_eq!(
+        rows("MATCH (u {id: 1})-[:T*1..2]->(v) RETURN v.ID").await,
+        vec!["null", "null", "null"]
+    );
+    assert_eq!(
+        pages("MATCH (u {id: 1})-[:T]->(v) RETURN v.ID ORDER BY v.ID").await,
+        vec!["null", "null", "null"]
+    );
+}
+
+/// Variable-length patterns return one row per trail, as Neo4j does: parallel
+/// relationships and converging routes are separate rows, no path uses a
+/// relationship twice, `[r*..]` binds the path's relationships, and DISTINCT
+/// endpoints come from trails, not walks (which a `*2..` minimum tells apart).
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn variable_length_patterns_return_one_row_per_trail() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/trails", object_store).await;
+    let cell = "reddit-home";
+    let mut writes = vec![
+        "CREATE (:V {id: 1})".to_string(),
+        "CREATE (:V {id: 2})".to_string(),
+        "CREATE (:V {id: 3})".to_string(),
+        "CREATE (:V {id: 4})".to_string(),
+        "CREATE (:C {id: 10})".to_string(),
+        "CREATE (:C {id: 11})".to_string(),
+    ];
+    // A11's graph: a->b twice (parallel), a->c, b->d.
+    for (a, b, w) in [(1, 2, 1), (1, 2, 2), (1, 3, 3), (2, 4, 4)] {
+        writes.push(format!(
+            "MATCH (a:V {{id: {a}}}), (b:V {{id: {b}}}) CREATE (a)-[:T {{w: {w}}}]->(b)"
+        ));
+    }
+    // A two-cycle: 10 -> 11 -> 10.
+    writes.push("MATCH (a:C {id: 10}), (b:C {id: 11}) CREATE (a)-[:R]->(b)".to_string());
+    writes.push("MATCH (a:C {id: 11}), (b:C {id: 10}) CREATE (a)-[:R]->(b)".to_string());
+    for (index, query) in writes.iter().enumerate() {
+        shard
+            .execute_cypher(QueryContext::new(cell, format!("w{index}")), query)
+            .await
+            .unwrap();
+    }
+    let rows = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "trails"), query)
+                .await
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let n = |v: u64| vec![QueryValue::Count(v)];
+    assert_eq!(
+        rows("MATCH (a:V {id: 1})-[:T*1..2]->(x) RETURN count(x)").await,
+        vec![n(5)]
+    );
+    assert_eq!(
+        rows("MATCH (a:V {id: 1})-[:T*2..2]->(x) RETURN count(x)").await,
+        vec![n(2)]
+    );
+    assert_eq!(
+        rows("MATCH (a:V {id: 1})-[:T*1..2]->(x) RETURN count(DISTINCT x)").await,
+        vec![n(3)]
+    );
+    // The bound list: two one-hop paths to 2 (one per parallel relationship),
+    // one to 3, and two two-hop paths to 4.
+    assert_eq!(
+        rows("MATCH (a:V {id: 1})-[r:T*1..2]->(x) RETURN size(r) AS hops, [rel IN r | rel.w] AS ws ORDER BY hops, ws").await,
+        vec![
+            vec![QueryValue::Count(1), QueryValue::List(vec![QueryValue::Property(VertexPropertyValue::from_i64(1))])],
+            vec![QueryValue::Count(1), QueryValue::List(vec![QueryValue::Property(VertexPropertyValue::from_i64(2))])],
+            vec![QueryValue::Count(1), QueryValue::List(vec![QueryValue::Property(VertexPropertyValue::from_i64(3))])],
+            vec![
+                QueryValue::Count(2),
+                QueryValue::List(vec![
+                    QueryValue::Property(VertexPropertyValue::from_i64(1)),
+                    QueryValue::Property(VertexPropertyValue::from_i64(4)),
+                ]),
+            ],
+            vec![
+                QueryValue::Count(2),
+                QueryValue::List(vec![
+                    QueryValue::Property(VertexPropertyValue::from_i64(2)),
+                    QueryValue::Property(VertexPropertyValue::from_i64(4)),
+                ]),
+            ],
+        ]
+    );
+    // Trails never reuse a relationship: around the two-cycle, *1..5 from 10
+    // is 10->11 and 10->11->10, and stops (the next hop would repeat 10->11).
+    assert_eq!(
+        rows("MATCH (a:C {id: 10})-[:R*1..5]->(x) RETURN count(*)").await,
+        vec![n(2)]
+    );
+    // A walk 10->11->10->11 reaches 11 in three hops; no trail of length 2..3
+    // ends at 11, so DISTINCT endpoints of *2..3 are only {10}.
+    assert_eq!(
+        rows("MATCH (a:C {id: 10})-[:R*2..3]->(x) RETURN DISTINCT x.id").await,
+        vec![vec![QueryValue::VertexId(10)]]
+    );
+}
+
+/// `p = (…)` over a fixed-length pattern binds the matched nodes and the exact
+/// relationships, in path order: parallel relationships give distinct paths,
+/// an inbound hop reads right to left, anonymous parts are filled in, `WHERE`
+/// can read the path, and an unmatched OPTIONAL path is null.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn named_paths_bind_the_matched_nodes_and_relationships_in_order() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/named-paths", object_store).await;
+    let cell = "reddit-home";
+    for (key, query) in [
+        ("v1", "CREATE (:V {id: 1})"),
+        ("v2", "CREATE (:V {id: 2})"),
+        ("v3", "CREATE (:V {id: 3})"),
+        (
+            "t1",
+            "MATCH (a:V {id: 1}), (b:V {id: 2}) CREATE (a)-[:T {w: 1}]->(b)",
+        ),
+        (
+            "t2",
+            "MATCH (a:V {id: 1}), (b:V {id: 2}) CREATE (a)-[:T {w: 2}]->(b)",
+        ),
+        (
+            "t3",
+            "MATCH (a:V {id: 2}), (b:V {id: 3}) CREATE (a)-[:T {w: 3}]->(b)",
+        ),
+    ] {
+        shard
+            .execute_cypher(QueryContext::new(cell, key), query)
+            .await
+            .unwrap();
+    }
+    // Integers come back as counts, ids or properties; compare numbers.
+    fn norm(value: QueryValue) -> QueryValue {
+        match value {
+            QueryValue::Count(v) => QueryValue::Property(VertexPropertyValue::from_i64(v as i64)),
+            QueryValue::VertexId(v) => {
+                QueryValue::Property(VertexPropertyValue::from_i64(v as i64))
+            }
+            QueryValue::List(values) => QueryValue::List(values.into_iter().map(norm).collect()),
+            other => other,
+        }
+    }
+    let rows = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "paths"), query)
+                .await
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| row.values.into_iter().map(norm).collect())
+                .collect::<Vec<Vec<QueryValue>>>()
+        }
+    };
+    let int = |v: i64| QueryValue::Property(VertexPropertyValue::from_i64(v));
+    let ints = |vs: &[i64]| QueryValue::List(vs.iter().map(|v| int(*v)).collect());
+    // Parallel relationships are two paths, each carrying its own weight.
+    assert_eq!(
+        rows("MATCH p = (:V {id: 1})-[:T]->(:V {id: 2}) RETURN [r IN relationships(p) | r.w] AS ws ORDER BY ws").await,
+        vec![vec![ints(&[1])], vec![ints(&[2])]]
+    );
+    // Two hops with an anonymous middle, read right to left.
+    assert_eq!(
+        rows("MATCH p = (c:V {id: 3})<-[:T]-()<-[:T]-(a) RETURN length(p), [n IN nodes(p) | n.id] AS ids ORDER BY ids").await,
+        vec![vec![int(2), ints(&[3, 2, 1])], vec![int(2), ints(&[3, 2, 1])]]
+    );
+    // WHERE reads the path.
+    assert_eq!(
+        rows("MATCH p = (a:V)-[:T]->(b) WHERE length(p) = 1 AND a.id = 2 RETURN b.id").await,
+        vec![vec![int(3)]]
+    );
+    // A single node is a path of length 0.
+    assert_eq!(
+        rows("MATCH p = (a:V {id: 3}) RETURN length(p), size(nodes(p))").await,
+        vec![vec![int(0), int(1)]]
+    );
+    // An OPTIONAL path that matched nothing is null.
+    assert_eq!(
+        rows("MATCH (a:V {id: 3}) OPTIONAL MATCH p = (a)-[:T]->(b) RETURN p IS NULL").await,
+        vec![vec![QueryValue::Bool(true)]]
+    );
+}
+
+/// `LIMIT` without `ORDER BY` streams the label and stops once it has its
+/// rows; every row it returns must still satisfy the query, with its
+/// comprehensions and pattern predicates resolved, as the full pipeline does.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn streaming_limit_stops_early_and_returns_valid_rows() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/streaming-limit",
+        object_store,
+        GraphOpenOptions::default(),
+    )
+    .await
+    .unwrap();
+    const PEOPLE: u64 = 5_000;
+    let person = |id: u64| VertexMetadata {
+        labels: BTreeSet::from(["Person".to_string()]),
+        properties: BTreeMap::from([(
+            "age".to_string(),
+            VertexPropertyValue::from_i64((id % 90) as i64),
+        )]),
+    };
+    shard
+        .merge_vertex_metadata_batch("cell-a", (0..PEOPLE).map(|id| (id, person(id))), None)
+        .await
+        .unwrap();
+    let rows = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("cell-a", "limit"), query)
+                .await
+                .unwrap()
+                .rows
+        }
+    };
+    let int = |value: &QueryValue| match value {
+        QueryValue::VertexId(id) => *id as i64,
+        QueryValue::Property(VertexPropertyValue::Integer(v)) => *v as i64,
+        QueryValue::Property(VertexPropertyValue::SignedInteger(v)) => *v,
+        QueryValue::Count(v) => *v as i64,
+        other => panic!("not an integer: {other:?}"),
+    };
+    assert_eq!(rows("MATCH (p:Person) RETURN p.id LIMIT 3").await.len(), 3);
+    assert_eq!(
+        rows("MATCH (p:Person) RETURN p.id SKIP 4998 LIMIT 5")
+            .await
+            .len(),
+        2
+    );
+    // A filter that rejects most seeds: the chunks grow until enough match.
+    let old = rows("MATCH (p:Person) WHERE p.age = 89 RETURN p.id, p.age LIMIT 40").await;
+    assert_eq!(old.len(), 40);
+    assert!(old.iter().all(|row| int(&row.values[1]) == 89));
+    // Fewer matches than the limit: all of them.
+    assert_eq!(
+        rows("MATCH (p:Person) WHERE p.age = 89 AND p.id < 500 RETURN p.id LIMIT 100")
+            .await
+            .len(),
+        5
+    );
+    // Comprehensions are resolved per row, as the full pipeline does.
+    for row in rows("MATCH (p:Person) RETURN p.age, [x IN [1, 2] | x + p.age] AS xs LIMIT 7").await
+    {
+        let age = int(&row.values[0]);
+        assert_eq!(
+            row.values[1],
+            QueryValue::List(vec![
+                QueryValue::Property(VertexPropertyValue::from_i64(age + 1)),
+                QueryValue::Property(VertexPropertyValue::from_i64(age + 2)),
+            ])
+        );
+    }
+    // Early exit: under a candidate limit below the label's size, collecting
+    // the label is refused, and only a stream that stops can answer.
+    let limited = GraphShard::open_standalone_writer_with_limits(
+        "graph/streaming-limit-bounded",
+        Arc::new(InMemory::new()),
+        GraphLimits {
+            max_query_index_candidates: 1_000,
+            ..GraphLimits::default()
+        },
+    )
+    .await
+    .unwrap();
+    limited
+        .merge_vertex_metadata_batch("cell-a", (0..PEOPLE).map(|id| (id, person(id))), None)
+        .await
+        .unwrap();
+    let bounded = |query: &'static str| {
+        let limited = &limited;
+        async move {
+            limited
+                .execute_cypher_rows(QueryContext::new("cell-a", "bounded"), query)
+                .await
+        }
+    };
+    assert!(bounded("MATCH (p:Person) RETURN p.id").await.is_err());
+    assert_eq!(
+        bounded("MATCH (p:Person) RETURN p.id LIMIT 3")
+            .await
+            .unwrap()
+            .rows
+            .len(),
+        3
+    );
+    // The ordered path (streaming top-k) too.
+    let top = rows(
+        "MATCH (p:Person) RETURN p.id, [x IN [1] | x + p.age] AS xs ORDER BY p.id DESC LIMIT 2",
+    )
+    .await;
+    assert_eq!(int(&top[0].values[0]), 4_999);
+    assert_eq!(
+        top[0].values[1],
+        QueryValue::List(vec![QueryValue::Property(VertexPropertyValue::from_i64(
+            1 + (4_999 % 90)
+        ))])
+    );
+}
+
+/// Anonymous patterns over a simple type read structural edges only; the
+/// parallel-relationship counts that license it are kept by every write, so a
+/// parallel relationship added or removed later still counts.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn anonymous_patterns_count_parallel_relationships_as_writes_change_them() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/parallel-relationship-count", object_store).await;
+    let cell = "reddit-home";
+    let run = |key: &'static str, query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(QueryContext::new(cell, key), query)
+                .await
+                .unwrap();
+        }
+    };
+    let count = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "count"), query)
+                .await
+                .unwrap()
+                .rows[0]
+                .values
+                .clone()
+        }
+    };
+    run("t1", "CREATE (a:P {id: 1})-[:T]->(b:P {id: 2})").await;
+    run(
+        "t2",
+        "MATCH (a:P {id: 1}), (b:P {id: 2}) CREATE (a)-[:T]->(b)",
+    )
+    .await;
+    run(
+        "t3",
+        "MATCH (a:P {id: 2}), (b:P {id: 1}) CREATE (a)-[:T]->(b)",
+    )
+    .await;
+    run(
+        "u1",
+        "MATCH (a:P {id: 1}), (b:P {id: 2}) CREATE (a)-[:U]->(b)",
+    )
+    .await;
+    let t = "MATCH (:P)-[:T]->(:P) RETURN count(*)";
+    let u = "MATCH (:P)-[:U]->(:P) RETURN count(*)";
+    assert_eq!(count(t).await, vec![QueryValue::Count(3)]);
+    assert_eq!(count(u).await, vec![QueryValue::Count(1)]);
+    assert!(shard
+        .read_remote(&keys::parallel_relationship_counts_ready(cell))
+        .await
+        .unwrap()
+        .is_some());
+    let parallel = |edge_type: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .read_remote(&keys::parallel_relationship_count(cell, edge_type))
+                .await
+                .unwrap()
+        }
+    };
+    assert!(parallel("T").await.is_some());
+    assert!(parallel("U").await.is_none());
+    // U gains a parallel relationship, T loses one.
+    run(
+        "u2",
+        "MATCH (a:P {id: 1}), (b:P {id: 2}) CREATE (a)-[:U]->(b)",
+    )
+    .await;
+    assert_eq!(count(u).await, vec![QueryValue::Count(2)]);
+    assert!(parallel("U").await.is_some());
+    let shard_ref = &shard;
+    let ids = shard_ref
+        .execute_cypher_rows(
+            QueryContext::new(cell, "ids"),
+            "MATCH (:P {id: 1})-[r:T]->(:P {id: 2}) RETURN id(r)",
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(ids.len(), 2);
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "delete-one"),
+            &format!(
+                "MATCH (:P {{id: 1}})-[r:T]->(:P {{id: 2}}) WHERE id(r) = {} DELETE r",
+                match &ids[0].values[0] {
+                    QueryValue::Count(id) => id.to_string(),
+                    QueryValue::Property(VertexPropertyValue::Integer(id)) => id.to_string(),
+                    QueryValue::Property(VertexPropertyValue::SignedInteger(id)) => id.to_string(),
+                    other => panic!("relationship id {other:?}"),
+                }
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(parallel("T").await.is_none());
+    assert_eq!(count(t).await, vec![QueryValue::Count(2)]);
+}
+
+/// Read-modify-write statements do not lose updates, and a statement that
+/// fails after its SET leaves nothing behind (LDBC ACID LU and G1a).
+#[cfg(feature = "opencypher")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_increments_are_not_lost_and_failed_statements_leave_nothing() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = Arc::new(open_test_shard("graph/statement-isolation", object_store).await);
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "setup"),
+            "MERGE (n {id: 1}) SET n:Ctr, n.c = 0, n.v = 0",
+        )
+        .await
+        .unwrap();
+    let mut handles = Vec::new();
+    for client in 0..8 {
+        let shard = Arc::clone(&shard);
+        handles.push(tokio::spawn(async move {
+            for i in 0..25 {
+                shard
+                    .execute_cypher(
+                        QueryContext::new(cell, format!("inc-{client}-{i}")),
+                        "MATCH (n:Ctr {id: 1}) SET n.c = n.c + 1",
+                    )
+                    .await
+                    .unwrap();
+            }
+        }));
+    }
+    for handle in handles {
+        handle.await.unwrap();
+    }
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "read"),
+            "MATCH (n:Ctr {id: 1}) RETURN n.c",
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows[0].values,
+        vec![QueryValue::Property(VertexPropertyValue::Integer(200))],
+        "8 clients x 25 increments"
+    );
+
+    // The SET is followed by a failing RETURN: the statement must not commit.
+    let failed = shard
+        .execute_cypher(
+            QueryContext::new(cell, "g1a"),
+            "MATCH (n:Ctr {id: 1}) SET n.v = 999 WITH n RETURN 1 / 0 AS boom",
+        )
+        .await;
+    assert!(failed.is_err(), "{failed:?}");
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "read-v"),
+            "MATCH (n:Ctr {id: 1}) RETURN n.v",
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows[0].values,
+        vec![QueryValue::Property(VertexPropertyValue::Integer(0))]
+    );
+}
+
+/// Local times, zoned times, local datetimes, named zones and durations:
+/// built from maps and strings, stored, read back over the row pipeline,
+/// and combined with the namespaced functions (`date.truncate`,
+/// `duration.between`, …).
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn every_temporal_type_builds_stores_and_computes_like_neo4j() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-temporal-types", object_store).await;
+    let cell = "reddit-home";
+    let text = |value: &str| QueryValue::Property(VertexPropertyValue::String(value.into()));
+    let shown = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "temporal"), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+                .into_iter()
+                .flat_map(|row| row.values)
+                .map(|value| match value {
+                    QueryValue::Property(value) => crate::cypher_temporal_string(&value)
+                        .map_or(QueryValue::Property(value), |shown| text(&shown)),
+                    other => other,
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "temporal"),
+            "CREATE (:V {lt: localtime('12:31:14.645876'), t: time({hour: 12, timezone: '+01:00'}), \
+             ldt: localdatetime('2015-W30-2T214032.142'), \
+             dt: datetime('2015-07-21T21:40:32.142[Europe/London]'), d: duration('P5M1.5D')})",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        shown("MATCH (v:V) RETURN v.lt, v.t, v.ldt, v.dt, v.d").await,
+        vec![
+            text("12:31:14.645876"),
+            text("12:00+01:00"),
+            text("2015-07-21T21:40:32.142"),
+            text("2015-07-21T21:40:32.142+01:00[Europe/London]"),
+            text("P5M1DT12H"),
+        ]
+    );
+    assert_eq!(
+        shown(
+            "MATCH (v:V) RETURN v.dt + duration({months: 1, hours: 2}) AS later, \
+             date.truncate('month', v.dt) AS month, v.d.days AS days, \
+             duration.between(date('1984-10-11'), v.ldt) AS between, \
+             duration.inSeconds(v.lt, localtime('14:00')) AS seconds, \
+             v.dt.timezone AS zone, v.d * 2 AS twice"
+        )
+        .await,
+        vec![
+            text("2015-08-21T23:40:32.142+01:00[Europe/London]"),
+            text("2015-07-01"),
+            QueryValue::Property(VertexPropertyValue::Integer(1)),
+            text("P30Y9M10DT21H40M32.142S"),
+            text("PT1H28M45.354124S"),
+            text("Europe/London"),
+            text("P10M2DT24H"),
+        ]
+    );
+    // A null map field gives null (SNB's `datetime({epochMillis: friend.birthday})`).
+    assert_eq!(
+        shown("MATCH (v:V) RETURN datetime({epochMillis: v.missing}) AS t").await,
+        vec![QueryValue::Null]
+    );
+}
+
+/// Lists and maps of any expressions, `IN` over computed lists (with
+/// Cypher's null rules), expressions over aggregates in `WITH`, and `UNWIND`
+/// of a computed list — collected nodes come back as nodes a later MATCH
+/// joins on.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn lists_in_and_unwind_follow_cypher() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-lists", object_store).await;
+    for (c, name, k) in [(1, "x", 10), (2, "y", 11), (3, "z", 12)] {
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("lists-{c}")),
+                &format!("CREATE (:C {{id: {c}, name: '{name}'}})-[:IN]->(:K {{id: {k}, name: 'k{name}'}})"),
+            )
+            .await
+            .unwrap();
+    }
+    let rows = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "lists"), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let id = QueryValue::VertexId;
+    let int = |v: u64| QueryValue::Property(VertexPropertyValue::Integer(v));
+    let text = |v: &str| QueryValue::Property(VertexPropertyValue::String(v.into()));
+    assert_eq!(
+        rows("MATCH (c:C {id: 1}) RETURN [c.id, c.name] AS l, {i: c.id, n: c.name} AS m").await,
+        vec![vec![
+            QueryValue::List(vec![id(1), text("x")]),
+            QueryValue::Map(BTreeMap::from([
+                ("i".into(), id(1)),
+                ("n".into(), text("x"))
+            ])),
+        ]]
+    );
+    assert_eq!(
+        rows("MATCH (a:K {id: 10}), (b:K {id: 11}) MATCH (c:C)-[:IN]->(k:K) WHERE k IN [a, b] RETURN c.id AS c ORDER BY c").await,
+        vec![vec![id(1)], vec![id(2)]]
+    );
+    assert_eq!(
+        rows("MATCH (c:C) WHERE c.id > 1 WITH collect(c) AS cs MATCH (d:C) WHERE d IN cs RETURN d.id AS d ORDER BY d").await,
+        vec![vec![id(2)], vec![id(3)]]
+    );
+    // A null element makes a miss null, which no row survives, negated or not.
+    assert_eq!(
+        rows("MATCH (c:C) WHERE c.id IN [1, null] RETURN c.id AS c").await,
+        vec![vec![id(1)]]
+    );
+    assert_eq!(
+        rows("MATCH (c:C) WHERE NOT c.id IN [1, null] RETURN c.id AS c").await,
+        Vec::<Vec<QueryValue>>::new()
+    );
+    assert_eq!(
+        rows("MATCH (c:C)-[:IN]->(k) WITH c, collect(CASE WHEN k IS NULL THEN null ELSE [k.name, k.id] END) AS ks RETURN ks ORDER BY c.id LIMIT 1").await,
+        vec![vec![QueryValue::List(vec![QueryValue::List(vec![text("kx"), id(10)])])]]
+    );
+    assert_eq!(
+        rows("MATCH (c:C) WITH c ORDER BY c.id DESC WITH head(collect({msg: c, n: c.name})) AS first RETURN first.n AS n, first.msg.id AS i").await,
+        vec![vec![text("z"), int(3)]]
+    );
+    assert_eq!(
+        rows("MATCH (c:C) WITH collect(c) AS cs UNWIND cs AS d MATCH (d)-[:IN]->(k) RETURN d.id AS d, k.id AS k ORDER BY d").await,
+        vec![vec![id(1), id(10)], vec![id(2), id(11)], vec![id(3), id(12)]]
+    );
+    assert_eq!(
+        rows("MATCH (c:C {id: 2}) UNWIND [c.id, c.id * 10] AS v RETURN v").await,
+        vec![vec![id(2)], vec![int(20)]]
+    );
+    assert_eq!(
+        rows("MATCH (c:C) WITH c ORDER BY c.id WITH head(collect({id: c.id, name: c.name})) AS f RETURN f.name AS name, f.id AS i").await,
+        vec![vec![text("x"), id(1)]]
+    );
+    // A pattern property may be any expression: it means `k.id = kid`.
+    assert_eq!(
+        rows("MATCH (c:C {id: 2})-[:IN]->(k) WITH k.id AS kid MATCH (c2:C)-[:IN]->(k2:K {id: kid}) RETURN c2.id AS c").await,
+        vec![vec![id(2)]]
+    );
+    assert_eq!(
+        rows("MATCH (c:C) WITH c, c.id + 9 AS kid OPTIONAL MATCH (c)-[:IN]->(k:K {id: kid}) RETURN c.id AS c, k.id AS k ORDER BY c").await,
+        vec![vec![id(1), id(10)], vec![id(2), id(11)], vec![id(3), id(12)]]
+    );
+    // One new node per row, each with `id: 99` (a property, as in Neo4j).
+    shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "lists-create-per-row"),
+            "MATCH (c:C) WITH c.id AS x CREATE (:Z {id: 99, name: x})",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows("MATCH (z:Z {id: 99}) RETURN z.name AS n ORDER BY n").await,
+        [1, 2, 3]
+            .map(|n| vec![QueryValue::Property(VertexPropertyValue::Integer(n))])
+            .to_vec()
+    );
+    // A boolean-valued expression is a condition: true keeps the row, false
+    // and null (a missing property) do not.
+    for (id, flag) in [(1, "true"), (2, "false")] {
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", "lists"),
+                &format!("MATCH (c:C {{id: {id}}}) SET c.flag = {flag}"),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        rows("MATCH (c:C) WHERE c.flag RETURN c.id AS c").await,
+        vec![vec![id(1)]]
+    );
+    assert_eq!(
+        rows("MATCH (c:C) WHERE NOT c.flag RETURN c.id AS c").await,
+        vec![vec![id(2)]]
+    );
+    assert_eq!(
+        rows(
+            "MATCH (c:C) RETURN c.id AS c, CASE WHEN c.flag THEN 'y' ELSE 'n' END AS f ORDER BY c"
+        )
+        .await,
+        vec![
+            vec![id(1), text("y")],
+            vec![id(2), text("n")],
+            vec![id(3), text("n")]
+        ]
+    );
+    // ORDER BY expressions may name RETURN's aliases, aggregate or not.
+    assert_eq!(
+        rows("MATCH (c:C) RETURN c.name AS n, c.id AS i ORDER BY toInteger(i) DESC").await,
+        vec![
+            vec![text("z"), id(3)],
+            vec![text("y"), id(2)],
+            vec![text("x"), id(1)]
+        ]
+    );
+    assert_eq!(
+        rows("MATCH (c:C)-[:IN]->(k) RETURN c.id AS i, count(k) AS n ORDER BY n DESC, toInteger(i) DESC").await,
+        vec![
+            vec![id(3), QueryValue::Count(1)],
+            vec![id(2), QueryValue::Count(1)],
+            vec![id(1), QueryValue::Count(1)],
+        ]
+    );
+    // List comprehensions; a pattern over the element is answered in one batch.
+    assert_eq!(
+        rows("MATCH (c:C {id: 2}) RETURN [x IN [1, 2, 3] WHERE x > 1 | x * c.id] AS l").await,
+        vec![vec![QueryValue::List(vec![int(4), int(6)])]]
+    );
+    assert_eq!(
+        rows("MATCH (k:K) WITH collect(k) AS ks MATCH (c:C) RETURN c.id AS c, size([k IN ks WHERE (c)-[:IN]->(k)]) AS n, [k IN ks WHERE NOT (c)-[:IN]->(k) | k.name] AS others ORDER BY c").await,
+        vec![
+            vec![id(1), QueryValue::Count(1), QueryValue::List(vec![text("ky"), text("kz")])],
+            vec![id(2), QueryValue::Count(1), QueryValue::List(vec![text("kx"), text("kz")])],
+            vec![id(3), QueryValue::Count(1), QueryValue::List(vec![text("kx"), text("ky")])],
+        ]
+    );
+    assert_eq!(
+        rows("MATCH (c:C) OPTIONAL MATCH (c)-[:IN]->(k) WITH c, collect(k) AS ks WITH c, size([k IN ks WHERE (c)-[:IN]->(k)]) AS n WHERE n > 0 RETURN count(c) AS c").await,
+        vec![vec![QueryValue::Count(3)]]
+    );
+    // Pattern predicates as values: answered per batch before the stage projects.
+    let yes = QueryValue::Property(VertexPropertyValue::Bool(true));
+    let no = QueryValue::Property(VertexPropertyValue::Bool(false));
+    assert_eq!(
+        rows("MATCH (c:C), (k:K {id: 11}) RETURN c.id AS c, exists((c)-[:IN]->(k)) AS linked, NOT (c)-[:IN]->(k) AS apart ORDER BY c").await,
+        vec![
+            vec![id(1), no.clone(), yes.clone()],
+            vec![id(2), yes.clone(), no.clone()],
+            vec![id(3), no.clone(), yes.clone()],
+        ]
+    );
+    assert_eq!(
+        rows("MATCH (k:K) WITH k, CASE WHEN (:C)-[:IN]->(k) THEN 'linked' ELSE 'alone' END AS state RETURN state, count(*) AS n").await,
+        vec![vec![text("linked"), QueryValue::Count(3)]]
+    );
+    assert_eq!(
+        rows("MATCH (c:C), (k:K) RETURN count(CASE WHEN (c)-[:IN]->(k) THEN 1 END) AS links, count(*) AS pairs").await,
+        vec![vec![QueryValue::Count(3), QueryValue::Count(9)]]
+    );
+    assert_eq!(
+        rows("MATCH (c:C), (k:K {id: 12}) RETURN c.id AS c ORDER BY exists((c)-[:IN]->(k)) DESC, c LIMIT 1").await,
+        vec![vec![id(3)]]
+    );
+    assert_eq!(
+        rows("MATCH (c:C {id: 1}) UNWIND null AS v RETURN c.id").await,
+        Vec::<Vec<QueryValue>>::new()
+    );
+    assert_eq!(
+        rows("MATCH (c:C {id: 1}) UNWIND [] AS v RETURN c.id").await,
+        Vec::<Vec<QueryValue>>::new()
+    );
+    assert_eq!(
+        rows("MATCH (c:C) WITH collect(c.id) AS ids UNWIND ids AS i WITH i WHERE i > 1 RETURN collect(i) AS kept").await,
+        vec![vec![QueryValue::List(vec![id(2), id(3)])]]
+    );
+}
+
+/// `UNWIND` of a collected list feeding `MATCH … RETURN … ORDER BY … LIMIT`
+/// keeps only the best rows chunk by chunk; the answer is the full sort's.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn top_k_after_unwind_matches_the_full_sort() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    // Below the 5,000 matches, above what one chunk and the kept rows hold:
+    // only the pipelined top-k can answer within it.
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/cypher-top-k",
+        object_store,
+        GraphOpenOptions {
+            limits: GraphLimits {
+                max_query_intermediate_rows: 4_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let cell = "reddit-home";
+    let mut edges = Vec::new();
+    let mut expected = Vec::new();
+    for c in 1..=2_500_u64 {
+        edges.push(typed_mutation(cell, "HUB", 0, c, &format!("h{c}")));
+        for k in [100_000 + c % 700, 200_000 + c % 3] {
+            edges.push(typed_mutation(cell, "IN", c, k, &format!("i{c}-{k}")));
+            expected.push((k, c));
+        }
+    }
+    shard.write_edge_mutations_batch(cell, edges).await.unwrap();
+    // ORDER BY k DESC, d ASC, then SKIP 3 LIMIT 7.
+    expected.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let expected: Vec<Vec<QueryValue>> = expected[3..10]
+        .iter()
+        .map(|&(k, c)| vec![QueryValue::VertexId(c), QueryValue::VertexId(k)])
+        .collect();
+    let query = "MATCH (h {id: 0})-[:HUB]->(c) WITH collect(c) AS cs UNWIND cs AS d MATCH (d)-[:IN]->(k) RETURN d.id AS d, k.id AS k ORDER BY k DESC, d ASC SKIP 3 LIMIT 7";
+    let got: Vec<Vec<QueryValue>> = shard
+        .execute_cypher_rows(QueryContext::new(cell, "top-k"), query)
+        .await
+        .unwrap_or_else(|err| panic!("{query}: {err}"))
+        .rows
+        .into_iter()
+        .map(|row| row.values)
+        .collect();
+    assert_eq!(got, expected);
+    // Ties: equal keys come back in the order the full sort gives.
+    let all = "MATCH (h {id: 0})-[:HUB]->(c) WITH collect(c) AS cs UNWIND cs AS d MATCH (d)-[:IN]->(k) RETURN d.id AS d, k.id AS k ORDER BY k DESC";
+    let err = shard
+        .execute_cypher_rows(QueryContext::new(cell, "top-k"), all)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("admission"), "{err}");
+    let mut full: Vec<(u64, u64)> = (1..=2_500_u64)
+        .flat_map(|c| [(100_000 + c % 700, c), (200_000 + c % 3, c)])
+        .collect();
+    // ORDER BY k DESC, ties in input order: by c, then 100k before 200k
+    // edges (adjacency order).
+    full.sort_by_key(|&(k, _)| std::cmp::Reverse(k));
+    let full: Vec<Vec<QueryValue>> = full
+        .into_iter()
+        .map(|(k, c)| vec![QueryValue::VertexId(c), QueryValue::VertexId(k)])
+        .collect();
+    let limited: Vec<Vec<QueryValue>> = shard
+        .execute_cypher_rows(QueryContext::new(cell, "top-k"), &format!("{all} LIMIT 50"))
+        .await
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|row| row.values)
+        .collect();
+    assert_eq!(limited, full[..50].to_vec());
+
+    // Aggregates over the same 5,000 matches stream a chunk at a time.
+    let scalar = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "top-k"), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        scalar("MATCH (h {id: 0})-[:HUB]->(c) WITH collect(c) AS cs UNWIND cs AS d MATCH (d)-[:IN]->(k) RETURN count(*) AS n").await,
+        vec![vec![QueryValue::Count(5_000)]]
+    );
+    assert_eq!(
+        scalar("MATCH (h {id: 0})-[:HUB]->(c) WITH collect(c) AS cs UNWIND cs AS d MATCH (d)-[:IN]->(k) RETURN k.id AS k, count(d) AS n ORDER BY n DESC, k LIMIT 2").await,
+        vec![
+            vec![QueryValue::VertexId(200_001), QueryValue::Count(834)],
+            // 200,000 and 200,002 tie at 833; k breaks the tie.
+            vec![QueryValue::VertexId(200_000), QueryValue::Count(833)],
+        ]
+    );
+    // collect keeps the input order through the streamed WITH.
+    assert_eq!(
+        scalar("MATCH (h {id: 0})-[:HUB]->(c) WITH collect(c) AS cs UNWIND cs AS d MATCH (d)-[:IN]->(k) WITH k, collect(d.id) AS ds WHERE k.id IN [100000, 200000] RETURN k.id AS k, size(ds) AS n, head(ds) AS first ORDER BY k").await,
+        vec![
+            vec![QueryValue::VertexId(100_000), QueryValue::Count(3), QueryValue::VertexId(700)],
+            vec![QueryValue::VertexId(200_000), QueryValue::Count(833), QueryValue::VertexId(3)],
+        ]
+    );
+}
+
+/// An undirected variable-length walk from an id-seeked vertex is planned
+/// first: it is a bound expand from one vertex, cheaper than expanding a
+/// whole label. Ranked last, IC10's `(person {id})-[:KNOWS*2..2]-(friend),
+/// (friend)-->(city:City)` expanded every city and walked from each friend.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn anchored_variable_length_walks_are_planned_before_label_expands() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-varlen-order", object_store).await;
+    let cell = "reddit-home";
+    for create in [
+        "MERGE (n1 {id: 1}) SET n1:P MERGE (n2 {id: 2}) SET n2:P CREATE (n1)-[:K]->(n2)",
+        "MERGE (a {id: 2}) MERGE (n2 {id: 3}) SET n2:P CREATE (a)-[:K]->(n2)",
+        "MERGE (a {id: 3}) MERGE (n2 {id: 9}) SET n2:City CREATE (a)-[:L]->(n2)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (index, create) = create;
+        shard
+            .execute_cypher(QueryContext::new(cell, format!("setup-{index}")), create)
+            .await
+            .unwrap_or_else(|err| panic!("{create}: {err}"));
+    }
+    let query = "MATCH (p:P {id: 1})-[:K*2..2]-(f), (f)-[:L]->(c:City) RETURN f.id AS f, c.id AS c";
+    let plan = shard
+        .explain_opencypher_rows(QueryContext::new(cell, "plan"), query)
+        .await
+        .unwrap();
+    let accesses: Vec<_> = plan.groups[0]
+        .patterns
+        .iter()
+        .map(|pattern| pattern.access.clone())
+        .collect();
+    assert!(
+        matches!(accesses[0], RowQueryAccess::VariableLengthExpand { .. }),
+        "{accesses:?}"
+    );
+    let rows = shard
+        .execute_cypher_rows(QueryContext::new(cell, "rows"), query)
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        vec![QueryRow::new(vec![
+            QueryValue::VertexId(3),
+            QueryValue::VertexId(9)
+        ])]
+    );
+}
+
+/// Cypher writes that MATCH relationships, run concurrently with other
+/// writes, never fail because another commit moved the epoch between their
+/// MATCH choosing it and reading at it (LinkBench `updatelink`/`deletelink`
+/// at 16 requesters failed ~0.4% with "historical graph epochs are not
+/// SlateDB snapshots").
+#[cfg(feature = "opencypher")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_relationship_writes_match_a_pinned_snapshot() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = Arc::new(open_test_shard("graph/cypher-concurrent-rel-writes", object_store).await);
+    let cell = "reddit-home";
+    for a in 0..40_u64 {
+        for id in [a, a + 1000] {
+            shard
+                .execute_cypher(
+                    QueryContext::new(cell, format!("setup-n{id}")),
+                    &format!("MERGE (n {{id: {id}}}) SET n:N"),
+                )
+                .await
+                .unwrap_or_else(|err| panic!("setup {id}: {err}"));
+        }
+        shard
+            .execute_cypher(
+                QueryContext::new(cell, format!("setup-r{a}")),
+                &format!("MATCH (a:N {{id: {a}}}), (b:N {{id: {}}}) CREATE (a)-[:L {{id: {a}, v: 0}}]->(b)", a + 1000),
+            )
+            .await
+            .unwrap();
+    }
+    let mut tasks = Vec::new();
+    for worker in 0..8_u64 {
+        let shard = Arc::clone(&shard);
+        tasks.push(tokio::spawn(async move {
+            let mut errors = Vec::new();
+            for i in 0..40_u64 {
+                let a = (worker * 7 + i) % 40;
+                let query = match worker % 3 {
+                    0 => format!(
+                        "MATCH (:N {{id: {a}}})-[r:L]->(:N {{id: {}}}) SET r.v = {i}",
+                        a + 1000
+                    ),
+                    1 => format!(
+                        "MATCH (a:N {{id: {a}}}), (b:N {{id: {}}}) CREATE (a)-[:M {{id: {}}}]->(b)",
+                        a + 1000,
+                        10_000 + worker * 100 + i
+                    ),
+                    _ => format!(
+                        "MATCH (:N {{id: {a}}})-[r:L]->(:N {{id: {}}}) RETURN count(r) AS c",
+                        a + 1000
+                    ),
+                };
+                if let Err(err) = shard
+                    .execute_cypher(
+                        QueryContext::new("reddit-home", format!("w{worker}-{i}")),
+                        &query,
+                    )
+                    .await
+                {
+                    errors.push(format!("{query}: {err}"));
+                }
+            }
+            errors
+        }));
+    }
+    let mut errors = Vec::new();
+    for task in tasks {
+        errors.extend(task.await.unwrap());
+    }
+    assert!(
+        errors.is_empty(),
+        "{} failed, e.g. {:?}",
+        errors.len(),
+        errors.first()
+    );
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "check"),
+            "MATCH (:N)-[r:L]->(:N) RETURN count(r) AS c",
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0].values[0], QueryValue::Count(40));
+}
+
+/// `MATCH … CREATE (a)-[:K]->(n:New {…})`: a new node per matched row, its
+/// values from the row, then RETURN over what was written.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn create_after_match_writes_new_nodes_per_row() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/create-after-match", object_store).await;
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "seed"),
+            "CREATE (:P {id: 1, name: 'a'}), (:P {id: 2, name: 'b'})",
+        )
+        .await
+        .unwrap();
+    let output = shard
+        .execute_cypher(
+            QueryContext::new(cell, "create"),
+            "MATCH (a:P) CREATE (a)-[:K {w: a.id}]->(n:New {v: a.id * 10}) \
+             RETURN a.name AS a, n.v AS v ORDER BY a",
+        )
+        .await
+        .unwrap();
+    let QueryOutput::Rows(rows) = output else {
+        panic!("expected rows, got {output:?}");
+    };
+    let values = |rows: Vec<QueryRow>| {
+        rows.into_iter()
+            .map(|row| format!("{:?}", row.values))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert_eq!(
+        values(rows.rows),
+        "[Property(String(\"a\")), Property(Integer(10))] [Property(String(\"b\")), Property(Integer(20))]"
+    );
+    let stored = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "read"),
+            "MATCH (a:P)-[k:K]->(n:New) RETURN a.id, k.w, n.v ORDER BY a.id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        values(stored.rows),
+        "[VertexId(1), Property(Integer(1)), Property(Integer(10))] [VertexId(2), Property(Integer(2)), Property(Integer(20))]"
+    );
+}
+
+/// The graph kernel answers a trail-semantics pattern (`RETURN v.id`,
+/// `count(*)`, an ordered page) only once its reach proves every endpoint has
+/// exactly one trail; a diamond, a cycle or parallel relationships must still
+/// come back one row per trail.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn graph_kernel_answers_trail_patterns_only_when_each_endpoint_has_one_trail() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/kernel-trails", object_store).await;
+    let cell = "reddit-home";
+    // A tree from 1, a diamond from 30, a two-cycle 10 <-> 11, and 20 -> 21 twice.
+    let edges = [
+        ("T", 1, 2),
+        ("T", 1, 3),
+        ("T", 2, 4),
+        ("T", 3, 5),
+        ("T", 30, 31),
+        ("T", 30, 32),
+        ("T", 31, 33),
+        ("T", 32, 33),
+        ("R", 10, 11),
+        ("R", 11, 10),
+        ("P", 20, 21),
+        ("P", 20, 21),
+    ];
+    for id in [1, 2, 3, 4, 5, 10, 11, 20, 21, 30, 31, 32, 33] {
+        shard
+            .execute_cypher(
+                QueryContext::new(cell, format!("v{id}")),
+                &format!("CREATE ({{id: {id}}})"),
+            )
+            .await
+            .unwrap();
+    }
+    for (index, (edge_type, a, b)) in edges.iter().enumerate() {
+        shard
+            .execute_cypher(
+                QueryContext::new(cell, format!("e{index}")),
+                &format!("MATCH (a {{id: {a}}}), (b {{id: {b}}}) CREATE (a)-[:{edge_type}]->(b)"),
+            )
+            .await
+            .unwrap();
+    }
+    let rows = |query: String| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "kernel-trails"), &query)
+                .await
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let page = |query: String| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows_page(
+                    QueryContext::new(cell, "kernel-trails"),
+                    &query,
+                    None,
+                    64,
+                )
+                .await
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let ids = |ids: &[u64]| {
+        ids.iter()
+            .map(|id| vec![QueryValue::VertexId(*id)])
+            .collect::<Vec<_>>()
+    };
+    let n = |v: u64| vec![vec![QueryValue::Count(v)]];
+    for (edge_type, src, hops, endpoints) in [
+        ("T", 1, 3, vec![2, 3, 4, 5]),
+        ("T", 30, 2, vec![31, 32, 33, 33]),
+        ("R", 10, 5, vec![10, 11]),
+        ("P", 20, 1, vec![21, 21]),
+    ] {
+        let pattern = format!("MATCH (u {{id: {src}}})-[:{edge_type}*1..{hops}]->(v)");
+        assert_eq!(
+            rows(format!("{pattern} RETURN v.id ORDER BY v.id")).await,
+            ids(&endpoints),
+            "{pattern}"
+        );
+        assert_eq!(
+            page(format!("{pattern} RETURN v.id ORDER BY v.id")).await,
+            ids(&endpoints),
+            "{pattern} page"
+        );
+        // twice: the second ordered page is served from the reach cache
+        assert_eq!(
+            page(format!("{pattern} RETURN v.id ORDER BY v.id")).await,
+            ids(&endpoints),
+            "{pattern} cached page"
+        );
+        assert_eq!(
+            rows(format!("{pattern} RETURN count(*)")).await,
+            n(endpoints.len() as u64),
+            "{pattern} count"
+        );
+    }
+}
+
+/// A graph built by Cypher MERGE marks its parallel-relationship counts exact,
+/// so a trail-semantics pattern over it is answered by the graph kernel rather
+/// than the trail enumerator; parallel relationships still count once each.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn cypher_built_graphs_answer_trail_patterns_from_the_kernel() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/cypher-kernel-trails", object_store).await;
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "seed"),
+            "UNWIND [[1, 11], [11, 21], [1, 12], [12, 22]] AS r \
+             MERGE (a {id: r[0]}) MERGE (b {id: r[1]}) MERGE (a)-[:LINK]->(b)",
+        )
+        .await
+        .unwrap();
+    let count = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "count"), query)
+                .await
+                .unwrap()
+                .rows
+        }
+    };
+    let refusals = || {
+        shard
+            .graph_operational_metrics()
+            .query_kernel_trail_refusals
+    };
+    assert_eq!(
+        count("MATCH (u {id: 1})-[:LINK*1..2]->(v) RETURN count(*) AS total").await,
+        vec![QueryRow::new(vec![QueryValue::Count(4)])]
+    );
+    assert_eq!(
+        refusals(),
+        0,
+        "the kernel must answer a trail pattern over a Cypher-built tree"
+    );
+    // A second relationship on one pair, through Cypher: the counts it keeps
+    // send the pattern back to one row per trail.
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "parallel"),
+            "MATCH (a {id: 1}), (b {id: 11}) CREATE (a)-[:LINK]->(b)",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        count("MATCH (u {id: 1})-[:LINK*1..2]->(v) RETURN count(*) AS total").await,
+        vec![QueryRow::new(vec![QueryValue::Count(6)])]
+    );
+    assert!(
+        refusals() > 0,
+        "parallel relationships must refuse the proof"
+    );
+}
+
+/// A store written before Cypher's import marked the parallel-relationship
+/// counts exact keeps answering trail patterns one row per trail, slowly; the
+/// writer-start backfill recounts the pairs from the records, marks the counts,
+/// and the kernel answers again, still refusing a type with parallel pairs.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn parallel_count_backfill_restores_the_kernel_for_unmarked_stores() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/parallel-count-backfill", object_store).await;
+    let cell = "reddit-home";
+    for (key, query) in [
+        (
+            "tree",
+            "UNWIND [[1, 11], [11, 21], [1, 12], [12, 22]] AS r \
+             MERGE (a {id: r[0]}) MERGE (b {id: r[1]}) MERGE (a)-[:LINK]->(b)",
+        ),
+        ("p1", "CREATE (:Q {id: 40})-[:P]->(:Q {id: 41})"),
+        (
+            "p2",
+            "MATCH (a {id: 40}), (b {id: 41}) CREATE (a)-[:P]->(b)",
+        ),
+    ] {
+        shard
+            .execute_cypher(QueryContext::new(cell, key), query)
+            .await
+            .unwrap();
+    }
+    // What a store written before the mark looks like: records, no mark, no counts.
+    let txn = shard.db.begin_txn().await.unwrap();
+    txn.delete(keys::parallel_relationship_counts_ready(cell).as_bytes())
+        .unwrap();
+    txn.delete(keys::parallel_relationship_count(cell, "P").as_bytes())
+        .unwrap();
+    crate::codec::commit_txn_strict(txn, true).await.unwrap();
+
+    let count = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "count"), query)
+                .await
+                .unwrap()
+                .rows
+        }
+    };
+    let refusals = || {
+        shard
+            .graph_operational_metrics()
+            .query_kernel_trail_refusals
+    };
+    let n = |v: u64| vec![QueryRow::new(vec![QueryValue::Count(v)])];
+    let tree = "MATCH (u {id: 1})-[:LINK*1..2]->(v) RETURN count(*) AS total";
+    let pair = "MATCH (u {id: 40})-[:P*1..1]->(v) RETURN count(*) AS total";
+
+    assert_eq!(count(tree).await, n(4));
+    assert_eq!(refusals(), 1, "unmarked counts are not trusted");
+
+    assert_eq!(
+        shard
+            .backfill_parallel_relationship_counts(cell)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(count(tree).await, n(4));
+    assert_eq!(refusals(), 1, "the backfilled counts let the kernel answer");
+    assert_eq!(count(pair).await, n(2));
+    assert_eq!(refusals(), 2, "the recounted parallel pair still refuses");
+    assert_eq!(
+        shard
+            .backfill_parallel_relationship_counts(cell)
+            .await
+            .unwrap(),
+        0,
+        "once marked, the backfill is a no-op"
+    );
+}
+
+/// A relationship type with no published matrix is compiled from storage once
+/// its traversals keep walking one `adjacency_generation`: traversals are then
+/// answered from memory, a write retires the matrix on the spot (never a stale
+/// row), and a type with parallel relationships still counts every trail.
+#[cfg(feature = "opencypher")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn topology_on_read_serves_traversals_until_a_write_retires_it() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = Arc::new(open_test_shard("graph/topology-on-read", object_store).await);
+    let cell = "reddit-home";
+    for (key, query) in [
+        (
+            "tree",
+            "UNWIND [[1, 11], [11, 21], [1, 12], [12, 22], [1, 13]] AS r \
+             MERGE (a {id: r[0]}) MERGE (b {id: r[1]}) MERGE (a)-[:LINK]->(b)",
+        ),
+        ("p1", "CREATE ({id: 40})-[:P]->({id: 41})"),
+        (
+            "p2",
+            "MATCH (a {id: 40}), (b {id: 41}) CREATE (a)-[:P]->(b)",
+        ),
+    ] {
+        shard
+            .execute_cypher(QueryContext::new(cell, key), query)
+            .await
+            .unwrap();
+    }
+    let rows = |query: &'static str| {
+        let shard = Arc::clone(&shard);
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "q"), query)
+                .await
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let page = |query: &'static str| {
+        let shard = Arc::clone(&shard);
+        async move {
+            shard
+                .execute_cypher_rows_page(QueryContext::new(cell, "p"), query, None, 64)
+                .await
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let walks = || {
+        shard
+            .graph_operational_metrics()
+            .query_rust_sparse_fallbacks
+    };
+    let n = |v: u64| vec![vec![QueryValue::Count(v)]];
+    let ids = |ids: &[u64]| {
+        ids.iter()
+            .map(|id| vec![QueryValue::VertexId(*id)])
+            .collect::<Vec<_>>()
+    };
+    let count = "MATCH (u {id: 1})-[:LINK*1..2]->(v) RETURN count(*) AS total";
+    let listed = "MATCH (u {id: 1})-[:LINK*1..2]->(v) RETURN v.id ORDER BY v.id";
+
+    // Walked from storage, then compiled.
+    assert_eq!(rows(count).await, n(5));
+    let walked = walks();
+    assert!(
+        walked > 0,
+        "no published matrix: the first traversal walks storage"
+    );
+    let built = shard.build_topology_on_read(cell, "LINK").await.unwrap();
+    assert!(
+        built.is_some(),
+        "the type is compiled at its current generation"
+    );
+
+    // Served from memory: no further walks, every result shape exact.
+    assert_eq!(rows(count).await, n(5));
+    assert_eq!(rows(listed).await, ids(&[11, 12, 13, 21, 22]));
+    assert_eq!(page(listed).await, ids(&[11, 12, 13, 21, 22]));
+    assert_eq!(
+        walks(),
+        walked,
+        "a compiled topology answers without walking storage"
+    );
+
+    // A write retires it at once: the new edge is seen, by a walk.
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "add"),
+            "MATCH (a {id: 13}) MERGE (a)-[:LINK]->({id: 23})",
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows(count).await, n(6));
+    assert_eq!(rows(listed).await, ids(&[11, 12, 13, 21, 22, 23]));
+    assert!(walks() > walked, "a new generation is walked until rebuilt");
+
+    // Rebuilt, then a delete retires it again.
+    assert!(shard
+        .build_topology_on_read(cell, "LINK")
+        .await
+        .unwrap()
+        .is_some());
+    let walked = walks();
+    assert_eq!(rows(count).await, n(6));
+    assert_eq!(walks(), walked);
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "del"),
+            "MATCH ({id: 1})-[e:LINK]->({id: 12}) DELETE e",
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows(listed).await, ids(&[11, 13, 21, 23]));
+
+    // Parallel relationships: compiled or not, one row per trail.
+    assert!(shard
+        .build_topology_on_read(cell, "P")
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        rows("MATCH (u {id: 40})-[:P*1..1]->(v) RETURN count(*) AS total").await,
+        n(2)
+    );
+}
+
+/// A compiled topology never answers a statement that reads its own writes,
+/// and a background build never waits behind (or blocks) a foreground
+/// compilation of a published matrix.
+#[cfg(feature = "opencypher")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn topology_on_read_skips_statement_writes_and_the_compilation_gate() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = Arc::new(open_test_shard("graph/topology-on-read-txn", object_store).await);
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "tree"),
+            "UNWIND [[1, 11], [11, 21], [1, 12], [12, 22], [1, 13]] AS r \
+             MERGE (a {id: r[0]}) MERGE (b {id: r[1]}) MERGE (a)-[:LINK]->(b)",
+        )
+        .await
+        .unwrap();
+
+    // Every foreground compilation permit is taken: the build still runs.
+    let gate = Arc::clone(&shard.matrix_compilation_gate);
+    let permits = gate.available_permits() as u32;
+    let _held = gate.acquire_many_owned(permits).await.unwrap();
+    let built = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        shard.build_topology_on_read(cell, "LINK"),
+    )
+    .await
+    .expect("a background build does not wait on the foreground gate")
+    .unwrap();
+    assert!(built.is_some());
+
+    // The statement's traversal sees its own new edge although LINK is
+    // compiled: every vertex it reaches is marked, 32 included.
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "write-then-read"),
+            "MATCH (a {id: 22}) MERGE (a)-[:LINK]->({id: 32}) \
+             WITH a MATCH (u {id: 1})-[:LINK*1..3]->(v) SET v.seen = true",
+        )
+        .await
+        .unwrap();
+    let seen = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "seen"),
+            "MATCH (v) WHERE v.seen = true RETURN v.id ORDER BY v.id",
+        )
+        .await
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|row| row.values)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        seen,
+        [11, 12, 13, 21, 22, 32]
+            .map(|id| vec![QueryValue::VertexId(id)])
+            .to_vec()
+    );
+}
+
+/// Distinct-endpoint aggregates over a filtered source (`reachable_per_source`)
+/// read a compiled topology when one is cached, as the reachability kernels
+/// do; they walked storage before. A write retires it: the next answer
+/// includes the new edge.
+#[cfg(feature = "opencypher")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn distinct_endpoint_aggregates_read_the_compiled_topology() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = Arc::new(open_test_shard("graph/distinct-topology", object_store).await);
+    let cell = "reddit-home";
+    // A cycle and a diamond: 1 -> {2, 3} -> 4 -> 1, so 1 reaches itself.
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "g"),
+            "UNWIND [[1, 2], [1, 3], [2, 4], [3, 4], [4, 1], [4, 5]] AS r \
+             MERGE (a {id: r[0]}) MERGE (b {id: r[1]}) MERGE (a)-[:LINK]->(b)",
+        )
+        .await
+        .unwrap();
+    assert!(shard
+        .build_topology_on_read(cell, "LINK")
+        .await
+        .unwrap()
+        .is_some());
+    let count = |h: u8| {
+        let shard = Arc::clone(&shard);
+        async move {
+            let q =
+                format!("MATCH (u {{id: 1}})-[:LINK*1..{h}]->(v) RETURN count(DISTINCT v) AS n");
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "q"), &q)
+                .await
+                .unwrap()
+                .rows[0]
+                .values
+                .clone()
+        }
+    };
+    let hits = || shard.graph_cache_metrics().graphblas_hits;
+    let before = hits();
+    assert_eq!(count(1).await, vec![QueryValue::Count(2)]);
+    assert_eq!(count(2).await, vec![QueryValue::Count(3)]);
+    // 1 -> 4 -> 1 at three hops: the seed is reached, and 5.
+    assert_eq!(count(3).await, vec![QueryValue::Count(5)]);
+    assert!(hits() > before, "answered from the compiled topology");
+
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "w"),
+            "MATCH (a {id: 5}) MERGE (a)-[:LINK]->({id: 6})",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        count(4).await,
+        vec![QueryValue::Count(6)],
+        "the new edge is seen"
+    );
+}
+
+/// Cypher's relationship uniqueness holds for unnamed relationships too: in
+/// `()-[r1]->()<--()` the second relationship is never `r1` itself. The
+/// unnamed one used to skip its relationship records and bind no id, so it
+/// never equalled `r1` (TCK Match8 [3] returned 1,216 for 776). Also in a
+/// mutation's MATCH, where each match row writes.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn unnamed_relationships_take_part_in_uniqueness() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/unnamed-uniqueness", object_store).await;
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "setup"),
+            "CREATE (andres {name: 'Andres'}), (michael {name: 'Michael'}), (peter {name: 'Peter'}), \
+             (bread {type: 'Bread'}), (veggies {type: 'Veggies'}), (meat {type: 'Meat'}) \
+             CREATE (andres)-[:ATE {times: 10}]->(bread), (andres)-[:ATE {times: 8}]->(veggies), \
+             (michael)-[:ATE {times: 4}]->(veggies), (michael)-[:ATE {times: 6}]->(bread), \
+             (michael)-[:ATE {times: 9}]->(meat), (peter)-[:ATE {times: 7}]->(veggies), \
+             (peter)-[:ATE {times: 7}]->(bread), (peter)-[:ATE {times: 4}]->(meat)",
+        )
+        .await
+        .unwrap();
+    let one = |q: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "q"), q)
+                .await
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let sum = |v: u64| vec![vec![QueryValue::Property(VertexPropertyValue::Integer(v))]];
+    let count = |v: u64| vec![vec![QueryValue::Count(v)]];
+    // Each ATE paired with the other ATEs into the same food.
+    assert_eq!(
+        one("MATCH ()-[r1]->()<-[r2]-() RETURN sum(r1.times)").await,
+        sum(97)
+    );
+    assert_eq!(
+        one("MATCH ()-[r1]->()<--() RETURN sum(r1.times)").await,
+        sum(97)
+    );
+    assert_eq!(
+        one("MATCH ()-[r1:ATE]->()<-[:ATE]-() RETURN sum(r1.times)").await,
+        sum(97)
+    );
+    assert_eq!(
+        one("MATCH ()-[r1]->()<--() RETURN count(*)").await,
+        count(14)
+    );
+    // The TCK scenario: eight rows from the first MATCH times 97.
+    assert_eq!(
+        one("MATCH ()-->() WITH 1 AS x MATCH ()-[r1]->()<--() RETURN sum(r1.times)").await,
+        sum(776)
+    );
+    // A single unnamed relationship pattern has nothing to pair with.
+    assert_eq!(one("MATCH ()-->() RETURN count(*)").await, count(8));
+
+    // In a mutation: one SHARES per pair of different ATE relationships into
+    // a food, so no person shares with themself.
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "shares"),
+            "MATCH (a)-[r1:ATE]->(f)<-[:ATE]-(b) CREATE (a)-[:SHARES]->(b)",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        one("MATCH ()-[:SHARES]->() RETURN count(*)").await,
+        count(14)
+    );
+    assert_eq!(
+        one("MATCH (a)-[:SHARES]->(a) RETURN count(*)").await,
+        count(0)
+    );
+}
+
+/// `(x)-[:K]->(x)` is a self-loop: the relationship-type count shortcut,
+/// which counts every relationship of the type from the index, must not
+/// answer it (it returned 3 for 1, where upstream returns 1).
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn self_loop_patterns_count_only_self_loops() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/self-loop-count", object_store).await;
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "setup"),
+            "CREATE (a {name: 'A'}), (b {name: 'B'}), (c {name: 'C'}) \
+             CREATE (a)-[:K]->(b), (b)-[:K]->(c), (c)-[:K]->(c), (c)-[:L]->(c)",
+        )
+        .await
+        .unwrap();
+    let one = |q: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "q"), q)
+                .await
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let count = |v: u64| vec![vec![QueryValue::Count(v)]];
+    assert_eq!(one("MATCH (x)-[:K]->(x) RETURN count(*)").await, count(1));
+    assert_eq!(one("MATCH (x)-[r:K]->(x) RETURN count(r)").await, count(1));
+    assert_eq!(one("MATCH (x)-->(x) RETURN count(*)").await, count(2));
+    assert_eq!(one("MATCH (x)-[:K]-(x) RETURN count(*)").await, count(1));
+    assert_eq!(one("MATCH (x)-[:K|L]->(x) RETURN count(*)").await, count(2));
+    assert_eq!(
+        one("MATCH (x)-[r]->(x) RETURN type(r) AS t ORDER BY t").await,
+        vec![
+            vec![QueryValue::Property(VertexPropertyValue::String(
+                "K".to_string()
+            ))],
+            vec![QueryValue::Property(VertexPropertyValue::String(
+                "L".to_string()
+            ))],
+        ]
+    );
+    // Distinct endpoints keep the shortcut.
+    assert_eq!(one("MATCH (x)-[:K]->(y) RETURN count(*)").await, count(3));
+    assert_eq!(one("MATCH ()-[:K]->() RETURN count(*)").await, count(3));
+}
+
+/// Walking one generation of a type repeatedly schedules its compilation in
+/// the background: no call to `build_topology_on_read`, and the query that
+/// triggered it is not the one that waits.
+#[cfg(feature = "opencypher")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn topology_on_read_is_built_in_the_background_after_repeated_walks() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = Arc::new(open_test_shard("graph/topology-background", object_store).await);
+    shard.enable_topology_on_read();
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "seed"),
+            "UNWIND range(1, 50) AS i MERGE (a {id: 0}) MERGE (b {id: i}) MERGE (a)-[:LINK]->(b)",
+        )
+        .await
+        .unwrap();
+    let query = "MATCH (u {id: 0})-[:LINK*1..2]->(v) RETURN count(*) AS total";
+    let run = || {
+        let shard = Arc::clone(&shard);
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "q"), query)
+                .await
+                .unwrap()
+                .rows
+        }
+    };
+    let walks = || {
+        shard
+            .graph_operational_metrics()
+            .query_rust_sparse_fallbacks
+    };
+    let expected = vec![QueryRow::new(vec![QueryValue::Count(50)])];
+    assert_eq!(run().await, expected);
+    assert_eq!(run().await, expected);
+    // The second walk scheduled the build; wait for it, bounded.
+    let mut served_from_memory = false;
+    for _ in 0..200 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let before = walks();
+        assert_eq!(run().await, expected);
+        if walks() == before {
+            served_from_memory = true;
+            break;
+        }
+    }
+    assert!(
+        served_from_memory,
+        "repeated walks compile the type in the background"
+    );
+}
+
+/// `has_room_for` admits only into spare capacity: never past the entry or
+/// byte bound, nor a tenant's quota, so an entry that must not displace
+/// another (a topology compiled on read) cannot evict one.
+#[test]
+fn bounded_cache_admits_only_into_spare_room() {
+    use crate::core::cache::BoundedGraphCache;
+    let metrics = crate::GraphCacheMetrics::default();
+    let mut cache = BoundedGraphCache::<u64, u64>::new_with_byte_limit(2, Some(1), 100);
+    assert!(cache.has_room_for("a", 60));
+    assert!(!cache.has_room_for("a", 101), "past the byte bound");
+    cache.insert_sized(1, 1, "a", false, 60, &metrics);
+    assert!(!cache.has_room_for("a", 10), "tenant a is at its quota");
+    assert!(cache.has_room_for("b", 40));
+    assert!(!cache.has_room_for("b", 41), "only 40 bytes are spare");
+    cache.insert_sized(2, 2, "b", false, 40, &metrics);
+    assert!(!cache.has_room_for("c", 0), "every entry slot is taken");
+}
+
+/// A variable-length pattern shares Cypher's uniqueness with the fixed
+/// relationships of its clause: the trail must not walk back over one, and
+/// `DISTINCT` must not swap the trail for endpoint reachability, which binds
+/// no relationships to check (TCK Match5 [27]).
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn variable_length_patterns_take_part_in_uniqueness() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/var-length-uniqueness", object_store).await;
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "setup"),
+            "CREATE (a:A {name: 'a'}), (b {name: 'b'}), (c {name: 'c'}), (d {name: 'd'}) \
+             CREATE (a)-[:T]->(b), (a)-[:T]->(c), (d)-[:T]->(b)",
+        )
+        .await
+        .unwrap();
+    let names = |q: &'static str| {
+        let shard = &shard;
+        async move {
+            let mut names: Vec<String> = shard
+                .execute_cypher_rows(QueryContext::new(cell, "q"), q)
+                .await
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| format!("{:?}", row.values))
+                .collect();
+            names.sort();
+            names
+        }
+    };
+    let name = |n: &str| {
+        format!(
+            "{:?}",
+            vec![QueryValue::Property(VertexPropertyValue::String(n.into()))]
+        )
+    };
+    // From b, without a->b: b-d is a dead end, so no trail of two hops.
+    for q in [
+        "MATCH (x:A)-[:T]->(y {name: 'b'}) MATCH (x)-[:T]->(y)-[:T*2]-(z) RETURN z.name",
+        "MATCH (x:A)-[:T]->(y {name: 'b'})-[:T*2]-(z) RETURN z.name",
+    ] {
+        assert_eq!(names(q).await, Vec::<String>::new(), "{q}");
+    }
+    // One hop from b, undirected: d (a is reached only over a->b itself).
+    assert_eq!(
+        names("MATCH (x:A)-[:T]->(y {name: 'b'})-[:T*1..2]-(z) RETURN DISTINCT z.name").await,
+        vec![name("d")]
+    );
+    // Alone, the pattern may use a->b: from b, a and d, then c over a.
+    assert_eq!(
+        names("MATCH (y {name: 'b'})-[:T*1..2]-(z) RETURN DISTINCT z.name").await,
+        vec![name("a"), name("c"), name("d")]
+    );
+}
+
+/// An undirected variable-length step walks a self-loop once, as Neo4j does:
+/// it is in both the outgoing and the incoming adjacency list, and walking it
+/// from each doubled every trail through it.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn undirected_trails_walk_a_self_loop_once() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/undirected-self-loop", object_store).await;
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "setup"),
+            "CREATE (a {id: 1})-[:T]->(a), (a)-[:T]->(a), (a)-[:T]->(b {id: 2})",
+        )
+        .await
+        .unwrap();
+    let count = |q: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "q"), q)
+                .await
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let c = |v: u64| vec![vec![QueryValue::Count(v)]];
+    // One hop: the two loops and a-b. Two hops: each loop then the other or
+    // a-b, so 2 * 2 = 4; nothing continues from b.
+    assert_eq!(
+        count("MATCH (a {id: 1})-[:T*1]-(x) RETURN count(*)").await,
+        c(3)
+    );
+    assert_eq!(
+        count("MATCH (a {id: 1})-[:T*2]-(x) RETURN count(*)").await,
+        c(4)
+    );
+    assert_eq!(
+        count("MATCH (a {id: 1})<-[:T*1..2]->(x) RETURN count(*)").await,
+        c(7)
+    );
+    // Directed, each loop is walked once already.
+    assert_eq!(
+        count("MATCH (a {id: 1})-[:T*1..2]->(x) RETURN count(*)").await,
+        c(7)
+    );
+}
+
+/// One `MATCH … CREATE` statement is one write: every relationship pattern
+/// is created, and a pattern that fails leaves none of the others written.
+/// Two patterns of one type shared an idempotency key, so the second was
+/// refused after the first had committed, or, with the same endpoints, taken
+/// for a replay of the first and dropped.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn a_create_statement_writes_every_pattern_or_none() {
+    let cell = "reddit-home";
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/create-statement-atomic", object_store).await;
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "setup"),
+            "CREATE ({id: 1}), ({id: 2}), ({id: 3})",
+        )
+        .await
+        .unwrap();
+    let count = |q: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "q"), q)
+                .await
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let c = |v: u64| vec![vec![QueryValue::Count(v)]];
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "two-of-a-type"),
+            "MATCH (a {id: 1}), (b {id: 2}), (c {id: 3}) \
+             CREATE (a)-[:T]->(b), (b)-[:T]->(c), (a)-[:P]->(b), (a)-[:P]->(b)",
+        )
+        .await
+        .unwrap();
+    assert_eq!(count("MATCH ()-[r:T]->() RETURN count(r)").await, c(2));
+    assert_eq!(count("MATCH ()-[r:P]->() RETURN count(r)").await, c(2));
+
+    // The second CREATE fails on a mixed list after the first has written.
+    let failed = shard
+        .execute_cypher(
+            QueryContext::new(cell, "half"),
+            "MATCH (a {id: 1}), (b {id: 2}) \
+             CREATE (a)-[:Q]->(b) CREATE (b)-[:R {p: [a.id, 'x']}]->(a)",
+        )
+        .await;
+    assert!(failed.is_err(), "{failed:?}");
+    assert_eq!(count("MATCH ()-[r:Q]->() RETURN count(r)").await, c(0));
+    assert_eq!(count("MATCH ()-[r:R]->() RETURN count(r)").await, c(0));
+}
+
+/// Multi-pattern CREATE statements run in one statement transaction each,
+/// which any other commit to the store refuses: concurrent ones retry until
+/// every one has written all its relationships, and no other.
+#[cfg(feature = "opencypher")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_multi_pattern_creates_all_commit() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = Arc::new(open_test_shard("graph/concurrent-creates", object_store).await);
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "setup"),
+            "CREATE ({id: 1}), ({id: 2})",
+        )
+        .await
+        .unwrap();
+    let mut handles = Vec::new();
+    for client in 0..8 {
+        let shard = Arc::clone(&shard);
+        handles.push(tokio::spawn(async move {
+            for i in 0..25 {
+                shard
+                    .execute_cypher(
+                        QueryContext::new(cell, format!("pair-{client}-{i}")),
+                        "MATCH (a {id: 1}), (b {id: 2}) CREATE (a)-[:T]->(b), (b)-[:T]->(a)",
+                    )
+                    .await
+                    .unwrap();
+            }
+        }));
+    }
+    for handle in handles {
+        handle.await.unwrap();
+    }
+    for (query, expected) in [
+        ("MATCH ({id: 1})-[r:T]->({id: 2}) RETURN count(r)", 200),
+        ("MATCH ({id: 2})-[r:T]->({id: 1}) RETURN count(r)", 200),
+    ] {
+        let rows = shard
+            .execute_cypher_rows(QueryContext::new(cell, "read"), query)
+            .await
+            .unwrap()
+            .rows;
+        assert_eq!(rows[0].values, vec![QueryValue::Count(expected)], "{query}");
+    }
+}
+
+/// A variable-length pattern with neither end narrowed walks from every
+/// vertex, as Neo4j's AllNodesScan under a VarLengthExpand does; it used to
+/// be refused. Beside a pattern that binds one of its ends it runs second:
+/// ranked as a bound expand, it ran first beside an empty `-[]->` and was
+/// refused. Expected values are Neo4j 5.26's on the same graph.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn unanchored_variable_length_patterns_walk_from_every_vertex() {
+    let cell = "reddit-home";
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/unanchored-var-length", object_store).await;
+    let run = |q: &'static str| {
+        let shard = &shard;
+        async move {
+            let mut rows: Vec<String> = shard
+                .execute_cypher_rows(QueryContext::new(cell, "q"), q)
+                .await
+                .unwrap_or_else(|err| panic!("{q}: {err}"))
+                .rows
+                .into_iter()
+                .map(|row| format!("{:?}", row.values))
+                .collect();
+            rows.sort();
+            rows
+        }
+    };
+    let count = |v: u64| vec![format!("{:?}", vec![QueryValue::Count(v)])];
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "nodes"),
+            "CREATE ({id: 1}), ({id: 2}), ({id: 3}), ({id: 4})",
+        )
+        .await
+        .unwrap();
+    // No relationships yet: the empty `-[]->` matches nothing.
+    assert_eq!(
+        run("MATCH (a {id: 1})-[]->(b)<-[:T*1..3]->(c) RETURN count(*)").await,
+        count(0)
+    );
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "edges"),
+            "MATCH (a {id: 1}), (b {id: 2}), (c {id: 3}) \
+             CREATE (a)-[:T]->(b), (b)-[:T]->(c), (c)-[:T]->(c), (a)-[:U]->(c), (a)-[:T]->(b)",
+        )
+        .await
+        .unwrap();
+    for (query, expected) in [
+        ("MATCH (a)-[:T*1..2]->(b) RETURN count(*)", 7),
+        ("MATCH (a)-[:T*0..2]->(b) RETURN count(*)", 11),
+        ("MATCH (a)-[:T*1..2]-(b) RETURN count(*)", 17),
+        ("MATCH (a)-[*1..2]->(b) RETURN count(*)", 9),
+        ("MATCH ()-[:T*1..3]->() RETURN count(*)", 9),
+        ("MATCH (a)-[:T*]->(b) RETURN count(*)", 9),
+        (
+            "MATCH (b)<-[:T*1..3]->(c) MATCH (a {id: 1})-[]->(b) RETURN count(*)",
+            25,
+        ),
+        (
+            "MATCH (a {id: 1})-[]->(b)<-[:T*1..3]->(c) RETURN count(*)",
+            15,
+        ),
+        ("MATCH (a)-[:T*1..2]->(b)-[:U]->(c) RETURN count(*)", 0),
+        ("MATCH (a)-[:U]->(b), (b)<-[:T*1..2]-(c) RETURN count(*)", 5),
+    ] {
+        assert_eq!(run(query).await, count(expected), "{query}");
+    }
+    let id = |v: u64| format!("{:?}", vec![QueryValue::VertexId(v)]);
+    assert_eq!(
+        run("MATCH (a)-[:T*1..2]->(b) RETURN DISTINCT b.id").await,
+        vec![id(2), id(3)]
+    );
+    assert_eq!(
+        run("MATCH (a)-[:T*1..2]->(b) RETURN a.id, count(DISTINCT b)").await,
+        [(1, 2), (2, 1), (3, 1)]
+            .map(|(a, c)| format!("{:?}", vec![QueryValue::VertexId(a), QueryValue::Count(c)]))
+            .to_vec()
+    );
+}
+
+/// libcypher-parser 0.6.2 groups `^` right to left, binds `IN`, `STARTS
+/// WITH`, `IS NULL` and the other predicates tighter than `+`, puts `=`
+/// and `<>` below `<` instead of in one comparison chain, and lets a prefix
+/// `-` take a whole `IN`. `ParsedCypher::parse` regroups those regions as
+/// openCypher does. Expected values are Neo4j 5.26's (TCK
+/// `expressions/precedence`).
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn operators_group_as_opencypher_defines() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/operator-precedence", object_store).await;
+    let b = |v: bool| QueryValue::Property(VertexPropertyValue::Bool(v));
+    let f = |v: f64| QueryValue::Property(VertexPropertyValue::Float(QueryFloat(v)));
+    let i = |v: i64| QueryValue::Property(VertexPropertyValue::from_i64(v));
+    for (expression, expected) in [
+        (r#"2 ^ 3 ^ 2"#, f(64.0)),
+        (r#"4 ^ 3 * 2 ^ 3"#, f(512.0)),
+        (r#"4 ^ (3 * 2) ^ 3"#, f(68719476736.0)),
+        (r#"-2 ^ 2"#, f(4.0)),
+        (r#"- 2 ^ 2"#, f(4.0)),
+        (r#"-1 IN [-1]"#, b(true)),
+        (r#"[1]+2 IN [3]+4"#, b(false)),
+        (r#"1 + 2 IN [3]"#, b(true)),
+        (r#"1 + 2 IN [3, 1, 2]"#, b(true)),
+        (r#"'a' + 'b' STARTS WITH 'ab'"#, b(true)),
+        (r#"'ab' STARTS WITH 'a' + 'b'"#, b(true)),
+        (r#"'ab' ENDS WITH 'a' + 'b'"#, b(true)),
+        (r#"'ab' CONTAINS 'a' + 'b'"#, b(true)),
+        (r#"1 + 2 IS NULL"#, b(false)),
+        (r#"2 * 3 IS NULL = false"#, b(true)),
+        (r#"1 < 2 = true"#, b(false)),
+        (r#"true = 1 < 2"#, b(false)),
+        (r#"1 < 2 = true <> false"#, b(false)),
+        (r#"1 < 2 < 3"#, b(true)),
+        (r#"1 = 1 = true"#, b(false)),
+        (r#"3 < 4 = 4 <> 5"#, b(true)),
+        (r#"3 < 4 = 4 <> 4"#, b(false)),
+        (r#"NOT 1 + 2 IN [3]"#, b(false)),
+        (r#"NOT 1 = 2"#, b(true)),
+        (r#"10 - 2 - 3"#, i(5)),
+        (r#"10 / 2 * 5"#, i(25)),
+        (r#"2 ^ -1"#, f(0.5)),
+        (r#"null IS NULL = true"#, b(true)),
+        (r#"1 + null IS NULL"#, b(true)),
+        (r#"[1, 2] + 3 IN [[1, 2, 3]]"#, b(true)),
+        (r#"2 * 3 + 4 ^ 2 / 8 - 1"#, f(7.0)),
+        (r#"1 < 2 AND 2 < 3 = true"#, b(false)),
+        (r#"'a' + 'b' + 'c' CONTAINS 'bc'"#, b(true)),
+    ] {
+        let query = format!("RETURN {expression} AS v");
+        let rows = shard
+            .execute_cypher_rows(QueryContext::new("reddit-home", "q"), &query)
+            .await
+            .unwrap_or_else(|err| panic!("{query}: {err}"))
+            .rows;
+        let got = rows[0].values[0].clone();
+        // `1 + null IS NULL` comes back as a bare boolean, not a property.
+        let got = match got {
+            QueryValue::Bool(value) => b(value),
+            other => other,
+        };
+        assert_eq!(got, expected, "{query}");
+    }
+    // Parentheses keep their grouping, and a predicate in a function's
+    // argument is regrouped too.
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "q"),
+            "RETURN (1 + 2) * 3 AS a, 2 ^ (3 ^ 2) AS b, size([x IN [1, 2, 3] WHERE x + 1 IN [3, 4]]) AS c, \
+             toString(1 < 2 = true) AS d",
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows[0].values,
+        vec![
+            i(9),
+            f(512.0),
+            QueryValue::Count(2),
+            QueryValue::Property(VertexPropertyValue::String("false".into())),
+        ]
+    );
+}
+
+/// `-0` is the integer 0, and `\u`/`\U` escapes in string literals are
+/// the characters they name, while an escaped backslash before `u` stays a
+/// backslash (TCK Literals2 [5], Literals6 [10]).
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn literals_negate_and_unescape_like_neo4j() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/literals", object_store).await;
+    let text = |v: &str| QueryValue::Property(VertexPropertyValue::String(v.into()));
+    for (query, expected) in [
+        (
+            "RETURN -0 AS v",
+            QueryValue::Property(VertexPropertyValue::Integer(0)),
+        ),
+        (
+            "RETURN -0.0 AS v",
+            QueryValue::Property(VertexPropertyValue::Float(QueryFloat(-0.0))),
+        ),
+        (r"RETURN '\u01FF' AS v", text("\u{1FF}")),
+        (r"RETURN 'caf\u00e9' AS v", text("caf\u{e9}")),
+        (r"RETURN '\U0001F600' AS v", text("\u{1F600}")),
+        (r"RETURN '\uD83D\uDE00' AS v", text("\u{1F600}")),
+        (r"RETURN '\u0027' AS v", text("'")),
+        (r#"RETURN "\u0022" AS v"#, text("\"")),
+        (r"RETURN '\u005C' AS v", text("\\")),
+        (r"RETURN '\\u01FF' AS v", text("\\u01FF")),
+        (r"RETURN 'a\nb' AS v", text("a\nb")),
+    ] {
+        let rows = shard
+            .execute_cypher_rows(QueryContext::new("reddit-home", "q"), query)
+            .await
+            .unwrap_or_else(|err| panic!("{query}: {err}"))
+            .rows;
+        assert_eq!(rows[0].values, vec![expected], "{query}");
+    }
+}
+
+/// `size(p)` of a path is refused before any row is read, so an empty
+/// graph refuses it too; `length(p)` is the path's size (TCK List6 [5]).
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn size_of_a_path_is_a_compile_time_type_error() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/size-of-path", object_store).await;
+    let cell = "reddit-home";
+    for query in [
+        "MATCH p = (a)-[*]->(b) RETURN size(p)",
+        "MATCH p = (a)-[:T]->(b) WITH p RETURN size(p)",
+    ] {
+        let err = shard
+            .execute_cypher_rows(QueryContext::new(cell, "q"), query)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("InvalidArgumentType"),
+            "{query}: {err}"
+        );
+    }
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "setup"),
+            "CREATE ({id: 1})-[:T]->({id: 2})",
+        )
+        .await
+        .unwrap();
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "q"),
+            "MATCH p = (a)-[:T]->(b) RETURN length(p), size(nodes(p))",
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows[0].values,
+        vec![QueryValue::Count(1), QueryValue::Count(2)]
+    );
+}
+
+/// NaN equals nothing, itself included, and orders against no number, in a
+/// WHERE, a pattern's properties and an IN alike; ORDER BY still sorts it
+/// last and max() still returns it. Expected values are Neo4j 5.26's (TCK
+/// Comparison1 [8], Comparison2 [5]).
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn nan_is_unequal_and_unordered_in_predicates() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/nan-predicates", object_store).await;
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "setup")
+                .with_parameter("nan", VertexPropertyValue::Float(QueryFloat(f64::NAN)))
+                .with_parameter("inf", VertexPropertyValue::Float(QueryFloat(f64::INFINITY))),
+            "CREATE (:N {id: 1, x: $nan}), (:N {id: 2, x: 2.0}), (:N {id: 3, x: $inf})",
+        )
+        .await
+        .unwrap();
+    let ids = |q: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "q"), q)
+                .await
+                .unwrap_or_else(|err| panic!("{q}: {err}"))
+                .rows
+                .into_iter()
+                .map(|row| match row.values.as_slice() {
+                    [QueryValue::VertexId(id)] => *id,
+                    other => panic!("{q}: {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    for (query, expected) in [
+        ("MATCH (n:N) WHERE n.x = 0.0 / 0.0 RETURN n.id", vec![]),
+        (
+            "MATCH (n:N) WHERE n.x <> 0.0 / 0.0 RETURN n.id ORDER BY n.id",
+            vec![1, 2, 3],
+        ),
+        (
+            "MATCH (n:N) WHERE n.x > 1.0 RETURN n.id ORDER BY n.id",
+            vec![2, 3],
+        ),
+        ("MATCH (n:N) WHERE n.x < 1.0 RETURN n.id", vec![]),
+        ("MATCH (n:N {x: 0.0 / 0.0}) RETURN n.id", vec![]),
+        (
+            "WITH 0.0 / 0.0 AS nan MATCH (n:N {x: nan}) RETURN n.id",
+            vec![],
+        ),
+        (
+            "MATCH (n:N) WHERE n.x IN [0.0 / 0.0, 2.0] RETURN n.id",
+            vec![2],
+        ),
+        ("MATCH (n:N) RETURN n.id ORDER BY n.x", vec![2, 3, 1]),
+    ] {
+        assert_eq!(ids(query).await, expected, "{query}");
+    }
+    let b = |v: bool| QueryValue::Property(VertexPropertyValue::Bool(v));
+    for (lhs, rhs, equal, ordered) in [
+        ("0.0 / 0.0", "1", Some(false), Some(false)),
+        ("0.0 / 0.0", "1.0", Some(false), Some(false)),
+        ("0.0 / 0.0", "0.0 / 0.0", Some(false), Some(false)),
+        ("0.0 / 0.0", "'a'", Some(false), None),
+    ] {
+        let query = format!(
+            "RETURN {lhs} = {rhs} AS eq, {lhs} <> {rhs} AS ne, {lhs} > {rhs} AS gt, \
+             {lhs} >= {rhs} AS gte, {lhs} < {rhs} AS lt, {lhs} <= {rhs} AS lte"
+        );
+        let rows = shard
+            .execute_cypher_rows(QueryContext::new(cell, "q"), &query)
+            .await
+            .unwrap()
+            .rows;
+        let ordered = ordered.map_or(QueryValue::Null, b);
+        let equal = equal.unwrap();
+        assert_eq!(
+            rows[0].values,
+            vec![
+                b(equal),
+                b(!equal),
+                ordered.clone(),
+                ordered.clone(),
+                ordered.clone(),
+                ordered
+            ],
+            "{query}"
+        );
+    }
+}
+
+/// `=~` in a projection and a WHERE, and a prefix `-`/`+` on any numeric
+/// expression, both refused before. Expected values are Neo4j 5.26's.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn regex_and_unary_minus_on_expressions_work_like_neo4j() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/regex-unary", object_store).await;
+    let cell = "reddit-home";
+    let b = |v: bool| QueryValue::Property(VertexPropertyValue::Bool(v));
+    let one = |q: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "q"), q)
+                .await
+                .map(|result| {
+                    result
+                        .rows
+                        .into_iter()
+                        .map(|row| row.values)
+                        .collect::<Vec<_>>()
+                })
+        }
+    };
+    for (query, expected) in [
+        ("RETURN 'abc' =~ 'a.c' AS v", b(true)),
+        ("RETURN 'abc' =~ 'a' AS v", b(false)),
+        ("RETURN 'ABC' =~ '(?i)abc' AS v", b(true)),
+        ("RETURN 'ab' =~ 'a' + 'b' AS v", b(true)),
+        ("RETURN null =~ 'a' AS v", QueryValue::Null),
+        (
+            "RETURN -(2 ^ 2) AS v",
+            QueryValue::Property(VertexPropertyValue::Float(QueryFloat(-4.0))),
+        ),
+        (
+            "WITH 2 AS x RETURN -x AS v",
+            QueryValue::Property(VertexPropertyValue::SignedInteger(-2)),
+        ),
+        (
+            "WITH 0.0 AS x RETURN -x AS v",
+            QueryValue::Property(VertexPropertyValue::Float(QueryFloat(-0.0))),
+        ),
+        (
+            "WITH -3 AS x RETURN +x AS v",
+            QueryValue::Property(VertexPropertyValue::SignedInteger(-3)),
+        ),
+        ("RETURN - null AS v", QueryValue::Null),
+    ] {
+        let rows = one(query)
+            .await
+            .unwrap_or_else(|err| panic!("{query}: {err}"));
+        // Bare booleans and properties are the same value to a client.
+        let got = match rows[0][0].clone() {
+            QueryValue::Bool(v) => b(v),
+            QueryValue::Float(v) => QueryValue::Property(VertexPropertyValue::Float(v)),
+            other => other,
+        };
+        assert_eq!(got, expected, "{query}");
+    }
+    for query in [
+        "RETURN -'a' AS v",
+        "RETURN -duration('P1D') AS v",
+        "WITH 'a' AS x RETURN +x AS v",
+        "RETURN 'a' =~ '[' AS v",
+        "WITH 1 AS x RETURN x =~ '1' AS v",
+    ] {
+        assert!(one(query).await.is_err(), "{query} should be refused");
+    }
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "setup"),
+            "CREATE (:P {id: 1, name: 'Alice'}), (:P {id: 2, name: 'alfred'}), (:P {id: 3, name: 'Bob'})",
+        )
+        .await
+        .unwrap();
+    let rows = one("MATCH (p:P) WHERE p.name =~ '(?i)al.*' RETURN p.id ORDER BY p.id")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![QueryValue::VertexId(1)], vec![QueryValue::VertexId(2)]]
+    );
+    let rows = one("MATCH (p:P) WHERE NOT p.name =~ 'A.*' RETURN p.id ORDER BY p.id")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![QueryValue::VertexId(2)], vec![QueryValue::VertexId(3)]]
+    );
+}
+
+/// Map parameters (`CREATE (n $props)`, a relationship's `$props`,
+/// `SET n += $props`) and a `SET` after `MATCH … CREATE` write what Neo4j 5.26
+/// writes for the same statements; the forms it would evaluate differently
+/// are refused and write nothing.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn map_parameters_and_set_after_create_write_what_neo4j_writes() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/map-parameters", object_store).await;
+    let cell = "reddit-home";
+    let map = |entries: &[(&str, VertexPropertyValue)]| {
+        QueryParameterValue::Map(
+            entries
+                .iter()
+                .map(|(key, value)| (key.to_string(), QueryParameterValue::Scalar(value.clone())))
+                .collect(),
+        )
+    };
+    let text = |value: &str| VertexPropertyValue::String(value.to_string());
+    let write = |key: &'static str,
+                 query: &'static str,
+                 params: Vec<(&'static str, QueryParameterValue)>| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(
+                    QueryContext::new(cell, key).with_composite_parameters(
+                        params
+                            .into_iter()
+                            .map(|(name, value)| (name.to_string(), value)),
+                    ),
+                    query,
+                )
+                .await
+        }
+    };
+    write(
+        "w1",
+        "CREATE (n:P $props)",
+        vec![(
+            "props",
+            map(&[
+                ("id", VertexPropertyValue::SignedInteger(5)),
+                ("name", text("x")),
+            ]),
+        )],
+    )
+    .await
+    .unwrap();
+    write(
+        "w2",
+        "MERGE (n:P {id: 5}) SET n += $props",
+        vec![(
+            "props",
+            map(&[
+                ("name", text("x2")),
+                ("extra", VertexPropertyValue::Bool(true)),
+            ]),
+        )],
+    )
+    .await
+    .unwrap();
+    write(
+        "w3",
+        "MATCH (a {id: 5}) CREATE (a)-[:T $r]->(b:B $pb)",
+        vec![
+            ("r", map(&[("w", VertexPropertyValue::SignedInteger(9))])),
+            ("pb", map(&[("v", VertexPropertyValue::SignedInteger(1))])),
+        ],
+    )
+    .await
+    .unwrap();
+    write(
+        "w4",
+        "MATCH (p {id: 5}) CREATE (p)-[:KNOWS]->(q {id: 30}) SET q:Person, q.email = 'u@x'",
+        vec![],
+    )
+    .await
+    .unwrap();
+    // A SET reading the node just created reads its new values (round 27).
+    write(
+        "w5a",
+        "MATCH (p {id: 5}) CREATE (p)-[:K]->(q:Z {v: 1}) SET q.w = q.v + 1",
+        vec![],
+    )
+    .await
+    .unwrap();
+    let refused = "MATCH (p {id: 5}) CREATE (p)-[:K]->(q:Z) SET p.touched = true";
+    assert!(write("w5b", refused, vec![]).await.is_err(), "{refused}");
+    assert!(write(
+        "w6",
+        "MATCH (n {id: 5}) SET n += $p",
+        vec![("p", QueryParameterValue::List(vec![]))]
+    )
+    .await
+    .is_err());
+
+    let rows = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "q"), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>()
+        }
+    };
+    let string = |value: &str| QueryValue::Property(VertexPropertyValue::String(value.to_string()));
+    assert_eq!(
+        rows("MATCH (n:P) RETURN n.name, n.extra").await,
+        vec![vec![
+            string("x2"),
+            QueryValue::Property(VertexPropertyValue::Bool(true))
+        ]]
+    );
+    assert_eq!(
+        rows("MATCH (a {id: 5})-[r:T]->(b:B) RETURN r.w, b.v")
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(
+        rows("MATCH (p {id: 5})-[:KNOWS]->(q:Person) RETURN q.email").await,
+        vec![vec![string("u@x")]]
+    );
+    assert_eq!(
+        rows("MATCH (z:Z) RETURN z.v, z.w").await,
+        vec![vec![
+            QueryValue::Property(VertexPropertyValue::Integer(1)),
+            QueryValue::Property(VertexPropertyValue::Integer(2))
+        ]],
+        "one Z, from the accepted statement; the refused one wrote none"
+    );
+    assert_eq!(
+        rows("MATCH (p {id: 5}) WHERE p.touched IS NOT NULL RETURN p")
+            .await
+            .len(),
+        0
+    );
+}
+
+/// Neo4j's compile-time checks refuse what it refuses even with no row to
+/// reach them, while the forms that bind their own variables still run; a
+/// large integer `id` is a property, not the automatic vertex it would name;
+/// `null` property values and parameters leave a written property unset and
+/// cannot be merged on; `MATCH … MERGE … ON CREATE / ON MATCH` sets per row.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn compile_time_checks_ids_nulls_and_merge_actions_answer_as_neo4j_does() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/semantic-checks", object_store).await;
+    let cell = "reddit-home";
+    let null = |name: &str| vec![(name.to_string(), QueryParameterValue::Null)];
+    let write =
+        |key: &'static str, query: &'static str, params: Vec<(String, QueryParameterValue)>| {
+            let shard = &shard;
+            async move {
+                shard
+                    .execute_cypher(
+                        QueryContext::new(cell, key).with_composite_parameters(params),
+                        query,
+                    )
+                    .await
+            }
+        };
+    let rows = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "q"), query)
+                .await
+                .map(|output| {
+                    output
+                        .rows
+                        .into_iter()
+                        .map(|row| row.values)
+                        .collect::<Vec<_>>()
+                })
+        }
+    };
+    for refused in [
+        "MATCH () RETURN foo",
+        "RETURN 1 AS a, 2 AS a",
+        "MATCH (n) WHERE (n)-[r]->() RETURN n",
+        "MATCH (n) WHERE n RETURN n",
+        "MATCH (n) RETURN type(n)",
+        "RETURN 1.34E999",
+        "RETURN '\\uH'",
+        "RETURN count(rand())",
+    ] {
+        assert!(rows(refused).await.is_err(), "{refused}");
+    }
+    for refused in [
+        "MATCH (a) SET a.name = missing",
+        "CREATE (n:Foo) CREATE (n {})-[:OWNS]->(:Dog)",
+    ] {
+        assert!(write("w0", refused, vec![]).await.is_err(), "{refused}");
+    }
+    assert!(write("w0", "MERGE (n $p)", null("p")).await.is_err());
+    assert!(write("w0", "MERGE (n:N {x: $p})", null("p")).await.is_err());
+
+    write(
+        "w1",
+        "CREATE (a:S {v: 1}) WITH a AS x CREATE (x)-[:T]->(:S {v: 2})",
+        vec![],
+    )
+    .await
+    .unwrap();
+    let int = |value: u64| QueryValue::Property(VertexPropertyValue::Integer(value));
+    assert_eq!(
+        rows(
+            "MATCH (a:S {v: 1}) WITH a AS x MATCH (x)-->(y) \
+             RETURN [i IN [1, 2] | i + y.v], size([w IN [5, 0] WHERE w > y.v]), \
+             size([(x)-->(z) | z])"
+        )
+        .await
+        .unwrap(),
+        vec![vec![
+            QueryValue::List(vec![int(3), int(4)]),
+            QueryValue::Count(1),
+            QueryValue::Count(1)
+        ]]
+    );
+
+    write("w2", "CREATE (:NoId {name: 'n'})", vec![])
+        .await
+        .unwrap();
+    assert!(rows("MATCH (n {id: 4611686018427387905}) RETURN n")
+        .await
+        .unwrap()
+        .is_empty());
+    write("w3", "CREATE (:Big {id: 4611686018427387905})", vec![])
+        .await
+        .unwrap();
+    assert_eq!(
+        rows("MATCH (n {id: 4611686018427387905}) RETURN labels(n)")
+            .await
+            .unwrap(),
+        vec![vec![QueryValue::List(vec![QueryValue::Property(
+            VertexPropertyValue::String("Big".to_string())
+        )])]]
+    );
+
+    write("w4", "CREATE (n:N {a: 1, b: null, c: $p})", null("p"))
+        .await
+        .unwrap();
+    assert_eq!(
+        rows("MATCH (n:N) RETURN keys(n)").await.unwrap(),
+        vec![vec![QueryValue::List(vec![QueryValue::Property(
+            VertexPropertyValue::String("a".to_string())
+        )])]]
+    );
+
+    write("w5", "CREATE (:A {k: 1}), (:A {k: 2}), (:B)", vec![])
+        .await
+        .unwrap();
+    write(
+        "w6",
+        "MATCH (a:A {k: 1}), (b:B) CREATE (a)-[:R]->(b)",
+        vec![],
+    )
+    .await
+    .unwrap();
+    write(
+        "w7",
+        "MATCH (a:A), (b:B) MERGE (a)-[r:R]->(b) ON CREATE SET r.s = 'new' ON MATCH SET r.s = 'old'",
+        vec![],
+    )
+    .await
+    .unwrap();
+    let text = |value: &str| QueryValue::Property(VertexPropertyValue::String(value.to_string()));
+    assert_eq!(
+        rows("MATCH (a:A)-[r:R]->(:B) RETURN a.k, r.s ORDER BY a.k")
+            .await
+            .unwrap(),
+        vec![vec![int(1), text("old")], vec![int(2), text("new")]]
+    );
+
+    // The second segment's writes attach to the node the first created.
+    assert_eq!(
+        rows("MATCH (:S {v: 1})-[:T]->(b) RETURN b.v")
+            .await
+            .unwrap(),
+        vec![vec![int(2)]]
+    );
+    write(
+        "w8",
+        "CREATE (a:Tr {n: 'a'})-[:K]->(b:Tr {n: 'b'})-[:K]->(c:Tr {n: 'c'}), (a)-[:K]->(c), \
+         (b)-[:K]->(:Tr {n: 'd'})",
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows(
+            "MATCH (a:Tr {n: 'a'})-[:K]->(b)-->(c) OPTIONAL MATCH (a)-[r:K]->(c) \
+             WITH c WHERE r IS NULL RETURN c.n"
+        )
+        .await
+        .unwrap(),
+        vec![vec![text("d")]]
+    );
+    write("w9", "CREATE (:X {a: 1, b: 2})", vec![])
+        .await
+        .unwrap();
+    write("w10", "MATCH (n:X) SET n = {c: 3}", vec![])
+        .await
+        .unwrap();
+    assert_eq!(
+        rows("MATCH (n:X) RETURN keys(n)").await.unwrap(),
+        vec![vec![QueryValue::List(vec![text("c")])]]
+    );
+    // Aggregates inside expressions and ORDER BY, over grouping keys.
+    write(
+        "w11",
+        "CREATE (:G {k: 1}), (:G {k: 1}), (:G {k: 2})",
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows("MATCH (g:G) RETURN g.k AS k, g.k * 100 + count(*) AS v ORDER BY g.k + count(*) DESC")
+            .await
+            .unwrap(),
+        vec![vec![int(1), int(102)], vec![int(2), int(201)]]
+    );
+    for refused in [
+        "MATCH (g:G) RETURN g.k AS k, min(g.k) AS m ORDER BY sum(g.k)",
+        "MATCH (g:G) RETURN [i IN [1] | i + count(*)] AS l",
+        "MATCH (g:G) RETURN [(g)-->(h) | count(h)] AS l",
+    ] {
+        assert!(rows(refused).await.is_err(), "{refused}");
+    }
+    assert_eq!(
+        rows("RETURN reduce(s = 0, x IN [1, 2, 3] | s + x) AS r")
+            .await
+            .unwrap(),
+        vec![vec![int(6)]]
+    );
+    // A deleted node's properties are an error to read; the node itself is empty.
+    write("w12", "CREATE (:Del {v: 1})", vec![]).await.unwrap();
+    assert!(matches!(
+        shard
+            .execute_cypher(
+                QueryContext::new(cell, "w13"),
+                "MATCH (n:Del) DELETE n RETURN n.v"
+            )
+            .await,
+        Err(GraphError::DeletedEntityAccess { .. })
+    ));
+    let in_empty = rows("RETURN null IN [] AS r").await.unwrap();
+    assert!(
+        matches!(
+            in_empty.as_slice(),
+            [row] if matches!(
+                row.as_slice(),
+                [QueryValue::Bool(false) | QueryValue::Property(VertexPropertyValue::Bool(false))]
+            )
+        ),
+        "{in_empty:?}"
+    );
+}
+
+/// The first `shared_integer_ids` read after a shard opens is a range read
+/// (cold L0 SSTs opened concurrently), later ones point reads: on a reopened
+/// store both must find the mark where it is and miss it where it is not.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn the_first_mark_read_after_reopening_sees_what_a_point_read_sees() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let path = "graph/first-mark-read";
+    let shard = open_test_shard(path, Arc::clone(&object_store)).await;
+    for (index, write) in ["CREATE (:P {id: 1, v: 1})", "CREATE (:P {id: 1, v: 2})"]
+        .into_iter()
+        .enumerate()
+    {
+        shard
+            .execute_cypher(QueryContext::new("marked", format!("w{index}")), write)
+            .await
+            .unwrap();
+    }
+    shard
+        .execute_cypher(
+            QueryContext::new("plain", "w2"),
+            "CREATE (:P {id: 1, v: 3})",
+        )
+        .await
+        .unwrap();
+    shard.close().await.unwrap();
+
+    for (first, second) in [("marked", "plain"), ("plain", "marked")] {
+        let shard = open_test_shard(path, Arc::clone(&object_store)).await;
+        for cell in [first, second] {
+            assert_eq!(
+                shard.integer_ids_shared(cell).await.unwrap(),
+                cell == "marked",
+                "{cell}"
+            );
+            let count = shard
+                .execute_cypher_rows(
+                    QueryContext::new(cell, "q"),
+                    "MATCH (n {id: 1}) RETURN count(*) AS c",
+                )
+                .await
+                .unwrap()
+                .rows[0]
+                .values[0]
+                .clone();
+            let expected = if cell == "marked" { 2 } else { 1 };
+            assert!(
+                matches!(count, QueryValue::Count(c) if c == expected),
+                "{cell}: {count:?}"
+            );
+        }
+        shard.close().await.unwrap();
+    }
+}
+
+/// `id` is a property, as in Neo4j: CREATE always makes a node, MERGE of a
+/// relationship matches its whole pattern (else creates it, nodes and all),
+/// and every lookup — a pattern, a WHERE, a join after WITH, a text `id` —
+/// finds every node with the value. An integer `id` is stored as the vertex
+/// it names while no other node holds it; the second node with it stores it.
+/// Expected values are Neo4j 5.26's for the same statements.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn id_is_a_property_shared_by_any_number_of_nodes() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/id-is-a-property", object_store).await;
+    let cell = "reddit-home";
+    for (index, write) in [
+        "CREATE (:P {id: 1, v: 1})",
+        "CREATE (:P {id: 1, v: 2})",
+        "CREATE (:A {id: 1}), (:A {id: 2}), (:B {id: 2}), (:B {id: 3})",
+        "MERGE (a {id: 10})-[:T]->(b {id: 20})",
+        "MERGE (a {id: 10})-[:T]->(b {id: 20})",
+        "MERGE (a {id: 10})-[:T]->(c {id: 30})",
+        "MERGE (a {id: 40}) MERGE (b {id: 50}) MERGE (a)-[:U]->(b)",
+        "MERGE (a {id: 40}) MERGE (c {id: 60}) MERGE (a)-[:U]->(c)",
+        "CREATE (:L {id: 'a'}), (:L {id: 'b'})",
+        "MERGE (n {id: 70})",
+        "MATCH (n {id: 70}) DETACH DELETE n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        shard
+            .execute_cypher(QueryContext::new(cell, format!("write-{index}")), write)
+            .await
+            .unwrap_or_else(|err| panic!("{write}: {err}"));
+    }
+    // Rows as plain values: an identity id and a stored one are both the
+    // integer a client sees.
+    let rows = |q: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "q"), q)
+                .await
+                .unwrap_or_else(|err| panic!("{q}: {err}"))
+                .rows
+                .into_iter()
+                .map(|row| {
+                    row.values
+                        .into_iter()
+                        .map(|value| match value {
+                            QueryValue::VertexId(id) | QueryValue::Count(id) => id.to_string(),
+                            QueryValue::Property(VertexPropertyValue::Integer(v)) => v.to_string(),
+                            QueryValue::Property(VertexPropertyValue::String(v)) => v,
+                            QueryValue::Null => "null".to_string(),
+                            other => format!("{other:?}"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    for (query, expected) in [
+        (
+            "MATCH (n {id: 1}) RETURN n.v ORDER BY n.v",
+            vec!["1", "2", "null"],
+        ),
+        ("MATCH (n) WHERE n.id = 1 RETURN count(*)", vec!["3"]),
+        (
+            "MATCH (a:A), (b:B) WHERE a.id = b.id RETURN a.id, b.id",
+            vec!["2,2"],
+        ),
+        (
+            "MATCH (a:A), (b:B) WITH a, b WHERE a.id = b.id RETURN a.id, b.id",
+            vec!["2,2"],
+        ),
+        ("MATCH (n {id: 10}) RETURN count(*)", vec!["2"]),
+        (
+            "MATCH ({id: 10})-[:T]->(x) RETURN x.id ORDER BY x.id",
+            vec!["20", "30"],
+        ),
+        ("MATCH ()-[r:T]->() RETURN count(r)", vec!["2"]),
+        ("MATCH (n {id: 40}) RETURN count(*)", vec!["1"]),
+        (
+            "MATCH ({id: 40})-[:U]->(x) RETURN x.id ORDER BY x.id",
+            vec!["50", "60"],
+        ),
+        ("MATCH (n:L {id: 'a'}) RETURN count(*)", vec!["1"]),
+        (
+            "UNWIND ['a', 'b'] AS x MATCH (n:L {id: x}) RETURN x ORDER BY x",
+            vec!["a", "b"],
+        ),
+        (
+            "MATCH (n) WHERE n.id IN ['a', 1] RETURN count(*)",
+            vec!["4"],
+        ),
+        ("MATCH (n {id: 70}) RETURN count(*)", vec!["0"]),
+    ] {
+        assert_eq!(rows(query).await, expected, "{query}");
+    }
+    // A MERGE that matches several nodes gives a row for each.
+    let merged = shard
+        .execute_cypher(
+            QueryContext::new(cell, "merge-many"),
+            "MERGE (n:P {id: 1}) RETURN n.v ORDER BY n.v",
+        )
+        .await
+        .unwrap();
+    let QueryOutput::Rows(merged) = merged else {
+        panic!("{merged:?}");
+    };
+    assert_eq!(
+        merged.rows,
+        [1, 2]
+            .map(|v| QueryRow::new(vec![QueryValue::Property(VertexPropertyValue::Integer(v))]))
+            .to_vec()
+    );
+}
+
+/// A marker key is read once per query (`marker_present_in_query`): a 5-id
+/// lookup read the drop markers three times and the integer-id mark five.
+/// Outside a query, or in the next one, it is read again.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn marker_keys_are_read_once_per_query() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/query-markers",
+        object_store,
+        GraphOpenOptions::default(),
+    )
+    .await
+    .unwrap();
+    let key = "cell/reddit-home/meta/test-marker";
+    let write_marker = || async {
+        let mut batch = WriteBatch::new();
+        batch.put(key.as_bytes(), b"1");
+        shard.write_strict_for_test(batch).await.unwrap();
+    };
+    let within_one_query = crate::shard::with_query_memory(async {
+        let before = shard.marker_present_in_query(key).await.unwrap();
+        write_marker().await;
+        let after = shard.marker_present_in_query(key).await.unwrap();
+        (before, after)
+    })
+    .await;
+    assert_eq!(within_one_query, (false, false));
+    assert!(shard.marker_present_in_query(key).await.unwrap());
+    let next_query = crate::shard::with_query_memory(shard.marker_present_in_query(key)).await;
+    assert!(next_query.unwrap());
+}
+
+/// An expansion into a few destinations whose in-edges come from a hub: each
+/// source's one edge into them is read, not its whole out-list (a full
+/// read-back of ERB spent 61 of 165 minutes on the 6 % of entities next to
+/// 100k–285k-edge hubs). The candidate limit sits between one source's edges
+/// into the destinations and the hub's out-list, so reading it whole is refused.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn expanding_into_destinations_reads_only_their_edges_from_a_hub() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/hub-pairs",
+        object_store,
+        GraphOpenOptions {
+            limits: GraphLimits {
+                max_query_index_candidates: 500,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "entities"),
+            "UNWIND range(1, 2100) AS i CREATE (:Entity {id: i})",
+        )
+        .await
+        .unwrap();
+    // Hub 1 -> 3..2002 (2,000 records); 2003..2011 -> each of 3..12 too.
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "hub"),
+            "UNWIND range(3, 2002) AS i MATCH (a:Entity {id: 1}), (b:Entity {id: i}) \
+             CREATE (a)-[:REL {p: i}]->(b)",
+        )
+        .await
+        .unwrap();
+    let others: Vec<String> = (2003..=2011)
+        .flat_map(|src| (3..=12).map(move |dst| format!("{{a: {src}, b: {dst}}}")))
+        .collect();
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "others"),
+            &format!(
+                "UNWIND [{}] AS row MATCH (a:Entity {{id: row.a}}), (b:Entity {{id: row.b}}) \
+                 CREATE (a)-[:REL {{p: row.a * 100 + row.b}}]->(b)",
+                others.join(", ")
+            ),
+        )
+        .await
+        .unwrap();
+    let result = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "into"),
+            "MATCH (d:Entity)<-[r:REL]-(x) WHERE d.id IN [3, 4, 5, 6, 7, 8, 9, 10, 11, 12] \
+             RETURN d.id, x.id, r.p ORDER BY d.id, x.id",
+        )
+        .await
+        .unwrap();
+    let int = |v: u64| QueryValue::Property(VertexPropertyValue::Integer(v));
+    let expected: Vec<Vec<QueryValue>> = (3..=12u64)
+        .flat_map(|dst| {
+            std::iter::once(vec![
+                QueryValue::VertexId(dst),
+                QueryValue::VertexId(1),
+                int(dst),
+            ])
+            .chain((2003..=2011u64).map(move |src| {
+                vec![
+                    QueryValue::VertexId(dst),
+                    QueryValue::VertexId(src),
+                    int(src * 100 + dst),
+                ]
+            }))
+        })
+        .collect();
+    let got: Vec<Vec<QueryValue>> = result.rows.into_iter().map(|row| row.values).collect();
+    assert_eq!(got, expected);
+}
+
+/// A relationship created onto an edge a segment already holds adds no second
+/// structural edge: the import probes the type for segments once, and only a
+/// type without any skips the per-source segment lookups.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn relationship_import_onto_segment_edges_keeps_one_structural_edge() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/import-onto-segments",
+        object_store,
+        GraphOpenOptions {
+            index_policy: GraphIndexPolicy::OutboundOnly,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "people"),
+            "UNWIND range(1, 4) AS i CREATE (:P {id: i})",
+        )
+        .await
+        .unwrap();
+    shard
+        .bulk_append_out_adjacency_segment_trusted(cell, "T", 1, [2, 3], "segment")
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "rels"),
+            "UNWIND [{a: 1, b: 2}, {a: 1, b: 4}] AS row \
+             MATCH (a:P {id: row.a}), (b:P {id: row.b}) CREATE (a)-[:T {w: 1}]->(b)",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        shard.out_neighbors(cell, "T", 1).await.unwrap(),
+        vec![2, 3, 4]
+    );
+    assert_eq!(shard.out_degree(cell, "T", 1).await.unwrap(), 3);
+}
+
+/// New relationship ids skip ids a caller assigned: allocation scans the
+/// candidate range for taken ids instead of reading each one.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn created_relationships_skip_ids_a_caller_assigned() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/relationship-id-skip", object_store).await;
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "people"),
+            "UNWIND range(1, 12) AS i CREATE (:P {id: i})",
+        )
+        .await
+        .unwrap();
+    let assigned = |id: u64| RelationshipMutation {
+        cell_id: cell.to_string(),
+        edge_type: "T".to_string(),
+        src: 1,
+        dst: 2,
+        relationship_id: id,
+        metadata: EdgeMetadata::default().with_property("tag", VertexPropertyValue::Integer(id)),
+    };
+    shard
+        .import_relationships_batch(cell, "T", [assigned(3), assigned(5)], "assigned")
+        .await
+        .unwrap();
+    // An id taken above the counter (5): the next candidates must step over it.
+    let mut batch = WriteBatch::new();
+    batch.put(keys::relationship_id(cell, 7).as_bytes(), b"taken");
+    shard.write_strict_for_test(batch).await.unwrap();
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "created"),
+            "UNWIND range(3, 12) AS i MATCH (a:P {id: 1}), (b:P {id: i}) CREATE (a)-[:T]->(b)",
+        )
+        .await
+        .unwrap();
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "ids"),
+            "MATCH ()-[r:T]->() RETURN id(r) AS id ORDER BY id",
+        )
+        .await
+        .unwrap();
+    let ids: Vec<String> = rows
+        .rows
+        .iter()
+        .map(|row| format!("{:?}", row.values[0]))
+        .collect();
+    let unique: BTreeSet<&String> = ids.iter().collect();
+    assert_eq!(ids.len(), 12, "{ids:?}");
+    assert_eq!(unique.len(), 12, "duplicate relationship ids: {ids:?}");
+    let integer = |id: u64| {
+        format!(
+            "{:?}",
+            QueryValue::Property(VertexPropertyValue::Integer(id))
+        )
+    };
+    let expected: Vec<String> = [3, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        .map(integer)
+        .to_vec();
+    assert_eq!(ids, expected);
+}
+
+/// Fewer in-edges than a batch: the unbatched expansion into destinations
+/// read each source's whole out-list too, so an in-edge from a hub cost the
+/// hub's every record (the tail of the ERB read-back: 80 % of the node's time
+/// in per-edge record reads). Each row reads only its own pair.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn few_in_edges_from_a_hub_read_only_their_pairs() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/hub-pairs-unbatched",
+        object_store,
+        GraphOpenOptions {
+            limits: GraphLimits {
+                max_query_index_candidates: 500,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "entities"),
+            "UNWIND range(1, 2100) AS i CREATE (:Entity {id: i})",
+        )
+        .await
+        .unwrap();
+    // Hub 1 -> 3..2002 (2,000 records); 2003 and 2004 -> each of 3..7 too.
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "hub"),
+            "UNWIND range(3, 2002) AS i MATCH (a:Entity {id: 1}), (b:Entity {id: i}) \
+             CREATE (a)-[:REL {p: i}]->(b)",
+        )
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "others"),
+            "UNWIND [{a: 2003, b: 3}, {a: 2003, b: 4}, {a: 2003, b: 5}, {a: 2003, b: 6}, \
+             {a: 2003, b: 7}, {a: 2004, b: 3}, {a: 2004, b: 4}, {a: 2004, b: 5}, {a: 2004, b: 6}, \
+             {a: 2004, b: 7}] AS row MATCH (a:Entity {id: row.a}), (b:Entity {id: row.b}) \
+             CREATE (a)-[:REL {p: row.a * 100 + row.b}]->(b)",
+        )
+        .await
+        .unwrap();
+    let result = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "into"),
+            "MATCH (d:Entity)<-[r:REL]-(x) WHERE d.id IN [3, 4, 5, 6, 7] \
+             RETURN d.id, x.id, r.p ORDER BY d.id, x.id",
+        )
+        .await
+        .unwrap();
+    let int = |v: u64| QueryValue::Property(VertexPropertyValue::Integer(v));
+    let expected: Vec<Vec<QueryValue>> = (3..=7u64)
+        .flat_map(|dst| {
+            [(1, dst), (2003, 2003 * 100 + dst), (2004, 2004 * 100 + dst)]
+                .into_iter()
+                .map(move |(src, p)| {
+                    vec![QueryValue::VertexId(dst), QueryValue::VertexId(src), int(p)]
+                })
+        })
+        .collect();
+    let got: Vec<Vec<QueryValue>> = result.rows.into_iter().map(|row| row.values).collect();
+    assert_eq!(got, expected);
+}
+
+/// Variable-length trails read each level's relationships together instead
+/// of a fresh storage scan per edge, with the same rows: parallel
+/// relationships, a self-loop, a cycle back to the start, and a structural
+/// edge with no relationship record (its row has no properties). Run four
+/// times, so the later runs walk a compiled topology and keep the per-edge
+/// existence check.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn trail_levels_read_their_relationships_together() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/trail-levels", object_store).await;
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "entities"),
+            "UNWIND range(1, 5) AS i CREATE (:Entity {id: i})",
+        )
+        .await
+        .unwrap();
+    // 1->2 twice (cid 1, 3), 1->3 (2), 2->4 (4), 2->2 self-loop (5), 3->4 (6), 3->1 (7).
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "rels"),
+            "UNWIND [{a: 1, b: 2, c: 1}, {a: 1, b: 3, c: 2}, {a: 1, b: 2, c: 3}, {a: 2, b: 4, c: 4}, \
+             {a: 2, b: 2, c: 5}, {a: 3, b: 4, c: 6}, {a: 3, b: 1, c: 7}] AS row \
+             MATCH (a:Entity {id: row.a}), (b:Entity {id: row.b}) CREATE (a)-[:REL {cid: row.c}]->(b)",
+        )
+        .await
+        .unwrap();
+    // 4->5 as a structural edge only: no relationship record, no properties.
+    shard
+        .write_edge(typed_mutation(cell, "REL", 4, 5, "structural-only"))
+        .await
+        .unwrap();
+    let rows_of = |result: QueryResultSet| -> Vec<String> {
+        result
+            .rows
+            .iter()
+            .map(|row| format!("{:?}", row.values))
+            .collect()
+    };
+    let int = |v: u64| QueryValue::Property(VertexPropertyValue::Integer(v));
+    let cids = |c: &[Option<u64>]| {
+        QueryValue::List(c.iter().map(|c| c.map_or(QueryValue::Null, int)).collect())
+    };
+    let expected = |rows: &[(u64, &[Option<u64>])]| -> Vec<String> {
+        rows.iter()
+            .map(|(x, c)| format!("{:?}", vec![QueryValue::VertexId(*x), cids(c)]))
+            .collect()
+    };
+    for run in 0..4 {
+        let out = shard
+            .execute_cypher_rows(
+                QueryContext::new(cell, format!("out-{run}")),
+                "MATCH (s:Entity {id: 1})-[rs:REL*1..2]->(x) \
+                 RETURN x.id, [r IN rs | r.cid] AS cids ORDER BY x.id, cids",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows_of(out),
+            expected(&[
+                (1, &[Some(2), Some(7)]),
+                (2, &[Some(1)]),
+                (2, &[Some(1), Some(5)]),
+                (2, &[Some(3)]),
+                (2, &[Some(3), Some(5)]),
+                (3, &[Some(2)]),
+                (4, &[Some(1), Some(4)]),
+                (4, &[Some(2), Some(6)]),
+                (4, &[Some(3), Some(4)]),
+            ]),
+            "outgoing, run {run}"
+        );
+        let incoming = shard
+            .execute_cypher_rows(
+                QueryContext::new(cell, format!("in-{run}")),
+                "MATCH (s:Entity {id: 4})<-[rs:REL*1..2]-(x) \
+                 RETURN x.id, [r IN rs | r.cid] AS cids ORDER BY x.id, cids",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows_of(incoming),
+            expected(&[
+                (1, &[Some(4), Some(1)]),
+                (1, &[Some(4), Some(3)]),
+                (1, &[Some(6), Some(2)]),
+                (2, &[Some(4)]),
+                (2, &[Some(4), Some(5)]),
+                (3, &[Some(6)]),
+            ]),
+            "incoming, run {run}"
+        );
+        let structural = shard
+            .execute_cypher_rows(
+                QueryContext::new(cell, format!("structural-{run}")),
+                "MATCH (s:Entity {id: 2})-[rs:REL*2..2]->(x) \
+                 RETURN x.id, [r IN rs | r.cid] AS cids ORDER BY x.id, cids",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows_of(structural),
+            // The self-loop is used once per trail: no [5, 5].
+            expected(&[(4, &[Some(5), Some(4)]), (5, &[Some(4), None])]),
+            "structural edge, run {run}"
+        );
+    }
+    // Levels of a few edges read them one at a time; a wider one reads its
+    // level together. 100 -> 101..106 (cid i), each -> 300 (cid 1000 + i).
+    let star: Vec<String> = (101..=106u64)
+        .flat_map(|i| {
+            [
+                format!("{{a: 100, b: {i}, c: {i}}}"),
+                format!("{{a: {i}, b: 300, c: {}}}", 1000 + i),
+            ]
+        })
+        .collect();
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "star-nodes"),
+            "UNWIND [100, 101, 102, 103, 104, 105, 106, 300] AS i CREATE (:Entity {id: i})",
+        )
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "star"),
+            &format!(
+                "UNWIND [{}] AS row MATCH (a:Entity {{id: row.a}}), (b:Entity {{id: row.b}}) \
+                 CREATE (a)-[:REL {{cid: row.c}}]->(b)",
+                star.join(", ")
+            ),
+        )
+        .await
+        .unwrap();
+    let wide: Vec<(u64, Vec<Option<u64>>)> = (101..=106u64)
+        .map(|i| (i, vec![Some(i)]))
+        .chain((101..=106u64).map(|i| (300, vec![Some(i), Some(1000 + i)])))
+        .collect();
+    let wide: Vec<String> = wide
+        .iter()
+        .map(|(x, c)| format!("{:?}", vec![QueryValue::VertexId(*x), cids(c)]))
+        .collect();
+    let before = shard
+        .operation_metrics
+        .query_batched_expansions
+        .load(Ordering::Relaxed);
+    for run in 0..4 {
+        let star = shard
+            .execute_cypher_rows(
+                QueryContext::new(cell, format!("star-{run}")),
+                "MATCH (s:Entity {id: 100})-[rs:REL*1..2]->(x) \
+                 RETURN x.id, [r IN rs | r.cid] AS cids ORDER BY x.id, cids",
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows_of(star), wide, "wide levels, run {run}");
+    }
+    assert!(
+        shard
+            .operation_metrics
+            .query_batched_expansions
+            .load(Ordering::Relaxed)
+            > before
+    );
+}
+
+/// `ORDER BY e, x, … LIMIT k` over `(c {id})-[:MENTIONS]->(e)-[r]-(x)` reads
+/// `(e, x)` groups in order and stops once k rows are in; every LIMIT and
+/// SKIP must return exactly the full query's rows (the same query without a
+/// LIMIT takes the general path). Covered: an entity mentioned twice, a
+/// self-loop, parallel relationships both ways, a filter rejecting half of a
+/// 151-relationship entity spread over several seed chunks, an entity with
+/// none, and each direction.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn ordered_pair_top_k_returns_the_full_querys_first_rows() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/ordered-pair-top-k", object_store).await;
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "nodes"),
+            "UNWIND range(1, 300) AS i CREATE (:Entity {id: i})",
+        )
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "chunk"),
+            "CREATE (:Chunk {id: 1000})",
+        )
+        .await
+        .unwrap();
+    // Chunk 1000 mentions 1..6, and 2 twice.
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "mentions"),
+            "UNWIND [1, 2, 2, 3, 4, 5, 6] AS e MATCH (c:Chunk {id: 1000}), (n:Entity {id: e}) \
+             CREATE (c)-[:MENTIONS]->(n)",
+        )
+        .await
+        .unwrap();
+    let mut rels: Vec<String> = (100..=250u64)
+        .map(|x| format!("{{a: 1, b: {x}, c: {x}, t: {}}}", x % 100))
+        .collect();
+    // 1 -> 100..250 (t = x % 100); a self-loop on 3; 2 -> 5 twice and 5 -> 2;
+    // 4 <- 7 and 4 -> 7; 6 has none.
+    rels.extend(
+        [
+            "{a: 3, b: 3, c: 1, t: 1}",
+            "{a: 2, b: 5, c: 2, t: 2}",
+            "{a: 2, b: 5, c: 3, t: 3}",
+            "{a: 5, b: 2, c: 4, t: 4}",
+            "{a: 7, b: 4, c: 5, t: 5}",
+            "{a: 4, b: 7, c: 6, t: 6}",
+        ]
+        .map(String::from),
+    );
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "rels"),
+            &format!(
+                "UNWIND [{}] AS row MATCH (a:Entity {{id: row.a}}), (b:Entity {{id: row.b}}) \
+                 CREATE (a)-[:REL {{cid: row.c, t_commit: row.t, type: 'T' + toString(row.c % 3)}}]->(b)",
+                rels.join(", ")
+            ),
+        )
+        .await
+        .unwrap();
+    let count = |q: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "count"), q)
+                .await
+                .unwrap()
+                .rows[0]
+                .values[0]
+                .clone()
+        }
+    };
+    assert_eq!(
+        count("MATCH (:Chunk)-[m:MENTIONS]->() RETURN count(m)").await,
+        QueryValue::Count(7)
+    );
+    assert_eq!(
+        count("MATCH ()-[r:REL]->() RETURN count(r)").await,
+        QueryValue::Count(157)
+    );
+    // `cid DESC` puts a pair group's rows in the opposite order to the one
+    // they are produced in, so a cut inside a group would show.
+    let pair_queries = [
+        ("-[r:REL]-", "cid, type"),
+        ("-[r:REL]-", "cid DESC, type"),
+        ("-[r:REL]->", "cid, type"),
+        ("<-[r:REL]-", "cid DESC, type"),
+    ]
+    .map(|(arrow, order)| {
+        format!(
+            "MATCH (c:Chunk {{id: 1000}})-[:MENTIONS]->(e){arrow}(x) WHERE r.t_commit <= 50 \
+             RETURN e.id AS e, r.type AS type, x.id AS x, r.cid AS cid ORDER BY e, x, {order}"
+        )
+    });
+    // Six prefix tuples per `e` (every mentioned `m`), matched as one group
+    // per `(e, x)`: `m DESC` sorts the last-matched tuple's rows first.
+    let multi_tuple = "MATCH (c:Chunk {id: 1000})-[:MENTIONS]->(e)-[r:REL]-(x), \
+                       (c)-[:MENTIONS]->(m) WHERE r.t_commit <= 50 \
+                       RETURN e.id AS e, r.type AS type, x.id AS x, m.id AS m, r.cid AS cid \
+                       ORDER BY e, x, m DESC, cid, type"
+        .to_string();
+    for query in pair_queries.into_iter().chain([multi_tuple]) {
+        let (arrow, order) = (&query, "");
+        let full_rows = shard
+            .execute_cypher_rows(QueryContext::new(cell, "full"), &query)
+            .await
+            .unwrap()
+            .rows;
+        let full: Vec<String> = full_rows
+            .iter()
+            .map(|row| format!("{:?}", row.values))
+            .collect();
+        assert!(!full.is_empty(), "{arrow} {order}");
+        // Limits that cut inside a pair group (adjacent rows with the same
+        // `e` and `x`), where stopping early would keep the wrong rows.
+        let inside_groups: Vec<(usize, usize)> = (1..full_rows.len())
+            .filter(|&i| {
+                let (a, b) = (&full_rows[i - 1].values, &full_rows[i].values);
+                a[0] == b[0] && a[2] == b[2]
+            })
+            .map(|i| (0, i))
+            .collect();
+        assert!(
+            !inside_groups.is_empty(),
+            "{arrow} {order}: no multi-row pair group"
+        );
+        for (skip, limit) in [(0, 1), (0, 7), (0, 50), (0, 200), (3, 10), (0, 1000)]
+            .into_iter()
+            .chain(inside_groups)
+        {
+            let got: Vec<String> = shard
+                .execute_cypher_rows(
+                    QueryContext::new(cell, "top"),
+                    &format!("{query} SKIP {skip} LIMIT {limit}"),
+                )
+                .await
+                .unwrap()
+                .rows
+                .iter()
+                .map(|row| format!("{:?}", row.values))
+                .collect();
+            let end = (skip + limit).min(full.len());
+            assert_eq!(
+                got,
+                full[skip.min(end)..end],
+                "{arrow} SKIP {skip} LIMIT {limit}"
+            );
+        }
+    }
+}
+
+/// The ordered-pair top-k reads only the pairs it needs: with a candidate
+/// limit below one entity's 151 relationship records, the general path is
+/// refused while `LIMIT 7` is answered.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn ordered_pair_top_k_reads_only_the_pairs_it_returns() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/ordered-pair-reads",
+        object_store,
+        GraphOpenOptions {
+            limits: GraphLimits {
+                max_query_index_candidates: 100,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "nodes"),
+            "UNWIND range(1, 300) AS i CREATE (:Entity {id: i})",
+        )
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "chunk"),
+            "CREATE (:Chunk {id: 1000})",
+        )
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "mention"),
+            "MATCH (c:Chunk {id: 1000}), (n:Entity {id: 1}) CREATE (c)-[:MENTIONS]->(n)",
+        )
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "rels"),
+            "UNWIND range(100, 250) AS i MATCH (a:Entity {id: 1}), (b:Entity {id: i}) \
+             CREATE (a)-[:REL {cid: i, t_commit: 1, type: 'T'}]->(b)",
+        )
+        .await
+        .unwrap();
+    let query = "MATCH (c:Chunk {id: 1000})-[:MENTIONS]->(e)-[r:REL]-(x) WHERE r.t_commit <= 50 \
+                 RETURN e.id AS e, r.type AS type, x.id AS x, r.cid AS cid ORDER BY e, x, cid, type";
+    assert!(shard
+        .execute_cypher_rows(QueryContext::new(cell, "full"), query)
+        .await
+        .is_err());
+    let top = shard
+        .execute_cypher_rows(QueryContext::new(cell, "top"), &format!("{query} LIMIT 7"))
+        .await
+        .unwrap();
+    let xs: Vec<QueryValue> = top.rows.iter().map(|row| row.values[2].clone()).collect();
+    assert_eq!(
+        xs,
+        (100..107u64).map(QueryValue::VertexId).collect::<Vec<_>>()
+    );
+    // With the type compiled, the plan's degrees come from memory: still the
+    // ordered pairs, so still answered.
+    assert!(shard
+        .build_topology_on_read(cell, "REL")
+        .await
+        .unwrap()
+        .is_some());
+    let compiled = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "top-compiled"),
+            &format!("{query} LIMIT 7"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(compiled.rows, top.rows);
+}
+
+/// `WITH n, count(*) AS d RETURN … ORDER BY d DESC, n.id LIMIT 10` over more
+/// groups than the intermediate-row limit: the RETURN keeps ten of the WITH's
+/// rows, so only those are held (the scale test's "top degree" was refused).
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn ordered_return_after_an_aggregating_with_keeps_only_its_rows() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/return-top-after-with",
+        object_store,
+        GraphOpenOptions {
+            limits: GraphLimits {
+                max_query_intermediate_rows: 200,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let cell = "reddit-home";
+    for (from, to) in [(1, 150), (151, 301)] {
+        shard
+            .execute_cypher(
+                QueryContext::new(cell, format!("people-{from}")),
+                &format!("UNWIND range({from}, {to}) AS i CREATE (:Person {{id: i}})"),
+            )
+            .await
+            .unwrap();
+    }
+    // i knows i + 1; every third also knows i + 2: degree 2 for 3, 6, 9, ...
+    let knows: Vec<String> = (1..=300u64)
+        .flat_map(|i| {
+            let mut out = vec![format!("{{a: {i}, b: {}}}", i + 1)];
+            if i % 3 == 0 && i + 2 <= 301 {
+                out.push(format!("{{a: {i}, b: {}}}", i + 2));
+            }
+            out
+        })
+        .collect();
+    for (part, chunk) in knows.chunks(150).enumerate() {
+        shard
+            .execute_cypher(
+                QueryContext::new(cell, format!("knows-{part}")),
+                &format!(
+                    "UNWIND [{}] AS row MATCH (a:Person {{id: row.a}}), (b:Person {{id: row.b}}) \
+                     CREATE (a)-[:KNOWS]->(b)",
+                    chunk.join(", ")
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    let result = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "top-degree"),
+            "MATCH (n:Person)-[:KNOWS]->() WITH n, count(*) AS d \
+             RETURN n.id, d ORDER BY d DESC, n.id LIMIT 10",
+        )
+        .await
+        .unwrap();
+    let got: Vec<(QueryValue, QueryValue)> = result
+        .rows
+        .into_iter()
+        .map(|row| (row.values[0].clone(), row.values[1].clone()))
+        .collect();
+    let expected: Vec<(QueryValue, QueryValue)> = (1..=10u64)
+        .map(|k| (QueryValue::VertexId(3 * k), QueryValue::Count(2)))
+        .collect();
+    assert_eq!(got, expected);
+}
+
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn row_wise_with_stages_stream_into_an_aggregating_return() {
+    async fn shard_with(limits: GraphLimits) -> GraphShard {
+        let shard = GraphShard::open_standalone_writer_with_options(
+            "graph/row-wise-with-stream",
+            Arc::new(InMemory::new()),
+            GraphOpenOptions {
+                limits,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let cell = "reddit-home";
+        for (from, to) in [(1, 150), (151, 301)] {
+            shard
+                .execute_cypher(
+                    QueryContext::new(cell, format!("people-{from}")),
+                    &format!("UNWIND range({from}, {to}) AS i CREATE (:Person {{id: i}})"),
+                )
+                .await
+                .unwrap();
+        }
+        // i knows i + 1; every third also knows i + 2: in-degrees 0, 1 and 2.
+        let knows: Vec<String> = (1..=300u64)
+            .flat_map(|i| {
+                let mut out = vec![format!("{{a: {i}, b: {}}}", i + 1)];
+                if i % 3 == 0 && i + 2 <= 301 {
+                    out.push(format!("{{a: {i}, b: {}}}", i + 2));
+                }
+                out
+            })
+            .collect();
+        for (part, chunk) in knows.chunks(150).enumerate() {
+            shard
+                .execute_cypher(
+                    QueryContext::new(cell, format!("knows-{part}")),
+                    &format!(
+                        "UNWIND [{}] AS row MATCH (a:Person {{id: row.a}}), (b:Person {{id: row.b}}) \
+                         CREATE (a)-[:KNOWS]->(b)",
+                        chunk.join(", ")
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+        shard
+    }
+    let limited = shard_with(GraphLimits {
+        max_query_intermediate_rows: 200,
+        ..Default::default()
+    })
+    .await;
+    let oracle = shard_with(GraphLimits::default()).await;
+    for query in [
+        "MATCH (n:Person) WITH n, COUNT { (n)<-[:KNOWS]-() } AS d \
+         RETURN d, count(*) AS c ORDER BY d",
+        "MATCH (n:Person) WITH n, COUNT { (n)<-[:KNOWS]-() } AS d WHERE n.id % 5 <> 0 \
+         WITH d UNWIND [1, 2] AS k RETURN d, k, count(*) AS c ORDER BY d, k",
+    ] {
+        let rows = |result: QueryResultSet| -> Vec<Vec<QueryValue>> {
+            result.rows.into_iter().map(|row| row.values).collect()
+        };
+        let expected = rows(
+            oracle
+                .execute_cypher_rows(QueryContext::new("reddit-home", "oracle"), query)
+                .await
+                .unwrap(),
+        );
+        assert!(expected.len() >= 3, "{query}: {expected:?}");
+        let got = rows(
+            limited
+                .execute_cypher_rows(QueryContext::new("reddit-home", "streamed"), query)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(got, expected, "{query}");
+    }
+}
+
+/// `n.p IN []` holds for no row, so it seeks nothing: with a candidate
+/// limit below the label's size, a scan of every node would be refused.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn an_empty_in_list_matches_no_candidates() {
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/empty-in",
+        Arc::new(InMemory::new()),
+        GraphOpenOptions {
+            limits: GraphLimits {
+                max_query_index_candidates: 5,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "nodes"),
+            "UNWIND range(1, 40) AS i CREATE (:Entity {id: i, name: 'n' + toString(i)})<-[:MENTIONS]-(:Chunk {t: i})",
+        )
+        .await
+        .unwrap();
+    for query in [
+        "MATCH (e:Entity) WHERE e.id IN [] RETURN count(*)",
+        "MATCH (e:Entity) WHERE e.name IN [] RETURN count(*)",
+        "MATCH (e:Entity)<-[:MENTIONS]-(c:Chunk) WHERE e.id IN [] AND c.t <= 100 \
+         RETURN c.t, count(DISTINCT e) ORDER BY c.t LIMIT 10",
+    ] {
+        let rows = shard
+            .execute_cypher_rows(QueryContext::new(cell, "empty"), query)
+            .await
+            .unwrap_or_else(|err| panic!("{query}: {err}"))
+            .rows;
+        let expected = if query.contains("count(*)") { 1 } else { 0 };
+        assert_eq!(rows.len(), expected, "{query}");
+        if expected == 1 {
+            assert_eq!(rows[0].values[0], QueryValue::Count(0), "{query}");
+        }
+    }
+}
+
+/// `COUNT { (n)<-[:T]-() }` read from degree counters matches counting the
+/// relationships: self-loops, deleted relationships and a detach-deleted
+/// node move the counters, isolated nodes count 0, and a type with parallel
+/// relationships (where a counter is not the row count) still agrees.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn count_subqueries_read_degrees_exactly() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/degree-count", object_store).await;
+    let cell = "reddit-home";
+    let run = |q: String| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(QueryContext::new(cell, "w"), &q)
+                .await
+                .unwrap_or_else(|err| panic!("{q}: {err}"));
+        }
+    };
+    run("UNWIND range(1, 30) AS i CREATE (:Person {id: i})".into()).await;
+    // i knows i * 2 and i * 3 when in range, every fifth knows itself;
+    // LIKES has a parallel pair (1 -> 2 twice).
+    run(
+        "UNWIND range(1, 30) AS i MATCH (a:Person {id: i}), (b:Person) \
+         WHERE b.id IN [i * 2, i * 3] OR (i % 5 = 0 AND b.id = i) CREATE (a)-[:KNOWS]->(b)"
+            .into(),
+    )
+    .await;
+    run(
+        "UNWIND [[1, 2], [1, 2], [2, 3], [3, 3]] AS p MATCH (a:Person {id: p[0]}), \
+         (b:Person {id: p[1]}) CREATE (a)-[:LIKES]->(b)"
+            .into(),
+    )
+    .await;
+    run("MATCH (:Person {id: 2})-[r:KNOWS]->(:Person {id: 4}) DELETE r".into()).await;
+    run("MATCH (n:Person {id: 6}) DETACH DELETE n".into()).await;
+    let rows = |q: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "r"), q)
+                .await
+                .unwrap_or_else(|err| panic!("{q}: {err}"))
+                .rows
+                .into_iter()
+                .map(|row| format!("{:?}", row.values))
+                .collect::<Vec<_>>()
+        }
+    };
+    for (fast, oracle) in [
+        (
+            "MATCH (n:Person) RETURN n.id, COUNT { (n)<-[:KNOWS]-() } ORDER BY n.id",
+            "MATCH (n:Person) OPTIONAL MATCH (n)<-[r:KNOWS]-() RETURN n.id, count(r) ORDER BY n.id",
+        ),
+        (
+            "MATCH (n:Person) RETURN n.id, COUNT { (n)-[:KNOWS]->() } ORDER BY n.id",
+            "MATCH (n:Person) OPTIONAL MATCH (n)-[r:KNOWS]->() RETURN n.id, count(r) ORDER BY n.id",
+        ),
+        (
+            "MATCH (n:Person) WITH n, COUNT { (n)<-[:KNOWS]-() } AS d RETURN d, count(*) ORDER BY d",
+            "MATCH (n:Person) OPTIONAL MATCH (n)<-[r:KNOWS]-() WITH n, count(r) AS d \
+             RETURN d, count(*) ORDER BY d",
+        ),
+        (
+            "MATCH (n:Person) RETURN n.id, COUNT { (n)-[:LIKES]->() } ORDER BY n.id",
+            "MATCH (n:Person) OPTIONAL MATCH (n)-[r:LIKES]->() RETURN n.id, count(r) ORDER BY n.id",
+        ),
+    ] {
+        let expected = rows(oracle).await;
+        assert!(expected.len() > 3, "{oracle}");
+        // Twice: the second run reads a compiled topology where one exists.
+        for _ in 0..2 {
+            assert_eq!(rows(fast).await, expected, "{fast}");
+        }
+    }
+}
+
+/// A destination checked only for its label (`(b:Person)`, nothing of `b`
+/// read) is answered from the label's member set, exactly as from its
+/// record: against the same aggregate reading `labels(b)` (which loads the
+/// records), with a third of the destinations unlabelled for it and every
+/// source also a destination whose properties are read.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn label_only_destinations_match_through_the_label_index() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/label-semi-join", object_store).await;
+    let cell = "reddit-home";
+    let n = 12_000u64;
+    for from in (0..n).step_by(4_000) {
+        shard
+            .execute_cypher(
+                QueryContext::new(cell, format!("nodes-{from}")),
+                &format!(
+                    "UNWIND range({from}, {}) AS i CREATE (:Node {{id: i, city: 'c' + toString(i % 7)}})",
+                    from + 3_999
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "persons"),
+            "MATCH (v:Node) WHERE v.id % 3 <> 0 SET v:Person",
+        )
+        .await
+        .unwrap();
+    let knows: Vec<String> = [(1u64, 7u64), (5, 13), (3, 17)]
+        .into_iter()
+        .flat_map(|(part, k)| {
+            (0..n).map(move |i| format!("{{a: {i}, b: {}, w: {}}}", (i * k + part) % n, i % 5))
+        })
+        .collect();
+    for (part, chunk) in knows.chunks(2_000).enumerate() {
+        shard
+            .execute_cypher(
+                QueryContext::new(cell, format!("knows-{part}")),
+                &format!(
+                    "UNWIND [{}] AS row MATCH (a:Node {{id: row.a}}), (b:Node {{id: row.b}}) \
+                     CREATE (a)-[:KNOWS {{w: row.w}}]->(b)",
+                    chunk.join(", ")
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    let rows = |q: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "q"), q)
+                .await
+                .unwrap_or_else(|err| panic!("{q}: {err}"))
+                .rows
+                .into_iter()
+                .map(|row| format!("{:?}", row.values))
+                .collect::<Vec<_>>()
+        }
+    };
+    for (fast, oracle) in [
+        (
+            "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE r.w > 1 \
+             RETURN a.city, count(*) ORDER BY a.city",
+            "MATCH (a:Person)-[r:KNOWS]->(b) WHERE r.w > 1 AND 'Person' IN labels(b) \
+             RETURN a.city, count(*) ORDER BY a.city",
+        ),
+        (
+            "MATCH (a:Node)-[r:KNOWS]->(b:Person) RETURN a.city, count(*) ORDER BY a.city",
+            "MATCH (a:Node)-[r:KNOWS]->(b) WHERE 'Person' IN labels(b) \
+             RETURN a.city, count(*) ORDER BY a.city",
+        ),
+    ] {
+        let expected = rows(oracle).await;
+        assert_eq!(expected.len(), 7, "{oracle}");
+        assert_eq!(rows(fast).await, expected, "{fast}");
+    }
+}
+
+/// Aggregates over a label larger than the index-candidate limit are paged,
+/// not refused: a plan that holds the whole label falls back to one that
+/// streams it (Neo4j answers `MATCH (a:P) RETURN count(*)` at any size).
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn aggregates_over_a_label_past_the_candidate_limit_are_paged() {
+    let shard = GraphShard::open_standalone_writer_with_options(
+        "graph/label-past-candidates",
+        Arc::new(InMemory::new()),
+        GraphOpenOptions {
+            limits: GraphLimits {
+                max_query_index_candidates: 50,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "nodes"),
+            "UNWIND range(1, 200) AS i CREATE (:P {id: i})",
+        )
+        .await
+        .unwrap();
+    let rows: Vec<String> = (1..200u64)
+        .map(|i| format!("{{a: {i}, b: {}}}", i + 1))
+        .collect();
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "edges"),
+            &format!(
+                "UNWIND [{}] AS row MATCH (a:P {{id: row.a}}), (b:P {{id: row.b}}) \
+                 CREATE (a)-[:K]->(b)",
+                rows.join(", ")
+            ),
+        )
+        .await
+        .unwrap();
+    for (query, expected) in [
+        (
+            "MATCH (a:P) RETURN count(*)",
+            vec![vec![QueryValue::Count(200)]],
+        ),
+        (
+            "MATCH (a:P)-[r:K]->(b) RETURN count(*)",
+            vec![vec![QueryValue::Count(199)]],
+        ),
+        (
+            "MATCH (a:P)-[r:K]->(b:P) RETURN count(*)",
+            vec![vec![QueryValue::Count(199)]],
+        ),
+        (
+            "MATCH (a:P)-[r:K]->(b) RETURN a.id % 2 AS odd, count(*) ORDER BY odd",
+            vec![
+                vec![
+                    QueryValue::Property(VertexPropertyValue::Integer(0)),
+                    QueryValue::Count(99),
+                ],
+                vec![
+                    QueryValue::Property(VertexPropertyValue::Integer(1)),
+                    QueryValue::Count(100),
+                ],
+            ],
+        ),
+    ] {
+        let got: Vec<Vec<QueryValue>> = shard
+            .execute_cypher_rows(QueryContext::new(cell, "q"), query)
+            .await
+            .unwrap_or_else(|err| panic!("{query}: {err}"))
+            .rows
+            .into_iter()
+            .map(|row| row.values)
+            .collect();
+        assert_eq!(got, expected, "{query}");
+    }
+}
+
+/// `startNode(r)` and `endNode(r)` are the nodes at the relationship's
+/// stored start and end, whichever way the pattern was written, with their
+/// labels and properties; null for a missing optional relationship; refused
+/// (never invented) for one whose node the row does not bind.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn start_and_end_node_follow_the_stored_direction() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/start-end-node", object_store).await;
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "setup"),
+            "CREATE (a:P {id: 1, name: 'a'}), (b:Q {id: 2, name: 'b'}), (c:P {id: 3, name: 'c'}), \
+             (a)-[:T {k: 1}]->(b), (c)-[:T {k: 2}]->(a), (c)-[:T {k: 3}]->(c)",
+        )
+        .await
+        .unwrap();
+    let rows = |q: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "q"), q)
+                .await
+                .map(|result| {
+                    result
+                        .rows
+                        .into_iter()
+                        .map(|row| format!("{:?}", row.values))
+                        .collect::<Vec<_>>()
+                })
+                .map_err(|err| err.to_string())
+        }
+    };
+    let same = |fast: &'static str, oracle: &'static str| async move {
+        let expected = rows(oracle).await.unwrap();
+        assert!(!expected.is_empty(), "{oracle}");
+        assert_eq!(rows(fast).await.unwrap(), expected, "{fast}");
+    };
+    // Directed, as written and reversed.
+    same(
+        "MATCH (x)-[r:T]->(y) RETURN r.k, startNode(r).name, endNode(r).name ORDER BY r.k",
+        "MATCH (x)-[r:T]->(y) RETURN r.k, x.name, y.name ORDER BY r.k",
+    )
+    .await;
+    same(
+        "MATCH (x)<-[r:T]-(y) RETURN r.k, startNode(r).name, endNode(r).name ORDER BY r.k",
+        "MATCH (x)<-[r:T]-(y) RETURN r.k, y.name, x.name ORDER BY r.k",
+    )
+    .await;
+    // Undirected: each row's stored direction.
+    same(
+        "MATCH (x {id: 1})-[r:T]-(y) RETURN r.k, startNode(r).name, endNode(r).name ORDER BY r.k",
+        "MATCH (s)-[r:T]->(e) WHERE s.id = 1 OR e.id = 1 RETURN r.k, s.name, e.name ORDER BY r.k",
+    )
+    .await;
+    // An anonymous end, labels, and the whole node.
+    same(
+        "MATCH ({id: 1})-[r:T]->() RETURN endNode(r).name, labels(endNode(r))",
+        "MATCH ({id: 1})-[r:T]->(e) RETURN e.name, labels(e)",
+    )
+    .await;
+    same(
+        "MATCH (x {id: 3})-[r:T]->(x) RETURN startNode(r) = endNode(r), startNode(r).name",
+        "MATCH (x {id: 3})-[r:T]->(x) RETURN true, x.name",
+    )
+    .await;
+    assert_eq!(
+        rows("MATCH (x {id: 2}) OPTIONAL MATCH (x)-[r:T]->() RETURN startNode(r)")
+            .await
+            .unwrap(),
+        vec![format!("{:?}", vec![QueryValue::Null])]
+    );
+    // The middle node of a two-hop path is not bound: refused, not invented.
+    let unbound = rows(
+        "MATCH p = ({id: 3})-[:T]->({id: 1})-[:T]->({id: 2}) \
+         UNWIND relationships(p) AS r RETURN endNode(r).name",
+    )
+    .await;
+    assert!(unbound.is_err(), "{unbound:?}");
+}
+
+/// `COUNT { }` over a type with parallel relationships: the degree counter
+/// plus each parallel pair's extra relationships, kept exact through every
+/// write that changes a pair's count (creates, a pair grown to three, one of
+/// its relationships deleted twice, a detach delete), in both directions,
+/// against counting the relationships; and a cell whose pairs are not marked
+/// exact is answered by the subquery until backfilled.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn count_subqueries_over_parallel_relationships_stay_exact() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/parallel-pairs", object_store).await;
+    let cell = "reddit-home";
+    let run = |q: String| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(QueryContext::new(cell, "w"), &q)
+                .await
+                .unwrap_or_else(|err| panic!("{q}: {err}"));
+        }
+    };
+    let rows = |q: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "r"), q)
+                .await
+                .unwrap_or_else(|err| panic!("{q}: {err}"))
+                .rows
+                .into_iter()
+                .map(|row| format!("{:?}", row.values))
+                .collect::<Vec<_>>()
+        }
+    };
+    let check = |stage: &'static str| {
+        let rows = &rows;
+        async move {
+            for (fast, oracle) in [
+                (
+                    "MATCH (n:P) RETURN n.id, COUNT { (n)<-[:L]-() } ORDER BY n.id",
+                    "MATCH (n:P) OPTIONAL MATCH (n)<-[r:L]-() RETURN n.id, count(r) ORDER BY n.id",
+                ),
+                (
+                    "MATCH (n:P) RETURN n.id, COUNT { (n)-[:L]->() } ORDER BY n.id",
+                    "MATCH (n:P) OPTIONAL MATCH (n)-[r:L]->() RETURN n.id, count(r) ORDER BY n.id",
+                ),
+            ] {
+                assert_eq!(rows(fast).await, rows(oracle).await, "{stage}: {fast}");
+            }
+        }
+    };
+    run("UNWIND range(1, 8) AS i CREATE (:P {id: i})".into()).await;
+    // 1 -> 2 three times, 3 -> 2 twice, 4 -> 5 once, 5 -> 5 twice (a self-loop pair).
+    run(
+        "UNWIND [[1, 2], [1, 2], [1, 2], [3, 2], [3, 2], [4, 5], [5, 5], [5, 5]] AS p \
+         MATCH (a:P {id: p[0]}), (b:P {id: p[1]}) CREATE (a)-[:L {k: rand()}]->(b)"
+            .into(),
+    )
+    .await;
+    // 6 -> 7 twice through the single-relationship write.
+    for key in ["six-seven-a", "six-seven-b"] {
+        shard
+            .create_relationship(
+                typed_mutation(cell, "L", 6, 7, key),
+                EdgeMetadata::default().with_property("k", VertexPropertyValue::Integer(1)),
+            )
+            .await
+            .unwrap();
+    }
+    check("created").await;
+    // One of 1 -> 2's three goes (3 -> 2), then another (2 -> 1: no longer parallel).
+    for stage in ["one deleted", "pair no longer parallel"] {
+        run("MATCH (:P {id: 1})-[r:L]->(:P {id: 2}) WITH r LIMIT 1 DELETE r".into()).await;
+        check(stage).await;
+    }
+    run("MATCH (n:P {id: 3}) DETACH DELETE n".into()).await;
+    check("detach deleted").await;
+    // A store written before the pairs existed: counts marked, no pairs and no
+    // mark. Answered by the subquery, then, once backfilled, from the pairs.
+    let txn = shard.db.begin_txn().await.unwrap();
+    txn.delete(keys::parallel_pairs_ready(cell).as_bytes())
+        .unwrap();
+    let pairs_prefix = keys::parallel_pair_type_prefix(cell, "L");
+    let mut pairs = txn.scan_prefix(pairs_prefix.as_bytes(), ..).await.unwrap();
+    let mut keys_found = Vec::new();
+    while let Some(kv) = pairs.next().await.unwrap() {
+        keys_found.push(kv.key.to_vec());
+    }
+    drop(pairs);
+    assert!(!keys_found.is_empty(), "the writes kept parallel pairs");
+    for key in keys_found {
+        txn.delete(&key).unwrap();
+    }
+    crate::codec::commit_txn_strict(txn, true).await.unwrap();
+    check("unmarked").await;
+    shard
+        .backfill_parallel_relationship_counts(cell)
+        .await
+        .unwrap();
+    check("backfilled").await;
+}
+
+/// `UNWIND … MATCH (a:L {id: row.a}), (b:L {id: row.b}) CREATE (a)-[:T]->(b)`
+/// when other labels' vertices carry the same integer ids: each row matches the
+/// `:L` vertices that store those ids, so every edge is created, as one
+/// statement per edge creates it (stress check: 77 edges batched across labels
+/// numbered from shared ranges were silently not created).
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn batched_edges_match_their_labels_when_ids_are_shared() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/shared-ids-batch", object_store).await;
+    let cell = "reddit-home";
+    let run = |key: &'static str, q: String| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(QueryContext::new(cell, key), &q)
+                .await
+                .unwrap_or_else(|err| panic!("{q}: {err}"));
+        }
+    };
+    let count = |q: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "count"), q)
+                .await
+                .unwrap()
+                .rows[0]
+                .values[0]
+                .clone()
+        }
+    };
+    // :A and :B both number from 1; :B is created second, so its ids are shared.
+    run("a", "UNWIND range(1, 10) AS i CREATE (:A {id: i})".into()).await;
+    run("b", "UNWIND range(1, 10) AS i CREATE (:B {id: i})".into()).await;
+    let rows: Vec<String> = (1..10u64)
+        .map(|i| format!("{{a: {i}, b: {}}}", i + 1))
+        .collect();
+    run(
+        "edges-b",
+        format!(
+            "UNWIND [{}] AS row MATCH (a:B {{id: row.a}}), (b:B {{id: row.b}}) CREATE (a)-[:T]->(b)",
+            rows.join(", ")
+        ),
+    )
+    .await;
+    assert_eq!(
+        count("MATCH (:B)-[t:T]->(:B) RETURN count(t)").await,
+        QueryValue::Count(9)
+    );
+    run(
+        "edges-a",
+        format!(
+            "UNWIND [{}] AS row MATCH (a:A {{id: row.a}}), (b:A {{id: row.b}}) CREATE (a)-[:T]->(b)",
+            rows.join(", ")
+        ),
+    )
+    .await;
+    assert_eq!(
+        count("MATCH (:A)-[t:T]->(:A) RETURN count(t)").await,
+        QueryValue::Count(9)
+    );
+    // One row (a separate code path) and no edges across labels.
+    run(
+        "one-row",
+        "UNWIND [{a: 10, b: 1}] AS row MATCH (a:B {id: row.a}), (b:B {id: row.b}) CREATE (a)-[:U]->(b)".into(),
+    )
+    .await;
+    assert_eq!(
+        count("MATCH (:B {id: 10})-[u:U]->(:B {id: 1}) RETURN count(u)").await,
+        QueryValue::Count(1)
+    );
+    assert_eq!(
+        count("MATCH (:A)-[t:T]->(:B) RETURN count(t)").await,
+        QueryValue::Count(0)
+    );
+    assert_eq!(
+        count("MATCH ()-[t:T]->() RETURN count(t)").await,
+        QueryValue::Count(18)
+    );
+}
+
+/// A write pipeline whose RETURN fails leaves nothing written, as Neo4j's
+/// rolled-back statement does: its writes commit with its tail, in the
+/// statement's transaction. (Both nodes of each were left before.) And one
+/// whose SET reads the node it merges runs (the general path), in a cell with
+/// pinned ids as in one with shared ids.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn write_pipelines_whose_tail_fails_write_nothing() {
+    let shard = open_early_release_shard("graph/pipeline-tail-atomic").await;
+    let cell = "reddit-home";
+    let count = |query: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "count"), query)
+                .await
+                .unwrap()
+                .rows[0]
+                .values
+                .clone()
+        }
+    };
+    for (i, statement) in [
+        "UNWIND [1, 0] AS d CREATE (:X {d: d}) RETURN 1 / d",
+        "UNWIND [1, 0] AS d MERGE (:X {id: d + 10}) RETURN 1 / d",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(shard
+            .execute_cypher(QueryContext::new(cell, format!("fail-{i}")), statement)
+            .await
+            .is_err());
+    }
+    assert_eq!(
+        count("MATCH (x:X) RETURN count(x)").await,
+        vec![QueryValue::Count(0)]
+    );
+    for (i, statement) in [
+        "CREATE (:C {id: 1})",
+        "UNWIND [1, 2, 1] AS i MERGE (n:C {id: i}) SET n.seen = coalesce(n.seen, 0) + 1",
+    ]
+    .iter()
+    .enumerate()
+    {
+        shard
+            .execute_cypher(QueryContext::new(cell, format!("set-reads-{i}")), statement)
+            .await
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new(cell, "seen"),
+            "MATCH (n:C) RETURN n.seen ORDER BY n.id",
+        )
+        .await
+        .unwrap()
+        .rows;
+    let seen: Vec<_> = rows.iter().map(|row| row.values.clone()).collect();
+    let int = |v| QueryValue::Property(VertexPropertyValue::Integer(v));
+    assert_eq!(
+        seen,
+        vec![vec![int(2)], vec![int(1)]],
+        "id 1 merged twice, id 2 once"
+    );
+}
+
+/// Row values that are lists, and zoned datetimes, in a relationship
+/// pattern: the pattern returns what the same equality in WHERE returns. A
+/// list row value is no index key, so it is left to the product and WHERE;
+/// it was refused ("row.k is not a property value") when first seeked.
+/// Neo4j 5.26 holds `[1, 2] = [1.0, 2.0]` and two datetimes at one instant
+/// in different offsets unequal, as here.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn row_valued_relationship_lists_and_datetimes_match_as_where_does() {
+    let shard = open_early_release_shard("graph/rel-row-lists").await;
+    let cell = "reddit-home";
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "setup"),
+            "CREATE (a:N {n: 1})-[:R {k: [1, 2]}]->(b:N {n: 2})-[:R {k: datetime('2020-01-01T10:00:00+01:00')}]->(c:N {n: 3})-[:R {k: [1.0, 2.0]}]->(a)",
+        )
+        .await
+        .unwrap();
+    for rows in [
+        "[{k: [1, 2]}, {k: [1.0, 2.0]}]",
+        "[{k: datetime('2020-01-01T09:00:00Z')}, {k: datetime('2020-01-01T10:00:00+01:00')}]",
+    ] {
+        let run = |query: String| {
+            let shard = &shard;
+            async move {
+                shard
+                    .execute_cypher_rows(QueryContext::new(cell, "read"), &query)
+                    .await
+                    .unwrap_or_else(|error| panic!("{query}: {error}"))
+                    .rows
+                    .into_iter()
+                    .map(|row| row.values)
+                    .collect::<Vec<_>>()
+            }
+        };
+        let tail = "RETURN s.n, t.n ORDER BY s.n, t.n";
+        let by_pattern = run(format!(
+            "UNWIND {rows} AS row MATCH (s)-[r:R {{k: row.k}}]->(t) {tail}"
+        ))
+        .await;
+        let by_where = run(format!(
+            "UNWIND {rows} AS row MATCH (s)-[r:R]->(t) WHERE r.k = row.k {tail}"
+        ))
+        .await;
+        assert_eq!(by_pattern, by_where, "{rows}");
+        assert!(!by_pattern.is_empty(), "{rows}");
+    }
+}
+
+/// A write's MATCH shares each vertex record between the existence check and
+/// the metadata read (`scope_write_match`): a missing endpoint still matches
+/// nothing, an endpoint's labels are still checked, and inside an explicit
+/// transaction the MATCH sees a node an earlier statement of it created.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn a_write_match_shares_vertex_reads_without_matching_more() {
+    let shard = open_early_release_shard("graph/write-match-cache").await;
+    let int = |v: i64| QueryParameterValue::Scalar(VertexPropertyValue::from_i64(v));
+    let rows = |rows: &[(i64, i64, i64)]| {
+        QueryParameterValue::List(
+            rows.iter()
+                .map(|(a, b, w)| {
+                    QueryParameterValue::Map(BTreeMap::from([
+                        ("a".to_string(), int(*a)),
+                        ("b".to_string(), int(*b)),
+                        ("w".to_string(), int(*w)),
+                    ]))
+                })
+                .collect(),
+        )
+    };
+    let run = |key: &'static str, statement: &'static str, list: Option<QueryParameterValue>| {
+        let shard = &shard;
+        async move {
+            let mut context = QueryContext::new("reddit-home", key);
+            if let Some(list) = list {
+                context = context.with_composite_parameters([("rows".to_string(), list)]);
+            }
+            shard
+                .execute_cypher(context, statement)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"))
+        }
+    };
+    let count = |statement: &'static str| {
+        let shard = &shard;
+        async move {
+            let rows = shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "count"), statement)
+                .await
+                .unwrap()
+                .rows;
+            format!("{:?}", rows[0].values)
+        }
+    };
+    run(
+        "people",
+        "UNWIND range(1, 4) AS i CREATE (:P {id: i})",
+        None,
+    )
+    .await;
+    run("other", "CREATE (:Q {id: 9})", None).await;
+    let batch = "UNWIND $rows AS row MATCH (a:P {id: row.a}), (b:P {id: row.b}) \
+                 CREATE (a)-[:K {w: row.w}]->(b)";
+    // 99 does not exist; 9 exists without the label: neither row matches.
+    run(
+        "batch",
+        batch,
+        Some(rows(&[(1, 2, 1), (1, 99, 2), (9, 2, 3), (3, 1, 4)])),
+    )
+    .await;
+    assert_eq!(
+        count("MATCH ()-[r:K]->() RETURN count(r)").await,
+        "[Count(2)]"
+    );
+    // Inside one explicit transaction, a node created by its first
+    // statement is matched by its second.
+    let explicit = Arc::new(crate::core::state::ExplicitTransaction::default());
+    crate::core::state::EXPLICIT_TRANSACTION
+        .scope(
+            Arc::clone(&explicit),
+            run("tx-create", "CREATE (:P {id: 7})", None),
+        )
+        .await;
+    crate::core::state::EXPLICIT_TRANSACTION
+        .scope(
+            Arc::clone(&explicit),
+            run("tx-batch", batch, Some(rows(&[(7, 1, 5)]))),
+        )
+        .await;
+    explicit.commit().await.unwrap();
+    assert_eq!(
+        count("MATCH (:P {id: 7})-[r:K]->(:P {id: 1}) RETURN count(r)").await,
+        "[Count(1)]"
+    );
+}
+
+/// Neo4j behaviours a probe found missing (2026-12-24): ORDER BY an
+/// expression the aggregation groups by, `nullIf`, `stDev`/`stDevP`, and an
+/// integer `sum` past 64 bits becoming a float.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn aggregation_sorts_nullif_stdev_and_wide_sums_match_neo4j() {
+    let shard = open_early_release_shard("graph/aggregation-gaps").await;
+    shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "setup"),
+            "CREATE (a:P {age: 30}), (b:P {age: 25}), (c:P), (a)-[:K]->(b), (b)-[:K]->(c), (a)-[:L]->(c)",
+        )
+        .await
+        .unwrap();
+    let rows = |statement: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "q"), statement)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"))
+                .rows
+                .into_iter()
+                .map(|row| format!("{:?}", row.values))
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        rows("MATCH ()-[r]->() RETURN type(r), count(*) ORDER BY type(r) DESC").await,
+        vec![
+            r#"[Property(String("L")), Count(1)]"#,
+            r#"[Property(String("K")), Count(2)]"#
+        ]
+    );
+    // An item with an aggregate of its own still may not read the rows
+    // before the grouping (TCK ReturnOrderBy6 [5]).
+    assert!(shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "ambiguous"),
+            "MATCH (a:P)-->(b:P) RETURN a.age + b.age, count(*) ORDER BY a.age + b.age + count(*)",
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("AmbiguousAggregationExpression"));
+    assert_eq!(
+        rows("RETURN nullIf(1, 1), nullIf(1, 2), nullIf(null, 1), nullIf(1, null)").await,
+        vec!["[Null, Property(Integer(1)), Null, Property(Integer(1))]"]
+    );
+    assert_eq!(
+        rows("UNWIND [2, 4, 4, 4, 5, 5, 7, 9] AS x RETURN stDevP(x), stDev(x) > 2.13").await,
+        vec!["[Float(QueryFloat(2.0)), Property(Bool(true))]"]
+    );
+    assert_eq!(
+        rows("MATCH (n:Nope) RETURN stDev(n.x)").await,
+        vec!["[Null]"]
+    );
+    assert_eq!(
+        rows("UNWIND [9223372036854775807, 1] AS x RETURN sum(x)").await,
+        vec!["[Float(QueryFloat(9.223372036854776e18))]"]
+    );
+}
+
+/// A kernel reach answers a trail pattern on a type with parallel
+/// relationships when none of its walks crosses one
+/// (`kernel_walks_avoid_parallel_pairs`), and the trail enumerator answers
+/// when one does: counts and endpoint rows equal the general path's for
+/// every source and depth, over parallel pairs on the walk, a parallel
+/// self-loop, a cycle back over a parallel pair, and a region without any.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn kernel_trails_avoid_parallel_relationships_or_hand_over() {
+    kernel_parallel_trails_case("graph/kernel-parallel-trails", false, false).await;
+}
+
+/// The same with more parallel pairs than the check loads (4,096), in a
+/// region no walk here reaches: each walked vertex is asked by a seek instead,
+/// with the same answers and the same hand-overs.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn kernel_trails_past_the_pair_limit_ask_each_walked_vertex() {
+    kernel_parallel_trails_case("graph/kernel-parallel-trails-many", true, false).await;
+}
+
+/// The same past the limit with a structural edge carrying properties (a
+/// row beside its records, so the pairs alone do not count its
+/// relationships): the seeks may not be trusted, and every answer still
+/// equals the general path's.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn kernel_trails_past_the_pair_limit_distrust_structural_properties() {
+    kernel_parallel_trails_case("graph/kernel-parallel-trails-props", true, true).await;
+}
+
+#[cfg(feature = "opencypher")]
+async fn kernel_parallel_trails_case(graph: &str, many_pairs: bool, structural_properties: bool) {
+    let shard = open_early_release_shard(graph).await;
+    if many_pairs {
+        for (key, statement) in [
+            (
+                "many-pairs",
+                "UNWIND range(1000, 5099) AS i CREATE (:P {id: i})-[:T]->(:P {id: i + 100000})",
+            ),
+            (
+                "many-pairs-again",
+                "MATCH (a:P)-[:T]->(b:P) CREATE (a)-[:T]->(b)",
+            ),
+        ] {
+            shard
+                .execute_cypher(QueryContext::new("reddit-home", key), statement)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        }
+    }
+    for (key, statement) in [
+        (
+            "nodes",
+            "UNWIND [1, 2, 3, 4, 10, 11, 20, 21, 22, 23, 24] AS i CREATE (:N {id: i})",
+        ),
+        // Region A: 1 -> 2 twice, 2 -> 3, 3 -> 1 (a cycle over the pair), 2 -> 4.
+        // Self-loop 10 -> 10 twice, 10 -> 11. Region B: no parallel pair.
+        (
+            "edges",
+            "UNWIND [[1, 2], [1, 2], [2, 3], [3, 1], [2, 4], [10, 10], [10, 10], [10, 11], \
+             [20, 21], [21, 22], [20, 23], [23, 24]] AS e \
+             MATCH (a:N {id: e[0]}), (b:N {id: e[1]}) CREATE (a)-[:T]->(b)",
+        ),
+    ] {
+        shard
+            .execute_cypher(QueryContext::new("reddit-home", key), statement)
+            .await
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
+    if structural_properties {
+        shard
+            .set_edge_metadata(
+                "reddit-home",
+                "T",
+                20,
+                21,
+                EdgeMetadata::default().with_property("w", VertexPropertyValue::Integer(1)),
+            )
+            .await
+            .unwrap();
+    }
+    let run = |statement: String, general: bool| {
+        let shard = &shard;
+        async move {
+            let rows = crate::core::state::GENERAL_PATH_ONLY
+                .scope(
+                    general,
+                    shard.execute_cypher_rows(QueryContext::new("reddit-home", "q"), &statement),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"))
+                .rows;
+            rows.iter()
+                .map(|row| format!("{:?}", row.values))
+                .collect::<Vec<_>>()
+        }
+    };
+    let refusals = || {
+        shard
+            .operation_metrics
+            .snapshot()
+            .query_kernel_trail_refusals
+    };
+    for src in [1, 2, 3, 4, 10, 11, 20, 21, 23] {
+        for max in 1..=4 {
+            let kernel = [
+                format!("MATCH (x {{id: {src}}})-[:T*1..{max}]->(y) RETURN count(*)"),
+                format!("MATCH (x {{id: {src}}})-[:T*1..{max}]->(y) RETURN y.id ORDER BY y.id"),
+            ];
+            // A label keeps the kernel out: the trail enumerator, which reads
+            // only the parallel pairs' records; a bound list reads them all.
+            let enumerator = [
+                format!("MATCH (x:N {{id: {src}}})-[:T*1..{max}]->(y) RETURN count(*)"),
+                format!("MATCH (x:N {{id: {src}}})-[:T*1..{max}]->(y:N) RETURN y.id ORDER BY y.id"),
+                format!("MATCH (x:N {{id: {src}}})<-[:T*1..{max}]-(y) RETURN y.id ORDER BY y.id"),
+                format!("MATCH (x:N {{id: {src}}})-[:T*1..{max}]-(y) RETURN count(*)"),
+                format!(
+                    "MATCH (x:N {{id: {src}}})-[r:T*1..{max}]->(y) \
+                     RETURN size(r), y.id ORDER BY size(r), y.id"
+                ),
+            ];
+            for (index, statement) in kernel.iter().chain(&enumerator).enumerate() {
+                let before = refusals();
+                let fast = run(statement.clone(), false).await;
+                let refused = refusals() > before;
+                let general = run(statement.clone(), true).await;
+                assert_eq!(fast, general, "{statement}");
+                if index >= kernel.len() {
+                    continue;
+                }
+                // The type is not simple, so before the check the kernel
+                // refused every trail here. Region B has no parallel pair on
+                // any walk: now the kernel answers it.
+                if src >= 20 && !structural_properties {
+                    assert!(
+                        !refused,
+                        "the kernel refused a walk with no parallel pair: {statement}"
+                    );
+                }
+                // 3 -> 1 -> 2 is one walk per endpoint, but crosses the pair
+                // 1 -> 2: the kernel reaches it and must hand it over (which
+                // also shows the pattern reaches the kernel at all).
+                if src == 3 && max == 2 {
+                    assert!(
+                        refused,
+                        "a walk over a parallel pair was not handed over: {statement}"
+                    );
+                }
+            }
+        }
+    }
+    // The enumerator's answers against Neo4j 5.26's for the same graph: from
+    // 1, the pair 1 -> 2 twice, then 2 -> 3 and 2 -> 4 after each (6); from
+    // 10, the self-loop twice, each followed by the other or by 10 -> 11.
+    for (statement, expected) in [
+        (
+            "MATCH (x:N {id: 1})-[:T*1..2]->(y) RETURN count(*)",
+            "[Count(6)]",
+        ),
+        (
+            "MATCH (x:N {id: 3})-[:T*1..2]->(y) RETURN count(*)",
+            "[Count(3)]",
+        ),
+        (
+            "MATCH (x:N {id: 10})-[:T*1..2]->(y) RETURN count(*)",
+            "[Count(7)]",
+        ),
+    ] {
+        assert_eq!(
+            run(statement.to_string(), false).await,
+            vec![expected],
+            "{statement}"
+        );
+    }
+    // 3 -> 1 once, then 1 -> 2 by either of its two relationships: 3 trails,
+    // where the structural reach has 2 endpoints.
+    assert_eq!(
+        run(
+            "MATCH (x {id: 3})-[:T*1..2]->(y) RETURN count(*)".to_string(),
+            false
+        )
+        .await,
+        vec!["[Count(3)]"]
+    );
+}
+
+/// Percentiles and type conversions as Neo4j 5.26 (on Java 21) answers
+/// them; every expectation here is its answer to the same statement.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn percentiles_and_conversions_match_neo4j() {
+    let shard = open_early_release_shard("graph/percentiles-conversions").await;
+    let run = |statement: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "q"), statement)
+                .await
+                .map(|result| {
+                    result
+                        .rows
+                        .into_iter()
+                        .map(|row| format!("{:?}", row.values))
+                        .collect::<Vec<_>>()
+                })
+                .map_err(|error| error.to_string())
+        }
+    };
+    let int = |v: u64| format!("Property(Integer({v}))");
+    let float = |v: f64| format!("Float(QueryFloat({v:?}))");
+    let text = |v: &str| format!("Property(String({v:?}))");
+    let property_float = |v: f64| format!("Property(Float(QueryFloat({v:?})))");
+    for (statement, expected) in [
+        (
+            "UNWIND [1, 2, 3, 4] AS x RETURN percentileDisc(x, 0.0), percentileDisc(x, 0.25), \
+             percentileDisc(x, 0.33), percentileDisc(x, 0.5), percentileDisc(x, 0.75), percentileDisc(x, 1.0)",
+            vec![int(1), int(1), int(2), int(2), int(3), int(4)],
+        ),
+        (
+            "UNWIND [1, 2, 3, 4] AS x RETURN percentileCont(x, 0.0), percentileCont(x, 0.25), \
+             percentileCont(x, 0.33), percentileCont(x, 0.5), percentileCont(x, 0.75), percentileCont(x, 1.0)",
+            vec![int(1), float(1.75), float(1.99), float(2.5), float(3.25), int(4)],
+        ),
+        (
+            "UNWIND [3, 1.5, null, 2] AS x RETURN percentileDisc(x, 0.5), percentileCont(x, 0.5)",
+            vec![int(2), int(2)],
+        ),
+        (
+            "UNWIND [1, 1, 2, 5] AS x RETURN percentileDisc(DISTINCT x, 0.5), percentileCont(DISTINCT x, 0.5)",
+            vec![int(2), int(2)],
+        ),
+        (
+            "UNWIND [9223372036854775807, 9223372036854775806] AS x \
+             RETURN percentileCont(x, 0.5), percentileDisc(x, 0.5)",
+            vec![float(9.223372036854776e18), int(9223372036854775807)],
+        ),
+        (
+            "UNWIND range(1, 100) AS x RETURN percentileDisc(x, 0.95), percentileCont(x, 0.95), \
+             percentileDisc(x, 0.01), percentileCont(x, 0.999)",
+            vec![int(95), float(95.05), int(1), float(99.901)],
+        ),
+        (
+            "UNWIND [[1, 0.1], [2, 0.9], [3, 0.5]] AS r RETURN percentileDisc(r[0], r[1])",
+            vec![int(1)],
+        ),
+        (
+            "UNWIND [] AS x RETURN percentileDisc(x, 0.5), percentileCont(x, 0.5)",
+            vec!["Null".to_string(), "Null".to_string()],
+        ),
+        (
+            "RETURN toString(1e20), toString(1e7), toString(0.0001), toString(5e-324), toString(1.0/0.0)",
+            vec![text("1.0E20"), text("1.0E7"), text("1.0E-4"), text("4.9E-324"), text("Infinity")],
+        ),
+        (
+            "RETURN 'x' + 1e20, toString(123456.789), toString(9999999.0)",
+            vec![text("x1.0E20"), text("123456.789"), text("9999999.0")],
+        ),
+        (
+            "RETURN toInteger('12.7'), toInteger('0.99999999999999999999'), toInteger(' 12 '), toInteger('١٢')",
+            vec![int(12), int(0), "Null".to_string(), int(12)],
+        ),
+        (
+            "RETURN toInteger(0.0/0.0), toInteger(1.0/0.0), toFloat('1e400'), toFloat('0x1p3'), toFloat(' 2.5 ')",
+            vec![
+                int(0),
+                int(9223372036854775807),
+                property_float(f64::INFINITY),
+                property_float(8.0),
+                property_float(2.5),
+            ],
+        ),
+        (
+            "RETURN toIntegerOrNull('9223372036854775808'), toFloatOrNull('x'), toBooleanOrNull('falſe'), toStringOrNull([1])",
+            vec![
+                "Null".to_string(),
+                "Null".to_string(),
+                "Property(Bool(false))".to_string(),
+                "Null".to_string(),
+            ],
+        ),
+        (
+            "RETURN toIntegerList(['1', 'x', 2.5]), toStringList([1, 2.5, null])",
+            vec![
+                format!("List([{}, Null, {}])", int(1), int(2)),
+                format!("List([{}, {}, Null])", text("1"), text("2.5")),
+            ],
+        ),
+    ] {
+        let got = run(statement).await.unwrap_or_else(|error| panic!("{statement}: {error}"));
+        assert_eq!(got, vec![format!("[{}]", expected.join(", "))], "{statement}");
+    }
+    for (statement, error) in [
+        (
+            "UNWIND [1, 2] AS x RETURN percentileDisc(x, 1.5)",
+            "range 0.0 to 1.0 (SyntaxError)",
+        ),
+        (
+            "UNWIND [1, 2] AS x RETURN percentileCont(x, null)",
+            "'NULL' is not a valid argument",
+        ),
+        (
+            "UNWIND [[1, 2.0]] AS r RETURN percentileCont(r[0], r[1])",
+            "range 0.0 to 1.0 (ArgumentError)",
+        ),
+        (
+            "UNWIND ['a'] AS x RETURN percentileDisc(x, 0.5)",
+            "take numbers (TypeError)",
+        ),
+        (
+            "RETURN toInteger('9223372036854775808')",
+            "integer, 9223372036854775808, is too large (TypeError)",
+        ),
+        ("RETURN toInteger('1e19')", "is too large (TypeError)"),
+    ] {
+        let got = run(statement).await.expect_err(statement);
+        assert!(got.contains(error), "{statement}: {got}");
+    }
+}
+
+/// Scalar functions as Neo4j 5.26 answers them (on aarch64; Java's
+/// `StrictMath` for the transcendental ones): every expectation here is its
+/// answer to the same statement.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+// The literals are Neo4j's answers, digit for digit (asin(0.5) happens to be
+// π/6), not approximations of the constants.
+#[allow(clippy::approx_constant)]
+async fn scalar_functions_match_neo4j() {
+    let shard = open_early_release_shard("graph/scalar-functions").await;
+    let run = |statement: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "q"), statement)
+                .await
+                .map(|result| {
+                    result
+                        .rows
+                        .into_iter()
+                        .map(|row| format!("{:?}", row.values))
+                        .collect::<Vec<_>>()
+                })
+                .map_err(|error| error.to_string())
+        }
+    };
+    let float = |v: f64| format!("Property(Float(QueryFloat({v:?})))");
+    let int = |v: u64| format!("Property(Integer({v}))");
+    let text = |v: &str| format!("Property(String({v:?}))");
+    let list = |items: &[&str]| {
+        format!(
+            "List([{}])",
+            items
+                .iter()
+                .map(|item| text(item))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    for (statement, expected) in [
+        (
+            "RETURN round(0.49999999999999994), round(-2.5), round(1e300), round(-0.4), round(2.5, 0), round(-2.5, 0)",
+            vec![float(0.0), float(-2.0), float(9.223372036854776e18), float(0.0), float(3.0), float(-2.0)],
+        ),
+        (
+            "RETURN round(1.005, 2), round(-1.005, 2), round(2.675, 2), round(2.345, 1.7), round(1.7976931348623157e308, 0, 'HALF_UP')",
+            vec![float(1.01), float(-1.01), float(2.68), float(2.3), float(f64::MAX)],
+        ),
+        (
+            "RETURN round(2.5, 0, 'HALF_EVEN'), round(3.5, 0, 'HALF_EVEN'), round(2.5, 0, 'HALF_DOWN'), round(-2.5, 0, 'HALF_UP'), round(-2.5, 0, 'CEILING'), round(-2.5, 0, 'FLOOR'), round(2.1, 0, 'UP'), round(-2.9, 0, 'DOWN')",
+            vec![float(2.0), float(4.0), float(2.0), float(-3.0), float(-2.0), float(-3.0), float(3.0), float(-2.0)],
+        ),
+        (
+            "RETURN tan(1), asin(0.5), acos(0.5), atan(1), cot(1), atan2(1, 2), log(10), log10(1000), exp(1)",
+            vec![
+                float(1.5574077246549023),
+                float(0.5235987755982989),
+                float(1.0471975511965979),
+                float(0.7853981633974483),
+                float(0.6420926159343306),
+                float(0.4636476090008061),
+                float(2.302585092994046),
+                float(3.0),
+                float(2.7182818284590455),
+            ],
+        ),
+        (
+            "RETURN degrees(pi()), radians(180), e(), pi(), log(0), cot(0), asin(2) <> asin(2), isNaN(0.0/0.0), isNaN(1)",
+            vec![
+                float(180.0),
+                float(3.141592653589793),
+                float(std::f64::consts::E),
+                float(std::f64::consts::PI),
+                float(f64::NEG_INFINITY),
+                float(f64::INFINITY),
+                "Property(Bool(true))".to_string(),
+                "Property(Bool(true))".to_string(),
+                "Property(Bool(false))".to_string(),
+            ],
+        ),
+        (
+            "RETURN size('😀'), char_length('😀'), character_length('ab')",
+            vec![int(1), int(1), int(2)],
+        ),
+        (
+            "RETURN trim('\\u00a0x\\u00a0'), trim('\\u2003x\\u2003'), trim('\\u001fx\\u001f'), btrim('yxaxy', 'xy'), ltrim('yxaxy', 'xy'), rtrim('yxaxy', 'xy'), lower('A'), upper('a')",
+            vec![
+                text("\u{a0}x\u{a0}"),
+                text("x"),
+                text("x"),
+                text("a"),
+                text("axy"),
+                text("yxa"),
+                text("a"),
+                text("A"),
+            ],
+        ),
+        (
+            "RETURN split('abc', ''), split('', ','), split(',', ','), split('abc', ['', 'b']), split('ab', ['a', 'ab']), split('aXbXc', ['X', 'b']), split('abc', ['ab', 'a'])",
+            vec![
+                list(&["a", "b", "c"]),
+                list(&[""]),
+                list(&["", ""]),
+                list(&["a", "c"]),
+                list(&["", ""]),
+                list(&["a", "", "", "c"]),
+                list(&["", "c"]),
+            ],
+        ),
+        (
+            "RETURN normalize('e\\u0301') = 'é', normalize('ﬁ', NFKC), normalize('é', NFD) = 'e\\u0301', size(normalize('ℌ', NFKD))",
+            vec![
+                "Property(Bool(true))".to_string(),
+                text("fi"),
+                "Property(Bool(true))".to_string(),
+                "Property(Integer(1))".to_string(),
+            ],
+        ),
+        (
+            "RETURN -9223372036854775808 / -1, -9223372036854775808 % -1",
+            vec![
+                "Property(SignedInteger(-9223372036854775808))".to_string(),
+                "Property(Integer(0))".to_string(),
+            ],
+        ),
+    ] {
+        let got = run(statement).await.unwrap_or_else(|error| panic!("{statement}: {error}"));
+        assert_eq!(got, vec![format!("[{}]", expected.join(", "))], "{statement}");
+    }
+    // ORDER BY ties as Neo4j breaks them: -0.0 before 0 and 0.0, which tie.
+    let order = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "q"),
+            "UNWIND [0, 0.0, -0.0] AS x RETURN x ORDER BY x",
+        )
+        .await
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|row| format!("{:?}", row.values))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        order,
+        vec![
+            "[Property(Float(QueryFloat(-0.0)))]",
+            "[Property(Integer(0))]",
+            "[Property(Float(QueryFloat(0.0)))]"
+        ]
+    );
+    for (statement, error) in [
+        (
+            "RETURN round(2.5, -1)",
+            "cannot be negative (ArgumentError)",
+        ),
+        ("RETURN round(2.5, 0, 'half_even')", "Unknown rounding mode"),
+        (
+            "RETURN round(2.5, 0, 'UNNECESSARY')",
+            "Rounding necessary (ExecutionFailed)",
+        ),
+        (
+            "RETURN round(2.5, 4294967298)",
+            "Expected an integer between",
+        ),
+        ("RETURN range(0, 5, 0)", "cannot be zero (ArgumentError)"),
+    ] {
+        let got = run(statement).await.expect_err(statement);
+        assert!(got.contains(error), "{statement}: {got}");
+    }
+}
+
+/// Map projections as Neo4j 5.26 answers them: `.*` first, then explicit
+/// selectors left to right; a null base is null; the unaliased column is
+/// named after the base.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn map_projections_match_neo4j() {
+    let shard = open_early_release_shard("graph/map-projections").await;
+    shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "setup"),
+            "CREATE (:P {name: 'a', age: 30, id: 1})-[:K {since: 2001}]->(:P {name: 'b', id: 2})",
+        )
+        .await
+        .unwrap();
+    let run = |statement: &'static str| {
+        let shard = &shard;
+        async move {
+            let result = shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "q"), statement)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+            let columns: Vec<String> = result.columns.iter().map(|c| c.name.clone()).collect();
+            let rows: Vec<String> = result
+                .rows
+                .iter()
+                .map(|row| format!("{:?}", row.values))
+                .collect();
+            (columns, rows)
+        }
+    };
+    let text = |v: &str| format!("Property(String({v:?}))");
+    let int = |v: u64| format!("Property(Integer({v}))");
+    let map = |entries: &[(&str, String)]| {
+        format!(
+            "[Map({{{}}})]",
+            entries
+                .iter()
+                .map(|(key, value)| format!("{key:?}: {value}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    for (statement, expected) in [
+        (
+            "MATCH (n:P {name: 'a'}) RETURN n {.name, .age} AS m",
+            map(&[("age", int(30)), ("name", text("a"))]),
+        ),
+        (
+            "MATCH (n:P {name: 'a'}) RETURN n {.*, name: 'z'} AS m",
+            map(&[("age", int(30)), ("id", int(1)), ("name", text("z"))]),
+        ),
+        (
+            "MATCH (n:P {name: 'a'}) RETURN n {name: 'z', .*} AS m",
+            map(&[("age", int(30)), ("id", int(1)), ("name", text("z"))]),
+        ),
+        (
+            "MATCH (n:P {name: 'a'}) RETURN n {.name, name: 'later'} AS m",
+            map(&[("name", text("later"))]),
+        ),
+        (
+            "MATCH (n:P {name: 'a'}) RETURN n {.name, missing: n.nope, .nope} AS m",
+            map(&[
+                ("missing", "Null".to_string()),
+                ("name", text("a")),
+                ("nope", "Null".to_string()),
+            ]),
+        ),
+        (
+            "MATCH (n:P {name: 'a'}) WITH n, 5 AS five RETURN n {five, .name} AS m",
+            map(&[("five", int(5)), ("name", text("a"))]),
+        ),
+        (
+            "MATCH ()-[r:K]->() RETURN r {.since, .*} AS m",
+            map(&[("since", int(2001))]),
+        ),
+        (
+            "WITH {a: 1, b: 2} AS m RETURN m {.a} AS m",
+            map(&[("a", int(1))]),
+        ),
+        (
+            "OPTIONAL MATCH (x:Nope) RETURN x {.a} AS m",
+            "[Null]".to_string(),
+        ),
+    ] {
+        let (_, rows) = run(statement).await;
+        assert_eq!(rows, vec![expected], "{statement}");
+    }
+    // ORDER BY a property of a RETURN or WITH alias reads the projection.
+    for statement in [
+        "MATCH (n:P) RETURN n {.name} AS m ORDER BY m.name DESC",
+        "MATCH (n:P) RETURN {name: n.name} AS m ORDER BY m.name DESC",
+        "MATCH (n:P) RETURN properties(n) AS m ORDER BY m.name DESC",
+        "MATCH (n:P) RETURN DISTINCT n {.name} AS m ORDER BY m.name DESC",
+        "MATCH (n:P) WITH n {.name} AS m ORDER BY m.name DESC RETURN m",
+        "MATCH (n:P) RETURN n AS m ORDER BY m.name DESC",
+        "MATCH (n:P) WHERE n.name IN ['a', 'b'] RETURN n {.name, tag: 'x'} AS m ORDER BY m.name DESC",
+        "MATCH (n:P) RETURN {name: n.name} AS m ORDER BY m.name DESC LIMIT 3",
+        // `m.id` lowers as a node-id sort.
+        "MATCH (n:P) WHERE n.id IN [1, 2] RETURN n {.id, .name, tag: 'x'} AS m ORDER BY m.id DESC",
+        "MATCH (n:P) RETURN {id: n.id, name: n.name} AS m ORDER BY m.id DESC LIMIT 3",
+        "MATCH (n:P) RETURN n AS m ORDER BY m.id DESC",
+    ] {
+        let (_, rows) = run(statement).await;
+        let names: Vec<bool> = rows.iter().map(|row| row.contains("\"b\"")).collect();
+        assert_eq!(names, vec![true, false], "{statement}: {rows:?}");
+    }
+    // The paged path, which the Bolt and HTTP servers use, sorts the same.
+    for statement in [
+        "MATCH (n:P) RETURN n {.name} AS m ORDER BY m.name DESC",
+        "MATCH (n:P) WHERE n.name IN ['a', 'b'] RETURN n {.name, tag: 'x'} AS m ORDER BY m.name DESC",
+        "MATCH (n:P) RETURN {name: n.name} AS m ORDER BY m.name DESC LIMIT 3",
+    ] {
+        let page = shard
+            .execute_cypher_rows_page(QueryContext::new("reddit-home", "page"), statement, None, 10)
+            .await
+            .unwrap_or_else(|error| panic!("paged {statement}: {error}"));
+        let names: Vec<bool> = page
+            .rows
+            .iter()
+            .map(|row| format!("{:?}", row.values).contains("\"b\""))
+            .collect();
+        assert_eq!(names, vec![true, false], "paged {statement}");
+    }
+    let (columns, _) = run("MATCH (n:P {name: 'a'}) RETURN n {.name}").await;
+    assert_eq!(columns, vec!["n".to_string()]);
+    let error = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "q"),
+            "WITH 1 AS x RETURN x {.a} AS m",
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    // Refused, as Neo4j refuses it (there before running).
+    assert!(error.contains("needs a map, node, relationship"), "{error}");
+}
+
+/// A closed store leaves none of its blocks in the shared cache: its
+/// entries are keyed by an opener id never reused, so nothing could read
+/// them again (`OpenerCache`).
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn a_closed_store_leaves_nothing_in_the_shared_cache() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    {
+        let shard = open_test_shard("graph/opener-cache", Arc::clone(&object_store)).await;
+        shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", "setup"),
+                "UNWIND range(1, 2000) AS i CREATE (:N {id: i, pad: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'})",
+            )
+            .await
+            .unwrap();
+        shard.close().await.unwrap();
+    }
+    {
+        // Reopened, the read goes through the store's SSTs and the cache.
+        let shard = open_test_shard("graph/opener-cache", Arc::clone(&object_store)).await;
+        let rows = shard
+            .execute_cypher_rows(
+                QueryContext::new("reddit-home", "read"),
+                "MATCH (n:N) RETURN count(n.pad)",
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.rows.len(), 1);
+        shard.close().await.unwrap();
+    }
+    let (clean, evicted) = crate::core::config::closed_stores_left_nothing_cached();
+    assert!(
+        evicted > 0,
+        "the store read through the cache, so it inserted keys"
+    );
+    assert!(clean, "a closed store's keys are still cached");
+}
+
+/// A write reads a variable-length pattern one row per path, as Cypher
+/// defines it (`mark_write_trails`): on a diamond 1 -> {2, 3} -> 4, node 4 is
+/// two paths. Every expectation is Neo4j 5.26's for the same statements.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn writes_read_variable_length_patterns_one_row_per_path() {
+    let shard = open_early_release_shard("graph/write-trails").await;
+    let write = |key: &'static str, statement: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(QueryContext::new("reddit-home", key), statement)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        }
+    };
+    let rows = |statement: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "read"), statement)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"))
+                .rows
+                .into_iter()
+                .map(|row| format!("{:?}", row.values))
+                .collect::<Vec<_>>()
+        }
+    };
+    write(
+        "diamond",
+        "CREATE (a {id: 1})-[:T]->(b {id: 2})-[:T]->(d {id: 4}), (a)-[:T]->(c {id: 3})-[:T]->(d)",
+    )
+    .await;
+    write(
+        "create",
+        "MATCH (a {id: 1})-[:T*1..2]->(b) CREATE (:X {b: b.id})",
+    )
+    .await;
+    assert_eq!(
+        rows("MATCH (x:X) RETURN x.b ORDER BY x.b").await,
+        vec![
+            "[Property(Integer(2))]",
+            "[Property(Integer(3))]",
+            "[Property(Integer(4))]",
+            "[Property(Integer(4))]"
+        ]
+    );
+    write(
+        "count",
+        "MATCH (a {id: 1})-[:T*1..2]->(b) SET b.n = coalesce(b.n, 0) + 1",
+    )
+    .await;
+    write(
+        "count-with",
+        "MATCH (a {id: 1})-[:T*1..2]->(b) WITH b SET b.w = coalesce(b.w, 0) + 1",
+    )
+    .await;
+    write(
+        "distinct",
+        "MATCH (a {id: 1})-[:T*1..2]->(b) WITH DISTINCT b SET b.dd = coalesce(b.dd, 0) + 1",
+    )
+    .await;
+    assert_eq!(
+        rows("MATCH (n {id: 4}) RETURN n.n, n.w, n.dd").await,
+        vec!["[Property(Integer(2)), Property(Integer(2)), Property(Integer(1))]"]
+    );
+    // A bound list and a named path hold the whole path, middle included.
+    write(
+        "list",
+        "MATCH (a {id: 1})-[r:T*1..2]->(b) CREATE (:Y {len: size(r)})",
+    )
+    .await;
+    assert_eq!(
+        rows("MATCH (y:Y) RETURN y.len ORDER BY y.len").await,
+        vec![
+            "[Property(Integer(1))]",
+            "[Property(Integer(1))]",
+            "[Property(Integer(2))]",
+            "[Property(Integer(2))]"
+        ]
+    );
+    write(
+        "path-nodes",
+        "MATCH p = (a {id: 1})-[:T*2]->(b {id: 4}) UNWIND nodes(p) AS n SET n.visited = true",
+    )
+    .await;
+    assert_eq!(
+        rows("MATCH (n) WHERE n.visited RETURN n.id ORDER BY n.id").await,
+        vec![
+            "[VertexId(1)]",
+            "[VertexId(2)]",
+            "[VertexId(3)]",
+            "[VertexId(4)]"
+        ]
+    );
+    write(
+        "path-relationships",
+        "MATCH p = (a {id: 1})-[:T*2]->(b {id: 4}) UNWIND relationships(p) AS r SET r.seen = true",
+    )
+    .await;
+    assert_eq!(
+        rows("MATCH ()-[r:T]->() WHERE r.seen RETURN count(r)").await,
+        vec!["[Count(4)]"]
+    );
+}
+
+/// A write without a MATCH gives its following segment one row even when it
+/// names nothing: `CREATE (:T) WITH 1 AS one MATCH (t:T) SET …` ran the
+/// MATCH over no rows, returned nothing and silently skipped the SET.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn an_anonymous_write_feeds_its_next_segment_one_row() {
+    let shard = open_early_release_shard("graph/anonymous-write-segments").await;
+    let rows = |output: QueryOutput| match output {
+        QueryOutput::Rows(rows) => rows
+            .rows
+            .iter()
+            .map(|row| format!("{:?}", row.values))
+            .collect::<Vec<_>>(),
+        other => panic!("expected rows, got {other:?}"),
+    };
+    let cases = [
+        (
+            "CREATE (:T {x: 1}) WITH 1 AS one MATCH (t:T) SET t.x = 'text' RETURN t.x",
+            vec![r#"[Property(String("text"))]"#],
+        ),
+        (
+            "CREATE (:T5 {x: 1}) WITH 1 AS one MATCH (t:T5) DELETE t RETURN count(*)",
+            vec!["[Count(1)]"],
+        ),
+        (
+            "MERGE (:R {id: 77}) WITH 1 AS one MATCH (t:R) SET t.m = 1 RETURN count(t)",
+            vec!["[Count(1)]"],
+        ),
+        (
+            "CREATE (:S4) WITH 1 AS one CREATE (:S4) WITH 1 AS two MATCH (t:S4) RETURN count(t)",
+            vec!["[Count(2)]"],
+        ),
+        // Already right, and must stay one row.
+        (
+            "CREATE (:U {x: 1}) RETURN 1 AS one",
+            vec!["[Property(Integer(1))]"],
+        ),
+    ];
+    for (index, (statement, expected)) in cases.into_iter().enumerate() {
+        let output = shard
+            .execute_cypher(
+                QueryContext::new("reddit-home", format!("seg-{index}")),
+                statement,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        assert_eq!(rows(output), expected, "{statement}");
+    }
+    let after = |statement: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "seg-after"), statement)
+                .await
+                .unwrap()
+                .rows
+                .iter()
+                .map(|row| format!("{:?}", row.values))
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        after("MATCH (t:T) RETURN t.x").await,
+        vec![r#"[Property(String("text"))]"#]
+    );
+    assert_eq!(
+        after("MATCH (t:T5) RETURN count(t)").await,
+        vec!["[Count(0)]"]
+    );
+    assert_eq!(
+        after("MATCH (t:R) RETURN t.m").await,
+        vec!["[Property(Integer(1))]"]
+    );
+}
+
+/// Cypher integers are 64-bit signed: a result past the range is Neo4j's
+/// "long overflow", never a value; floats convert as Java's `(long)` does.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn integer_arithmetic_stays_in_the_64_bit_range() {
+    let shard = open_early_release_shard("graph/integer-overflow").await;
+    let run = |statement: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", "overflow"), statement)
+                .await
+                .map(|rows| format!("{:?}", rows.rows[0].values))
+        }
+    };
+    for statement in [
+        "RETURN 9223372036854775807 + 1 > 0",
+        "RETURN 9223372036854775807 * 2",
+        "RETURN -9223372036854775808 - 1",
+        "RETURN -(-9223372036854775808)",
+    ] {
+        let error = run(statement).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("long overflow (ArithmeticError)"),
+            "{statement}: {error}"
+        );
+    }
+    assert!(run("RETURN 1 / 0")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("(ArithmeticError)"));
+    assert_eq!(
+        run("RETURN toInteger(9.3e18), toInteger(-9.3e18)")
+            .await
+            .unwrap(),
+        "[Property(Integer(9223372036854775807)), Property(SignedInteger(-9223372036854775808))]"
+    );
+    assert_eq!(
+        run("RETURN abs(-9223372036854775808)").await.unwrap(),
+        "[Property(SignedInteger(-9223372036854775808))]"
+    );
+    // Nothing out of range can be stored.
+    shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "overflow-create"),
+            "CREATE (:Ov {v: 9223372036854775807})",
+        )
+        .await
+        .unwrap();
+    assert!(shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "overflow-set"),
+            "MATCH (n:Ov) SET n.w = n.v + 1",
+        )
+        .await
+        .is_err());
+    assert_eq!(run("MATCH (n:Ov) RETURN n.w").await.unwrap(), "[Null]");
+}
+
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn set_runs_evaluate_values_before_applying_as_neo4j() {
+    // Answers from Neo4j 5.26: consecutive `x.p = …` items on one variable,
+    // and each `x += {…}` / `x = {…}` item, evaluate every value before any
+    // is applied; anything else applies item by item.
+    let shard = open_early_release_shard("graph/set-runs").await;
+    // A request id names one write: a repeat of it is a retry, so every
+    // statement gets its own.
+    let mut request = 0;
+    let mut context = || {
+        request += 1;
+        QueryContext::new("reddit-home", format!("set-runs-{request}"))
+    };
+    for (set, read, expected) in [
+        (
+            "MATCH (n:S {id: 1}) SET n.a = n.a * 2, n.w = n.a",
+            "MATCH (n:S {id: 1}) RETURN n.a, n.w",
+            "[2, 1]",
+        ),
+        (
+            "MATCH (n:S {id: 1}) SET n.a = n.b, n.b = n.a",
+            "MATCH (n:S {id: 1}) RETURN n.a, n.b",
+            "[2, 1]",
+        ),
+        (
+            "MATCH (n:S {id: 1}) SET n += {a: n.b, b: n.a}",
+            "MATCH (n:S {id: 1}) RETURN n.a, n.b",
+            "[2, 1]",
+        ),
+        (
+            "MATCH (n:S {id: 1}) SET n.a = 3, n.b = 4 SET n += {a: n.b, b: n.a}",
+            "MATCH (n:S {id: 1}) RETURN n.a, n.b",
+            "[4, 3]",
+        ),
+        (
+            "MATCH (n:S {id: 1}) SET n = {id: 1, c: n.a, d: n.b}",
+            "MATCH (n:S {id: 1}) RETURN n.id, n.a, n.b, n.c, n.d",
+            "[1, null, null, 1, 2]",
+        ),
+        (
+            "MATCH (n:S {id: 1}) SET n += {id: 1, a: 5}, n.id = 1",
+            "MATCH (n:S {id: 1}) RETURN n.id, n.a, n.b",
+            "[1, 5, 2]",
+        ),
+        (
+            "MATCH (n:S {id: 1}) SET n += {e: 7}, n.f = n.e",
+            "MATCH (n:S {id: 1}) RETURN n.f",
+            "[7]",
+        ),
+        (
+            "MATCH (n:S {id: 1}) SET n.a = 2 SET n.b = n.a",
+            "MATCH (n:S {id: 1}) RETURN n.a, n.b",
+            "[2, 2]",
+        ),
+        (
+            "MATCH (n:S {id: 1}) SET n.a = 9, n.b = n.a + 0, n.c = n.b",
+            "MATCH (n:S {id: 1}) RETURN n.a, n.b, n.c",
+            "[9, 1, 2]",
+        ),
+        (
+            "MATCH (n:S {id: 1}) SET n.a = null, n.b = n.a",
+            "MATCH (n:S {id: 1}) RETURN n.a, n.b",
+            "[null, 1]",
+        ),
+        (
+            "MATCH (n:S {id: 1}) SET n.a = 9, n.k = size(keys(n))",
+            "MATCH (n:S {id: 1}) RETURN n.k",
+            "[3]",
+        ),
+        (
+            "MATCH (n:S {id: 1}), (m:S {id: 2}) SET n.a = m.a, m.a = n.a",
+            "MATCH (n:S {id: 1}), (m:S {id: 2}) RETURN n.a, m.a",
+            "[10, 10]",
+        ),
+        (
+            "MATCH (n:S {id: 1}), (m:S {id: 2}) SET n.a = 5, m.x = n.a, n.b = n.a",
+            "MATCH (n:S {id: 1}), (m:S {id: 2}) RETURN n.a, m.x, n.b",
+            "[5, 5, 5]",
+        ),
+        (
+            "MATCH (n:S {id: 1}) WITH n, n AS same SET n.a = 8, same.b = n.a",
+            "MATCH (n:S {id: 1}) RETURN n.a, n.b",
+            "[8, 8]",
+        ),
+        (
+            "MATCH (:S {id: 1})-[r:R]->(m) SET r.w = 5, r.u = r.w, m.z = r.w",
+            "MATCH (:S {id: 1})-[r:R]->(m) RETURN r.w, r.u, m.z",
+            "[5, 0, 5]",
+        ),
+    ] {
+        shard
+            .execute_cypher(context(), "MATCH (x) DETACH DELETE x")
+            .await
+            .unwrap();
+        shard
+            .execute_cypher(
+                context(),
+                "CREATE (:S {id: 1, a: 1, b: 2})-[:R {w: 0}]->(:S {id: 2, a: 10})",
+            )
+            .await
+            .unwrap();
+        shard
+            .execute_cypher(context(), set)
+            .await
+            .unwrap_or_else(|error| panic!("{set}: {error}"));
+        let result = shard
+            .execute_cypher_rows(context(), read)
+            .await
+            .unwrap_or_else(|error| panic!("{read}: {error}"));
+        let values: Vec<String> = result
+            .rows
+            .first()
+            .unwrap_or_else(|| panic!("{set}: {read} found nothing"))
+            .values
+            .iter()
+            .map(|value| match value {
+                QueryValue::Null => "null".to_string(),
+                QueryValue::Property(VertexPropertyValue::Integer(i)) | QueryValue::VertexId(i) => {
+                    i.to_string()
+                }
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(format!("[{}]", values.join(", ")), expected, "{set}");
+    }
+    // The integer `id` that names a node can be given again, never changed
+    // or removed; a refused statement writes nothing.
+    for set in [
+        "MATCH (n:S {id: 1}) SET n.a = 7, n.id = 2",
+        "MATCH (n:S {id: 1}) SET n.a = 7, n += {id: 2}",
+        "MATCH (n:S {id: 1}) SET n.a = 7, n = {a: 7}",
+        "MATCH (n:S {id: 1}) SET n.a = 7, n = {id: '1', a: 7}",
+        "MATCH (n:S {id: 1}) SET n.a = 7, n.id = null",
+        "MATCH (n:S {id: 1})-[r:R]->() SET n.a = 7, r.id = 1",
+    ] {
+        let error = shard
+            .execute_cypher(context(), set)
+            .await
+            .expect_err(set)
+            .to_string();
+        assert!(
+            error.contains("node id") || error.contains("integer id"),
+            "{set}: {error}"
+        );
+        let result = shard
+            .execute_cypher_rows(context(), "MATCH (n:S {id: 1}) RETURN n.a")
+            .await
+            .unwrap();
+        assert_eq!(
+            format!("{:?}", result.rows[0].values),
+            "[Property(Integer(1))]",
+            "{set}"
+        );
+    }
+    // Property names are case-sensitive, as in Neo4j: `ID` is another
+    // property, written beside the `id` that names the node.
+    shard
+        .execute_cypher(context(), "MATCH (n:S {id: 1}) SET n.ID = 5")
+        .await
+        .unwrap();
+    let result = shard
+        .execute_cypher_rows(context(), "MATCH (n:S {id: 1}) RETURN n.ID, n.id")
+        .await
+        .unwrap();
+    assert_eq!(
+        format!("{:?}", result.rows[0].values),
+        "[Property(Integer(5)), VertexId(1)]"
+    );
+}
+
+/// Neo4j 5.26's answers: a NaN equals nothing, itself included, so each is
+/// its own DISTINCT value and group; `sum` and `avg` take durations, and every
+/// numeric aggregate takes DISTINCT; constant operators are property values.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn nan_distinct_aggregates_and_constant_properties_match_neo4j() {
+    let shard = open_early_release_shard("graph/nan-distinct").await;
+    let mut request = 0;
+    let mut context = || {
+        request += 1;
+        QueryContext::new("reddit-home", format!("nan-distinct-{request}"))
+    };
+    let mut rows = Vec::new();
+    for statement in [
+        "UNWIND [0.0/0.0, 0.0/0.0, 1] AS x RETURN count(DISTINCT x) AS c",
+        "UNWIND [0.0/0.0, 0.0/0.0, 1] AS x RETURN size(collect(DISTINCT x)) AS c",
+        "UNWIND [[0.0/0.0], [0.0/0.0]] AS l RETURN count(DISTINCT l) AS c",
+        "UNWIND [{a: 0.0/0.0}, {a: 0.0/0.0}] AS m RETURN count(DISTINCT m) AS c",
+        "UNWIND [0.0/0.0, 0.0/0.0, 1] AS x WITH x, count(*) AS n RETURN count(*) AS c",
+        "UNWIND [0.0/0.0, 0.0/0.0] AS x WITH DISTINCT x RETURN count(*) AS c",
+        "UNWIND [1, 1.0, 2, null] AS x RETURN sum(DISTINCT x) AS s, avg(DISTINCT x) AS a, \
+         stDevP(DISTINCT x) AS sp, min(DISTINCT x) AS mn, max(DISTINCT x) AS mx",
+        "UNWIND [1.0, 1, 2] AS x RETURN sum(DISTINCT x) AS s",
+        "UNWIND [1, 2, 2] AS x RETURN sum(DISTINCT x) AS a, sum(x) AS b",
+        "UNWIND [] AS x RETURN sum(DISTINCT x) AS s, avg(DISTINCT x) AS a",
+        "UNWIND [duration('P1D'), duration('PT12H')] AS d WITH sum(d) AS s, avg(d) AS a \
+         RETURN toString(s), toString(a)",
+        "UNWIND [duration('P1M'), duration('P2M'), duration('P1D')] AS d \
+         WITH sum(d) AS s, avg(d) AS a RETURN toString(s), toString(a)",
+        "UNWIND [duration('PT1.5S'), null, duration('-PT0.7S')] AS d \
+         WITH sum(d) AS s, avg(d) AS a RETURN toString(s), toString(a)",
+        "UNWIND [duration('P1D'), duration('P1D'), duration('PT1H')] AS d \
+         WITH sum(DISTINCT d) AS s, avg(DISTINCT d) AS a RETURN toString(s), toString(a)",
+        "UNWIND [duration('P1M'), duration('P0D'), duration('P0D')] AS d \
+         WITH avg(d) AS a RETURN toString(a)",
+    ] {
+        let result = shard
+            .execute_cypher_rows(context(), statement)
+            .await
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        rows.push(
+            result.rows[0]
+                .values
+                .iter()
+                .map(|value| match value {
+                    QueryValue::Count(n)
+                    | QueryValue::Property(VertexPropertyValue::Integer(n)) => n.to_string(),
+                    QueryValue::Float(f) | QueryValue::Property(VertexPropertyValue::Float(f)) => {
+                        format!("{:?}", f.0)
+                    }
+                    QueryValue::Property(VertexPropertyValue::String(s)) => s.clone(),
+                    QueryValue::Null => "null".to_string(),
+                    other => format!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    }
+    let expected = [
+        "3",
+        "3",
+        "2",
+        "2",
+        "3",
+        "2",
+        "3 1.5 0.5 1 2",
+        "3.0",
+        "3 5",
+        "0 null",
+        "P1DT12H PT18H",
+        "P3M1D P1MT8H",
+        "PT0.8S PT0.4S",
+        "P1DT1H PT12H30M",
+        "P10DT3H29M42S",
+    ];
+    for ((row, expected), statement) in rows.iter().zip(&expected).zip(0..) {
+        assert_eq!(row, expected, "statement {statement}");
+    }
+    // Mixing numbers and durations is an error, as in Neo4j.
+    for statement in [
+        "UNWIND [duration('P1D'), 1] AS d RETURN sum(d) AS s",
+        "UNWIND [1, duration('P1D')] AS d RETURN avg(d) AS s",
+        "UNWIND [3, 3, 'a'] AS x RETURN sum(DISTINCT x) AS s",
+    ] {
+        shard
+            .execute_cypher_rows(context(), statement)
+            .await
+            .expect_err(statement);
+    }
+    // Operators on constants are property values; a NaN result is refused,
+    // as a NaN parameter is.
+    shard
+        .execute_cypher(
+            context(),
+            "CREATE (:W {x: 1 + 1, y: 2.0 * 3, z: 'a' + 'b'})",
+        )
+        .await
+        .unwrap();
+    let result = shard
+        .execute_cypher_rows(context(), "MATCH (w:W {x: 1 + 1}) RETURN w.x, w.y, w.z")
+        .await
+        .unwrap();
+    assert_eq!(
+        format!("{:?}", result.rows[0].values),
+        "[Property(Integer(2)), Property(Float(QueryFloat(6.0))), Property(String(\"ab\"))]"
+    );
+    shard
+        .execute_cypher(context(), "CREATE (:W {x: 0.0 / 0.0})")
+        .await
+        .expect_err("a NaN property value");
+}
+
+/// TCK refusals lifted, with Neo4j 5.26's answers: floats with no digit
+/// before the point; `IN` with a list on the left; string predicates on
+/// non-strings (null); `SET n += {}`; `SET x = <map, node or relationship>`.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn set_from_expressions_and_lifted_refusals_match_neo4j() {
+    let shard = open_early_release_shard("graph/set-from").await;
+    let mut request = 0;
+    let mut context = || {
+        request += 1;
+        QueryContext::new("reddit-home", format!("set-from-{request}"))
+    };
+    let show = |value: &QueryValue| match value {
+        QueryValue::Count(n) | QueryValue::Property(VertexPropertyValue::Integer(n)) => {
+            n.to_string()
+        }
+        QueryValue::Float(f) | QueryValue::Property(VertexPropertyValue::Float(f)) => {
+            format!("{:?}", f.0)
+        }
+        QueryValue::Property(VertexPropertyValue::String(s)) => s.clone(),
+        QueryValue::Bool(b) | QueryValue::Property(VertexPropertyValue::Bool(b)) => b.to_string(),
+        QueryValue::Null => "null".to_string(),
+        other => format!("{other:?}"),
+    };
+    for (statement, expected) in [
+        ("RETURN .1e-5 AS a, -.1E-5 AS b, .5 AS c", vec!["1e-6 -1e-6 0.5"]),
+        (
+            "RETURN [1] IN [1, 2] AS a, [] IN [] AS b, [] IN [1, []] AS c, \
+             [[]] IN [1, [[]]] AS d, [1] IN [null] AS e",
+            vec!["false false true true null"],
+        ),
+        (
+            "WITH [1, 3.14, true, [], {}, null] AS operands UNWIND operands AS op1 \
+             UNWIND operands AS op2 WITH op1 STARTS WITH op2 AS v RETURN v, count(*) AS c",
+            vec!["null 36"],
+        ),
+        (
+            "WITH ['abc', [1]] AS l UNWIND l AS x RETURN x ENDS WITH 'c' AS s, 'abc' CONTAINS x AS c",
+            vec!["true true", "null null"],
+        ),
+    ] {
+        let result = shard
+            .execute_cypher_rows(context(), statement)
+            .await
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        let rows: Vec<String> = result
+            .rows
+            .iter()
+            .map(|row| row.values.iter().map(show).collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(rows, expected, "{statement}");
+    }
+    shard
+        .execute_cypher(
+            context(),
+            "CREATE (:X {name: 'A', name2: 'B'}), \
+             (:A {name: 'A', v: 1})-[:T {k: 1}]->(:B {name: 'B', w: 2})",
+        )
+        .await
+        .unwrap();
+    for (write, read, expected) in [
+        (
+            "MATCH (n:X) SET n += {}",
+            "MATCH (n:X) RETURN n.name, n.name2",
+            "A B",
+        ),
+        (
+            "MATCH (a:A), (b:B) SET b = a",
+            "MATCH (b:B) RETURN b.name, b.v, b.w",
+            "A 1 null",
+        ),
+        (
+            "MATCH (a:A), (b:B) SET b += {w: 5} SET a += b",
+            "MATCH (a:A) RETURN a.name, a.v, a.w",
+            "A 1 5",
+        ),
+        (
+            "WITH {x: 1, v: null} AS m MATCH (a:A) SET a += m",
+            "MATCH (a:A) RETURN a.name, a.v, a.w, a.x",
+            "A null 5 1",
+        ),
+        (
+            "WITH {x: 2, z: 'q'} AS m MATCH (a:A) SET a = m",
+            "MATCH (a:A) RETURN a.name, a.x, a.z",
+            "null 2 q",
+        ),
+        (
+            "MATCH (a:A)-[r:T]->() SET a = r",
+            "MATCH (a:A) RETURN a.k, a.x",
+            "1 null",
+        ),
+        (
+            "MATCH (a:A)-[r:T]->(b) SET r = b",
+            "MATCH ()-[r:T]->() RETURN r.name, r.v, r.w, r.k",
+            "A 1 5 null",
+        ),
+        (
+            "MATCH (a:A)-[r:T]->() SET r += properties(a)",
+            "MATCH ()-[r:T]->() RETURN r.name, r.w, r.k",
+            "A 5 1",
+        ),
+    ] {
+        shard
+            .execute_cypher(context(), write)
+            .await
+            .unwrap_or_else(|error| panic!("{write}: {error}"));
+        let result = shard.execute_cypher_rows(context(), read).await.unwrap();
+        let row = result.rows[0]
+            .values
+            .iter()
+            .map(show)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(row, expected, "{write}");
+    }
+    for write in [
+        "MATCH (a:A) SET a = 1",
+        "MATCH (a:A) SET a = null",
+        "MATCH (a:A) OPTIONAL MATCH (z:Nope) SET a += z",
+    ] {
+        shard
+            .execute_cypher(context(), write)
+            .await
+            .expect_err(write);
+    }
+    // A node's integer id can be given again by a copy, never changed.
+    shard
+        .execute_cypher(context(), "CREATE (:I {id: 50, a: 1}), (:I {id: 51, b: 2})")
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(
+            context(),
+            "MATCH (x:I {id: 50}) WITH x, {id: 50, c: 3} AS m SET x = m",
+        )
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(context(), "MATCH (x:I {id: 50}), (y:I {id: 51}) SET x = y")
+        .await
+        .expect_err("SET x = y would change x's id");
+    let result = shard
+        .execute_cypher_rows(context(), "MATCH (x:I {id: 50}) RETURN x.a, x.c")
+        .await
+        .unwrap();
+    let row = result.rows[0]
+        .values
+        .iter()
+        .map(show)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(row, "null 3");
+}
+
+/// Neo4j 5.26's answers: `DELETE <expression>` deletes the node,
+/// relationship or path a list element or map value holds (TCK Delete5);
+/// `CREATE (a {…}) SET a.p = <expression of a>` reads the values just
+/// created, a SET run before it applies (TCK Set1 [6], [7]).
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn delete_expressions_and_create_then_set_match_neo4j() {
+    let shard = open_early_release_shard("graph/delete-expressions").await;
+    let request = std::cell::Cell::new(0);
+    let context = || {
+        request.set(request.get() + 1);
+        QueryContext::new(
+            "reddit-home",
+            format!("delete-expressions-{}", request.get()),
+        )
+    };
+    let show = |value: &QueryValue| match value {
+        QueryValue::Count(n) | QueryValue::Property(VertexPropertyValue::Integer(n)) => {
+            n.to_string()
+        }
+        QueryValue::Property(VertexPropertyValue::List(items)) => format!("{items:?}"),
+        QueryValue::Null => "null".to_string(),
+        other => format!("{other:?}"),
+    };
+    let column = |statement: &'static str| {
+        let shard = &shard;
+        let context = context();
+        async move {
+            let result = shard
+                .execute_cypher_rows(context, statement)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+            result
+                .rows
+                .iter()
+                .map(|row| row.values.iter().map(show).collect::<Vec<_>>().join(" "))
+                .collect::<Vec<_>>()
+        }
+    };
+    for (write, read, expected) in [
+        (
+            "CREATE (u:User {k: 1})-[:FRIEND {w: 1}]->(:F {k: 10}), \
+             (u)-[:FRIEND {w: 2}]->(:F {k: 20}), (v:User {k: 2})-[:FRIEND {w: 3}]->(:F {k: 30})",
+            "MATCH (f:F) RETURN f.k ORDER BY f.k",
+            vec!["10", "20", "30"],
+        ),
+        (
+            "MATCH (:User)-[:FRIEND]->(n) WITH n ORDER BY n.k WITH collect(n) AS friends \
+             DETACH DELETE friends[0]",
+            "MATCH (f:F) RETURN f.k ORDER BY f.k",
+            vec!["20", "30"],
+        ),
+        (
+            "MATCH (:User)-[r:FRIEND]->() WITH r ORDER BY r.w WITH collect(r) AS fs DELETE fs[0]",
+            "MATCH ()-[r:FRIEND]->() RETURN r.w",
+            vec!["3"],
+        ),
+        (
+            "MATCH (u:User {k: 2}) WITH {key: u} AS m DETACH DELETE m.key",
+            "MATCH (u:User) RETURN u.k",
+            vec!["1"],
+        ),
+        (
+            "CREATE (:P {k: 5})-[:S]->(:P {k: 6})",
+            "MATCH (p:P) RETURN count(p)",
+            vec!["2"],
+        ),
+        (
+            "MATCH p = (:P {k: 5})-[:S]->(:P) WITH {key: collect(p)} AS pc DELETE pc.key[0]",
+            "MATCH (p:P) RETURN count(p)",
+            vec!["0"],
+        ),
+        (
+            "MATCH (f:F) WITH f, null AS z DELETE z",
+            "MATCH (f:F) RETURN count(f)",
+            vec!["2"],
+        ),
+    ] {
+        shard
+            .execute_cypher(context(), write)
+            .await
+            .unwrap_or_else(|error| panic!("{write}: {error}"));
+        assert_eq!(column(read).await, expected, "{write}");
+    }
+    shard
+        .execute_cypher(context(), "CREATE (:Q {k: 1})-[:T]->(:Q {k: 2})")
+        .await
+        .unwrap();
+    // A plain DELETE refuses a node that still has a relationship.
+    for write in [
+        "MATCH (q:Q {k: 1}) DELETE [q][0]",
+        "MATCH (x) DELETE 1 + 1",
+        "MATCH (f:F) WITH [f] AS l DELETE l",
+    ] {
+        shard
+            .execute_cypher(context(), write)
+            .await
+            .expect_err(write);
+    }
+    for (write, read, expected) in [
+        (
+            "CREATE (a:N1 {numbers: [1, 2, 3]}) SET a.numbers = a.numbers + [4, 5]",
+            "MATCH (a:N1) RETURN a.numbers",
+            "List([Property(Integer(1)), Property(Integer(2)), Property(Integer(3)), \
+             Property(Integer(4)), Property(Integer(5))])",
+        ),
+        (
+            "CREATE (a:N2 {v: 2}) SET a.v = a.v * 10, a.w = a.v",
+            "MATCH (a:N2) RETURN a.v, a.w",
+            "20 2",
+        ),
+        (
+            "CREATE (a:N3 {v: 2}) SET a.v = a.v * 10 SET a.w = a.v",
+            "MATCH (a:N3) RETURN a.v, a.w",
+            "20 20",
+        ),
+        (
+            "CREATE (a:N4 {v: 3}), (b:N5 {v: 4}) SET b.s = a.v + b.v",
+            "MATCH (b:N5) RETURN b.s",
+            "7",
+        ),
+    ] {
+        shard
+            .execute_cypher(context(), write)
+            .await
+            .unwrap_or_else(|error| panic!("{write}: {error}"));
+        assert_eq!(column(read).await, vec![expected], "{write}");
+    }
+}
+
+/// `allShortestPaths` as Neo4j 5.26 answers it: every shortest path, a row
+/// each, parallel relationships making distinct paths, in either direction
+/// when undirected.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn all_shortest_paths_match_neo4j() {
+    let shard = open_early_release_shard("graph/all-shortest-paths").await;
+    shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "setup"),
+            "CREATE (a:A {k: 1}), (b:A {k: 2}), (c:A {k: 3}), (d:A {k: 4}), (e:A {k: 5}), \
+             (a)-[:R {w: 1}]->(b), (a)-[:R {w: 2}]->(b), (b)-[:R {w: 3}]->(a), \
+             (a)-[:R {w: 4}]->(a), (b)-[:R {w: 5}]->(c), (a)-[:R {w: 6}]->(d), \
+             (d)-[:R {w: 7}]->(c), (c)-[:S {w: 8}]->(e), (d)-[:S {w: 9}]->(e)",
+        )
+        .await
+        .unwrap();
+    let mut request = 0;
+    for (statement, expected) in [
+        (
+            "MATCH p = allShortestPaths((a:A {k: 1})-[:R*]->(c:A {k: 3})) \
+             RETURN [r IN relationships(p) | r.w] AS ws ORDER BY ws",
+            vec!["[1, 5]", "[2, 5]", "[6, 7]"],
+        ),
+        (
+            "MATCH p = allShortestPaths((c:A {k: 3})<-[:R*]-(a:A {k: 1})) \
+             RETURN [n IN nodes(p) | n.k] AS ks ORDER BY ks",
+            vec!["[3, 2, 1]", "[3, 2, 1]", "[3, 4, 1]"],
+        ),
+        (
+            "MATCH p = allShortestPaths((a:A {k: 2})-[*]-(d:A {k: 4})) \
+             RETURN [r IN relationships(p) | r.w] AS ws ORDER BY ws",
+            vec!["[1, 6]", "[2, 6]", "[3, 6]", "[5, 7]"],
+        ),
+        (
+            "MATCH allShortestPaths((a:A {k: 1})-[:R|S*]->(e:A {k: 5})) RETURN count(*) AS c",
+            vec!["[1]"],
+        ),
+        (
+            "MATCH p = allShortestPaths((a:A {k: 3})-[:R*]->(b:A {k: 1})) RETURN count(p) AS c",
+            vec!["[0]"],
+        ),
+        (
+            "MATCH p = allShortestPaths((a:A {k: 1})-[:R*0..]->(b:A {k: 1})) RETURN length(p) AS l",
+            vec!["[0]"],
+        ),
+    ] {
+        request += 1;
+        let result = shard
+            .execute_cypher_rows(
+                QueryContext::new("reddit-home", format!("asp-{request}")),
+                statement,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        let rows: Vec<String> = result
+            .rows
+            .iter()
+            .map(|row| {
+                let show = |value: &QueryValue| match value {
+                    QueryValue::Count(n)
+                    | QueryValue::Property(VertexPropertyValue::Integer(n)) => n.to_string(),
+                    QueryValue::List(items) => format!(
+                        "[{}]",
+                        items
+                            .iter()
+                            .map(|item| match item {
+                                QueryValue::Property(VertexPropertyValue::Integer(n)) => {
+                                    n.to_string()
+                                }
+                                other => format!("{other:?}"),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    other => format!("{other:?}"),
+                };
+                match &row.values[..] {
+                    [value @ QueryValue::List(_)] => show(value),
+                    values => format!(
+                        "[{}]",
+                        values.iter().map(show).collect::<Vec<_>>().join(", ")
+                    ),
+                }
+            })
+            .collect();
+        assert_eq!(rows, expected, "{statement}");
+    }
+}
+
+/// SKIP and LIMIT take any expression without variables, evaluated once per
+/// execution, as Neo4j 5.26 does (TCK ReturnSkipLimit1 [3], 2 [6]).
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn skip_and_limit_take_variable_free_expressions() {
+    let shard = open_early_release_shard("graph/skip-limit-expressions").await;
+    let rows = |statement: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", statement), statement)
+                .await
+                .map(|result| {
+                    result
+                        .rows
+                        .iter()
+                        .map(|row| format!("{:?}", row.values))
+                        .collect::<Vec<_>>()
+                })
+        }
+    };
+    let int = |v: u64| format!("[Property(Integer({v}))]");
+    assert_eq!(
+        rows("UNWIND range(1, 10) AS i RETURN i SKIP size([1, 2]) LIMIT abs(-3)")
+            .await
+            .unwrap(),
+        vec![int(3), int(4), int(5)]
+    );
+    assert_eq!(
+        rows(
+            "UNWIND range(1, 10) AS i RETURN i SKIP toInteger(sqrt(16)) LIMIT toInteger(ceil(1.2))"
+        )
+        .await
+        .unwrap(),
+        vec![int(5), int(6)]
+    );
+    assert_eq!(
+        rows("UNWIND range(1, 4) AS i RETURN i SKIP toInteger(rand() * 0)")
+            .await
+            .unwrap()
+            .len(),
+        4
+    );
+    for refused in [
+        "UNWIND range(1, 4) AS i RETURN i LIMIT 1.5",
+        "UNWIND range(1, 4) AS i RETURN i LIMIT -1",
+        "UNWIND range(1, 4) AS i RETURN i SKIP toFloat(1)",
+    ] {
+        assert!(rows(refused).await.is_err(), "{refused}");
+    }
+}
+
+/// Neo4j 5.26's answers: a DELETE clause's nodes are checked for remaining
+/// relationships after the whole statement's actions (`DELETE n, r` with the
+/// node first); a CREATE value may read a node of an earlier path of the
+/// same clause (TCK With2 [1]), not one of its own path.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn delete_order_and_create_references_match_neo4j() {
+    let shard = open_early_release_shard("graph/delete-order").await;
+    let request = std::cell::Cell::new(0);
+    let context = || {
+        request.set(request.get() + 1);
+        QueryContext::new("reddit-home", format!("delete-order-{}", request.get()))
+    };
+    let count = |statement: &'static str| {
+        let shard = &shard;
+        let context = context();
+        async move {
+            let result = shard.execute_cypher_rows(context, statement).await.unwrap();
+            format!("{:?}", result.rows[0].values)
+        }
+    };
+    for (write, read, expected) in [
+        (
+            "CREATE (a:D {k: 1})-[:R]->(b:D {k: 2}), (b)-[:R]->(c:D {k: 3})",
+            "MATCH (n:D) RETURN count(n)",
+            "[Count(3)]",
+        ),
+        (
+            "MATCH (n:D {k: 1})-[r]-() DELETE n, r",
+            "MATCH (n:D) RETURN count(n)",
+            "[Count(2)]",
+        ),
+        (
+            "MATCH (n:D {k: 2})-[r]->(m) DELETE n, r, m",
+            "MATCH (n:D) RETURN count(n)",
+            "[Count(0)]",
+        ),
+        (
+            "CREATE (a:E {k: 1})-[:R]->(b:E {k: 2})-[:R]->(c:E {k: 3})",
+            "MATCH (n:E) RETURN count(n)",
+            "[Count(3)]",
+        ),
+        (
+            "MATCH p = (:E)-[:R]->(:E) WITH collect(p) AS ps DELETE ps[0], ps[1]",
+            "MATCH (n:E) RETURN count(n)",
+            "[Count(0)]",
+        ),
+        (
+            "CREATE (a:J {id: 0, num: 42}), (:J {num: 3}), (:K {num: a.id, n2: a.num + 1})",
+            "MATCH (k:K) RETURN k.num, k.n2",
+            "[Property(Integer(0)), Property(Integer(43))]",
+        ),
+    ] {
+        shard
+            .execute_cypher(context(), write)
+            .await
+            .unwrap_or_else(|error| panic!("{write}: {error}"));
+        assert_eq!(count(read).await, expected, "{write}");
+    }
+    // A node that keeps a relationship is still refused, and nothing is
+    // deleted; a reference within one path is refused, as in Neo4j.
+    shard
+        .execute_cypher(context(), "CREATE (:F {k: 1})-[:R]->(:F {k: 2})")
+        .await
+        .unwrap();
+    for refused in [
+        "MATCH (n:F {k: 1}) DELETE n",
+        "CREATE (a:L {v: 5})-[:R]->(b:L {w: a.v * 2})",
+    ] {
+        shard
+            .execute_cypher(context(), refused)
+            .await
+            .expect_err(refused);
+    }
+    assert_eq!(count("MATCH (n:F) RETURN count(n)").await, "[Count(2)]");
+    assert_eq!(count("MATCH (n:L) RETURN count(n)").await, "[Count(0)]");
+    // A MERGE after the DELETE never sees what it deleted (TCK Merge1 [14],
+    // Merge5 [20]): the deferred deletes run before any other action.
+    shard
+        .execute_cypher(context(), "CREATE (:A {num: 1}), (:A {num: 2})")
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(context(), "MATCH (a:A) DELETE a MERGE (a2:A)")
+        .await
+        .unwrap();
+    assert_eq!(count("MATCH (n:A) RETURN count(n)").await, "[Count(1)]");
+    assert_eq!(
+        count("MATCH (n:A) RETURN n.num").await,
+        "[Null]",
+        "the merged node is new, not a deleted one"
+    );
+    shard
+        .execute_cypher(
+            context(),
+            "CREATE (a:MA), (b1:MB {num: 0}), (b2:MB {num: 1}), (c1:MC), (c2:MC), \
+             (a)-[:REL]->(b1), (a)-[:REL]->(b2), (b1)-[:REL]->(c1), (b2)-[:REL]->(c2)",
+        )
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(
+            context(),
+            "MATCH (a:MA)-[ab]->(b:MB)-[bc]->(c:MC) DELETE ab, bc, b, c \
+             MERGE (newB:MB {num: 1}) MERGE (a)-[:REL]->(newB) \
+             MERGE (newC:MC) MERGE (newB)-[:REL]->(newC)",
+        )
+        .await
+        .unwrap();
+    assert_eq!(count("MATCH (n:MB) RETURN count(n)").await, "[Count(1)]");
+    assert_eq!(count("MATCH (n:MC) RETURN count(n)").await, "[Count(1)]");
+    assert_eq!(
+        count("MATCH (:MA)-[:REL]->(:MB)-[:REL]->(:MC) RETURN count(*)").await,
+        "[Count(1)]"
+    );
+}
+
+/// A DELETE that fails part-way writes nothing: the statement is one
+/// transaction (Neo4j rolls it back). It left the deletions before the
+/// refused node written when the statement had a single DELETE action.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn a_failed_delete_writes_nothing() {
+    let shard = open_early_release_shard("graph/failed-delete").await;
+    let request = std::cell::Cell::new(0);
+    let context = || {
+        request.set(request.get() + 1);
+        QueryContext::new("reddit-home", format!("failed-delete-{}", request.get()))
+    };
+    let count = |statement: &'static str| {
+        let shard = &shard;
+        let context = context();
+        async move {
+            let result = shard.execute_cypher_rows(context, statement).await.unwrap();
+            format!("{:?}", result.rows[0].values)
+        }
+    };
+    shard
+        .execute_cypher(
+            context(),
+            "CREATE (:Q {k: 1}), (:Q {k: 2}), (:Q {k: 3})-[:R]->(:Q {k: 4}), \
+             (:Z {k: 1})-[:R]->(:Z {k: 2})-[:R]->(:Z {k: 3})",
+        )
+        .await
+        .unwrap();
+    for refused in [
+        // Nodes 1 and 2 could go, node 3 cannot: nothing goes.
+        "MATCH (n:Q) WHERE n.k < 4 DELETE n",
+        // The path's relationship could go, node 2 keeps another: neither goes.
+        "MATCH p = (:Z {k: 1})-[:R]->(:Z {k: 2}) DELETE p",
+        "MATCH (:Z {k: 1})-[r]->(b) DELETE r, b",
+    ] {
+        shard
+            .execute_cypher(context(), refused)
+            .await
+            .expect_err(refused);
+    }
+    assert_eq!(count("MATCH (n:Q) RETURN count(n)").await, "[Count(4)]");
+    assert_eq!(count("MATCH (n:Z) RETURN count(n)").await, "[Count(3)]");
+    assert_eq!(
+        count("MATCH ()-[r:R]->() RETURN count(r)").await,
+        "[Count(3)]"
+    );
+    // The check counts parallel relationships one by one, and a relationship
+    // to a node the same run DETACH-deletes goes with it.
+    shard
+        .execute_cypher(
+            context(),
+            "CREATE (a:PA {k: 1})-[:R {w: 1}]->(b:PA {k: 2}), (a)-[:R {w: 2}]->(b), \
+             (p:DN {k: 1})-[:R]->(q:DN {k: 2}), (s:SL)-[:R]->(s)",
+        )
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(
+            context(),
+            "MATCH (a:PA {k: 1})-[r:R]->() WITH a, r ORDER BY r.w LIMIT 1 DELETE r, a",
+        )
+        .await
+        .expect_err("a keeps its other parallel relationship");
+    assert_eq!(
+        count("MATCH (:PA)-[r:R]->() RETURN count(r)").await,
+        "[Count(2)]"
+    );
+    for accepted in [
+        "MATCH (a:PA {k: 1})-[r:R]->() DELETE r, a",
+        "MATCH (p:DN {k: 1}), (q:DN {k: 2}) DETACH DELETE q DELETE p",
+        "MATCH (s:SL)-[r]->(s) DELETE s, r",
+    ] {
+        shard
+            .execute_cypher(context(), accepted)
+            .await
+            .unwrap_or_else(|error| panic!("{accepted}: {error}"));
+    }
+    assert_eq!(count("MATCH (n:PA) RETURN count(n)").await, "[Count(1)]");
+    assert_eq!(count("MATCH (n:DN) RETURN count(n)").await, "[Count(0)]");
+    assert_eq!(count("MATCH (n:SL) RETURN count(n)").await, "[Count(0)]");
+    // An error in the RETURN after a DELETE writes nothing either: the
+    // deletes wait for the RETURN's check (round 31).
+    shard
+        .execute_cypher(
+            context(),
+            "CREATE (:D1 {k: 1})-[:E]->(:D1 {k: 2}), (:D2 {k: 1})",
+        )
+        .await
+        .unwrap();
+    for refused in [
+        "MATCH (n:D1) DETACH DELETE n WITH count(*) AS c RETURN 1 / (c - 2) AS z",
+        "MATCH (n:D2) DELETE n RETURN 1 / 0 AS z",
+    ] {
+        shard
+            .execute_cypher(context(), refused)
+            .await
+            .expect_err(refused);
+    }
+    assert_eq!(count("MATCH (n:D1) RETURN count(n)").await, "[Count(2)]");
+    assert_eq!(count("MATCH (n:D2) RETURN count(n)").await, "[Count(1)]");
+    shard
+        .execute_cypher(context(), "MATCH (n:D2) DELETE n RETURN count(*) AS c")
+        .await
+        .unwrap();
+    assert_eq!(count("MATCH (n:D2) RETURN count(n)").await, "[Count(0)]");
+}
+
+/// Neo4j 5.26's answers for writes in several parts: `WITH *` passes rows on
+/// with no variable in scope and carries the ones there are; `CREATE … MERGE`
+/// runs as `CREATE … WITH * MERGE` (TCK Create3 [2], [3], Merge1 [7], [12]);
+/// `MERGE … CREATE` with anonymous nodes only (its placeholder held a NUL).
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn writes_in_parts_carry_rows_as_neo4j() {
+    let shard = open_early_release_shard("graph/writes-in-parts").await;
+    let request = std::cell::Cell::new(0);
+    let context = || {
+        request.set(request.get() + 1);
+        QueryContext::new("reddit-home", format!("writes-in-parts-{}", request.get()))
+    };
+    let count = |statement: &'static str| {
+        let shard = &shard;
+        let context = context();
+        async move {
+            let result = shard.execute_cypher_rows(context, statement).await.unwrap();
+            format!("{:?}", result.rows[0].values)
+        }
+    };
+    for (write, read, expected) in [
+        (
+            "CREATE (:X) CREATE (:X) MERGE (:X)",
+            "MATCH (x:X) RETURN count(x)",
+            "[Count(2)]",
+        ),
+        (
+            "CREATE (:C1), (:C1)",
+            "MATCH (x:C1) RETURN count(x)",
+            "[Count(2)]",
+        ),
+        (
+            "MATCH (:C1) CREATE (:C1) WITH * CREATE (:C1)",
+            "MATCH (x:C1) RETURN count(x)",
+            "[Count(6)]",
+        ),
+        (
+            "CREATE (a:Y {num: 1}) MERGE (b:Y {v: a.num})",
+            "MATCH (y:Y) RETURN count(y)",
+            "[Count(2)]",
+        ),
+        (
+            "CREATE (a:Z {num: 1}) WITH * MERGE (a)-[:R]->(b:Z {v: a.num})",
+            "MATCH (:Z)-[r:R]->(b:Z) RETURN b.v",
+            "[Property(Integer(1))]",
+        ),
+        (
+            "UNWIND [1, 2] AS i CREATE (:W {i: i}) MERGE (m:WM {k: 1})",
+            "MATCH (m:WM) RETURN count(m)",
+            "[Count(1)]",
+        ),
+        (
+            "MERGE (:MA {k: 1}) CREATE (:MB {k: 2})",
+            "MATCH (x:MB) RETURN count(x)",
+            "[Count(1)]",
+        ),
+    ] {
+        shard
+            .execute_cypher(context(), write)
+            .await
+            .unwrap_or_else(|error| panic!("{write}: {error}"));
+        assert_eq!(count(read).await, expected, "{write}");
+    }
+}
+
+/// Round 33: a node pattern's value computed from the row seeks per row (it
+/// was a cross join, refused past the admission limit); a DELETE run of many
+/// nodes is written in chunked transactions (ten minutes for 50k before) and
+/// still refuses atomically; a relationship property filter with a labelled
+/// end expands from the bound end (it re-seeded the index once per row).
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn computed_keys_bulk_deletes_and_bound_relationship_filters() {
+    let shard = open_early_release_shard("graph/round-33").await;
+    let request = std::cell::Cell::new(0);
+    let context = || {
+        request.set(request.get() + 1);
+        QueryContext::new("reddit-home", format!("round-33-{}", request.get()))
+    };
+    let one = |statement: &'static str| {
+        let shard = &shard;
+        let context = context();
+        async move {
+            let result = shard
+                .execute_cypher_rows(context, statement)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+            format!("{:?}", result.rows[0].values)
+        }
+    };
+    shard
+        .execute_cypher(
+            context(),
+            "UNWIND range(1, 3000) AS i CREATE (:U {id: i, g: i % 10})",
+        )
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(
+            context(),
+            "UNWIND range(1, 1000) AS i MATCH (a:U {id: i}), (b:U {id: (i * 7) % 3000 + 1}) \
+             CREATE (a)-[:F {w: i % 10}]->(b)",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        one("MATCH ()-[f:F]->() RETURN count(f)").await,
+        "[Count(1000)]"
+    );
+    assert_eq!(
+        one("UNWIND range(1, 2000) AS i MATCH (a:U {id: i}), (b:U {id: i + 1}) RETURN count(*)")
+            .await,
+        "[Count(2000)]"
+    );
+    assert_eq!(
+        one("UNWIND range(1, 2000) AS i MATCH (a:U) WHERE a.g = i % 10 AND a.id = i RETURN count(a)")
+            .await,
+        "[Count(2000)]"
+    );
+    for (statement, expected) in [
+        (
+            "MATCH (u:U)-[f:F]->(v) WHERE f.w = 3 RETURN count(*)",
+            "[Count(100)]",
+        ),
+        (
+            "MATCH (u:U)-[f:F]->(v:U) WHERE f.w = 3 RETURN count(*)",
+            "[Count(100)]",
+        ),
+        (
+            "MATCH (u:U)<-[f:F]-(v) WHERE f.w = 3 RETURN count(*)",
+            "[Count(100)]",
+        ),
+        (
+            "MATCH (u:U {id: 3})-[f:F]->(v) WHERE f.w = 3 RETURN count(*)",
+            "[Count(1)]",
+        ),
+    ] {
+        assert_eq!(one(statement).await, expected, "{statement}");
+    }
+    // A bulk plain DELETE of nodes some of which keep a relationship refuses
+    // before writing anything; a bulk DETACH DELETE removes everything.
+    shard
+        .execute_cypher(context(), "MATCH (u:U) WHERE u.id <= 1500 DELETE u")
+        .await
+        .expect_err("some of these nodes keep a relationship");
+    assert_eq!(one("MATCH (u:U) RETURN count(u)").await, "[Count(3000)]");
+    shard
+        .execute_cypher(
+            context(),
+            "MATCH (u:U) WHERE u.id > 2000 AND NOT (u)--() DELETE u",
+        )
+        .await
+        .unwrap();
+    let left = one("MATCH (u:U) WHERE u.id > 2000 RETURN count(u)").await;
+    shard
+        .execute_cypher(context(), "MATCH (x) DETACH DELETE x")
+        .await
+        .unwrap();
+    assert_eq!(one("MATCH (x) RETURN count(x)").await, "[Count(0)]");
+    assert_eq!(one("MATCH ()-[r]->() RETURN count(r)").await, "[Count(0)]");
+    assert_ne!(
+        left, "[Count(1000)]",
+        "the bare nodes above 2000 were deleted"
+    );
+}
+
+/// An anonymous relationship with a property map matched nothing in every
+/// read form (Neo4j 5.26 finds them all); the TCK uses such maps only in
+/// CREATE and MERGE, so nothing caught it. Round 34.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn anonymous_relationship_property_maps_match() {
+    let shard = open_early_release_shard("graph/anonymous-relationship-maps").await;
+    shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "setup-nodes"),
+            "UNWIND range(1, 20) AS i CREATE (:U {id: i})",
+        )
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "setup-edges"),
+            "UNWIND range(1, 20) AS i MATCH (a:U {id: i}), (b:U {id: (i * 7) % 20 + 1}) \
+             CREATE (a)-[:F {w: i % 4, s: 'v' + toString(i % 2)}]->(b)",
+        )
+        .await
+        .unwrap();
+    let mut request = 0;
+    for (statement, expected) in [
+        ("MATCH (u:U)-[:F {w: 3}]->(v) RETURN count(*)", "[Count(5)]"),
+        ("MATCH ()-[:F {w: 3}]->() RETURN count(*)", "[Count(5)]"),
+        ("MATCH (u:U)<-[:F {w: 3}]-(v) RETURN count(*)", "[Count(5)]"),
+        ("MATCH (u:U)-[:F {w: 3}]-(v) RETURN count(*)", "[Count(10)]"),
+        (
+            "MATCH (u:U)-[:F {w: 3, s: 'v1'}]->(v) RETURN count(*)",
+            "[Count(5)]",
+        ),
+        (
+            "MATCH (u:U)-[:F {w: 3}]->(v)-[:F]->(x) RETURN count(*)",
+            "[Count(5)]",
+        ),
+        (
+            "MATCH (u:U) WHERE (u)-[:F {w: 3}]->() RETURN count(u)",
+            "[Count(5)]",
+        ),
+        (
+            "MATCH (u:U) OPTIONAL MATCH (u)-[:F {w: 3}]->(v) RETURN count(v)",
+            "[Count(5)]",
+        ),
+        (
+            "MATCH (u:U {id: 3})-[:F {w: 3}]->(v) RETURN v.id",
+            "[VertexId(2)]",
+        ),
+        (
+            "MATCH (u:U)-[f:F {w: 3}]->(v) RETURN count(*)",
+            "[Count(5)]",
+        ),
+        (
+            "MATCH (u:U)-[:F {w: 3.0}]->(v) RETURN count(*)",
+            "[Count(5)]",
+        ),
+    ] {
+        request += 1;
+        let result = shard
+            .execute_cypher_rows(
+                QueryContext::new("reddit-home", format!("anon-{request}")),
+                statement,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        assert_eq!(
+            format!("{:?}", result.rows[0].values),
+            expected,
+            "{statement}"
+        );
+    }
+}
+
+/// Streaming aggregates decode only the properties they read (round 34): the
+/// answers stay those of a full decode, past one streaming chunk, with mixed
+/// kinds, missing properties and labels.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn streaming_aggregates_decode_only_what_they_read() {
+    let shard = open_early_release_shard("graph/streaming-projection").await;
+    shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "setup"),
+            "UNWIND range(1, 10000) AS i CREATE (n:U {id: i, g: i % 7, name: 'user' + toString(i)}) \
+             WITH n, i WHERE i % 5 = 0 SET n.extra = i, n:Tagged",
+        )
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "setup-text"),
+            "UNWIND range(1, 10000) AS i WITH i WHERE i % 11 = 0 MATCH (n:U {id: i}) SET n.g = 'text'",
+        )
+        .await
+        .unwrap();
+    let mut request = 0;
+    for (statement, expected) in [
+        ("MATCH (u:U) RETURN count(DISTINCT u.g)", "[Count(8)]"),
+        (
+            "MATCH (u:U) WHERE u.name STARTS WITH 'user99' RETURN count(u)",
+            "[Count(111)]",
+        ),
+        (
+            "MATCH (u:U) WHERE u.extra IS NULL RETURN count(u)",
+            "[Count(8000)]",
+        ),
+        ("MATCH (u:U:Tagged) RETURN count(u)", "[Count(2000)]"),
+        (
+            "MATCH (u:U) RETURN count(u.extra), count(u)",
+            "[Count(2000), Count(10000)]",
+        ),
+        ("MATCH (u:U) RETURN count(DISTINCT u.nope)", "[Count(0)]"),
+    ] {
+        request += 1;
+        let result = shard
+            .execute_cypher_rows(
+                QueryContext::new("reddit-home", format!("projection-{request}")),
+                statement,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        assert_eq!(
+            format!("{:?}", result.rows[0].values),
+            expected,
+            "{statement}"
+        );
+    }
+}
+
+/// Round 36: variable-length pattern predicates walk trails as a MATCH does
+/// (a walk reached `(x)-[:ZK*3]-()` over two edges), a relationship at most
+/// once within a predicate, zero hops reach a node with no edge of the type
+/// (the kernels dropped it), an empty hop range matches nothing, a DISTINCT
+/// or aggregating WITH's WHERE reads its projected expressions, CREATE then
+/// DELETE runs, and `DELETE n:L` is a syntax error. Counts from Neo4j 5.26.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn varlen_predicates_zero_hops_and_projected_where_match_neo4j() {
+    let shard = open_early_release_shard("graph/varlen-predicates").await;
+    shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "setup"),
+            "CREATE (a:ZQ {k: 1})-[:ZK]->(b:ZQ {k: 2}), \
+             (c:ZQ {k: 3})-[:ZK]->(d:ZQ {k: 4})-[:ZK]->(c), (e:ZQ {k: 5})",
+        )
+        .await
+        .unwrap();
+    let mut request = 0;
+    for (statement, expected) in [
+        ("MATCH (x:ZQ) WHERE (x)-[:ZK*]->() RETURN count(x)", 3),
+        ("MATCH (x:ZQ) WHERE (x)-[:ZK*3]-() RETURN count(x)", 0),
+        ("MATCH (x:ZQ) WHERE (x)-[:ZK*2]-(x) RETURN count(x)", 2),
+        ("MATCH (x:ZQ) WHERE (x)-[:ZK|ZJ*2..3]-() RETURN count(x)", 2),
+        (
+            "MATCH (x:ZQ) WHERE (x)-[:ZK]-()-[:ZK]-(x) RETURN count(x)",
+            2,
+        ),
+        ("MATCH (x:ZQ) WHERE (x)-[:ZK*0..1]->(x) RETURN count(x)", 5),
+        (
+            "MATCH (x:ZQ) MATCH (x)-[:ZK*0..1]->(y) RETURN count(DISTINCT x)",
+            5,
+        ),
+        ("MATCH (x:ZQ) MATCH (x)-[:ZK*2..1]->(y) RETURN count(*)", 0),
+        (
+            "MATCH (x:ZQ {k: 1}) OPTIONAL MATCH (x)-[:ZK*..0]->(y) RETURN count(*)",
+            1,
+        ),
+        (
+            "MATCH (x:ZQ) WITH DISTINCT x.k % 2 AS p WHERE x.k % 2 = 1 RETURN count(*)",
+            1,
+        ),
+        (
+            "MATCH (x:ZQ) WITH x.k AS k, count(*) AS c WHERE x.k < 3 RETURN count(*)",
+            2,
+        ),
+        (
+            "MATCH (x:ZQ) WITH DISTINCT x AS y WHERE x.k = 2 RETURN count(*)",
+            1,
+        ),
+        ("MATCH (n:ZTmp) RETURN count(n)", 0),
+    ] {
+        if request == 0 {
+            shard
+                .execute_cypher(
+                    QueryContext::new("reddit-home", "create-delete"),
+                    "MATCH (x:ZQ {k: 5}) CREATE (n:ZTmp) DELETE n",
+                )
+                .await
+                .unwrap();
+        }
+        request += 1;
+        let result = shard
+            .execute_cypher_rows(
+                QueryContext::new("reddit-home", format!("varlen-{request}")),
+                statement,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        assert_eq!(
+            format!("{:?}", result.rows[0].values),
+            format!("[Count({expected})]"),
+            "{statement}"
+        );
+    }
+    let error = shard
+        .execute_cypher(
+            QueryContext::new("reddit-home", "delete-label"),
+            "MATCH (n:ZQ) DELETE n:ZQ",
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("InvalidDelete"), "{error}");
+}
+
+/// Round 37: an undirected MERGE matches a relationship either way (a row
+/// per one) and else creates it left to right, once; `MERGE p = …` binds the
+/// path; a relationship a MERGE bound is matched again after it (the tail's
+/// pre-commit check read a snapshot the MERGE's own write had passed).
+/// Counts from Neo4j 5.26.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn undirected_merge_and_merged_paths_match_neo4j() {
+    let shard = open_early_release_shard("graph/undirected-merge").await;
+    let write = |name: &'static str, statement: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(QueryContext::new("reddit-home", name), statement)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"))
+        }
+    };
+    let count = |name: &'static str, statement: &'static str| {
+        let shard = &shard;
+        async move {
+            let result = shard
+                .execute_cypher_rows(QueryContext::new("reddit-home", name), statement)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+            format!("{:?}", result.rows[0].values)
+        }
+    };
+    write(
+        "setup",
+        "CREATE (a:UM {id: 2}), (b:UM {id: 1}), (c:UM {id: 3}), \
+         (a)-[:K {name: 'ab'}]->(b), (c)-[:K]->(b), (b)-[:K]->(c)",
+    )
+    .await;
+    // Incoming, outgoing and both ways: matched, nothing created.
+    write(
+        "m1",
+        "MATCH (a:UM {id: 2}), (b:UM {id: 1}) MERGE (b)-[r:K]-(a)",
+    )
+    .await;
+    write(
+        "m2",
+        "MATCH (b:UM {id: 1}), (c:UM {id: 3}) MERGE (b)-[r:K]-(c)",
+    )
+    .await;
+    assert_eq!(
+        count("c1", "MATCH ()-[r:K]->() RETURN count(r)").await,
+        "[Count(3)]"
+    );
+    // None either way: one, left to right, however many rows ask.
+    write(
+        "m3",
+        "UNWIND [1, 2, 3] AS i MATCH (a:UM {id: 2}), (c:UM {id: 3}) MERGE (c)-[r:X]-(a)",
+    )
+    .await;
+    assert_eq!(
+        count(
+            "c2",
+            "MATCH (c:UM {id: 3})-[r:X]->(a:UM {id: 2}) RETURN count(r)"
+        )
+        .await,
+        "[Count(1)]"
+    );
+    write("m4", "MATCH (a:UM {id: 2}) MERGE (a)-[r:S]-(a)").await;
+    write("m5", "MATCH (a:UM {id: 2}) MERGE (a)-[r:S]-(a)").await;
+    assert_eq!(
+        count("c3", "MATCH ()-[r:S]->() RETURN count(r)").await,
+        "[Count(1)]"
+    );
+    // A merged path, and a merged relationship matched again.
+    write(
+        "m6",
+        "MATCH (a:UM {id: 2}), (b:UM {id: 1}) MERGE p = (a)-[g:P]->(b) \
+         WITH * MATCH (a)-[g]->(b) RETURN length(p)",
+    )
+    .await;
+    assert_eq!(
+        count("c4", "MATCH ()-[r:P]->() RETURN count(r)").await,
+        "[Count(1)]"
+    );
+}
+
+/// Round 38: counts from degree counters (with parallel relationships,
+/// self-loops and deletes), degree groups, id-ordered late materialisation
+/// and the per-sequence memos give the answers of the general path, also
+/// right after writes and inside an explicit transaction reading its own
+/// writes (which a sequence-keyed cache answered with committed state:
+/// parallel relationships created in the transaction went uncounted).
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn counter_counts_and_memos_follow_every_write() {
+    let shard = open_early_release_shard("graph/counter-counts-memos").await;
+    let cell = "reddit-home";
+    let write = |name: &'static str, statement: &'static str| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(QueryContext::new(cell, name), statement)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        }
+    };
+    let rows = |name: String, statement: &'static str| {
+        let shard = &shard;
+        async move {
+            let result = shard
+                .execute_cypher_rows(QueryContext::new(cell, name), statement)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+            format!(
+                "{:?}",
+                result
+                    .rows
+                    .iter()
+                    .map(|row| row.values.clone())
+                    .collect::<Vec<_>>()
+            )
+        }
+    };
+    write(
+        "setup",
+        "UNWIND range(1, 20) AS i CREATE (:C {id: i, g: i % 3}) \
+         WITH i WHERE i <= 10 MATCH (a:C {id: i}), (b:C {id: i % 4 + 1}) CREATE (a)-[:R]->(b)",
+    )
+    .await;
+    let count = "MATCH (u:C)-[:R]->() RETURN count(*)";
+    let top = "MATCH (u:C)-[:R]->() RETURN u.id, count(*) AS d ORDER BY d DESC, u.id LIMIT 2";
+    let first = "MATCH (u:C) WITH u ORDER BY u.id LIMIT 3 RETURN collect(u.g)";
+    let sum = "MATCH (u:C) RETURN sum(u.g), count(DISTINCT u.g)";
+    // Each read three times: the memos fill on the second and answer the third.
+    for round in 0..3 {
+        assert_eq!(rows(format!("c{round}"), count).await, "[[Count(10)]]");
+        assert_eq!(
+            rows(format!("f{round}"), first).await,
+            format!(
+                "{:?}",
+                [[QueryValue::List(vec![
+                    QueryValue::Property(VertexPropertyValue::Integer(1)),
+                    QueryValue::Property(VertexPropertyValue::Integer(2)),
+                    QueryValue::Property(VertexPropertyValue::Integer(0))
+                ])]]
+            )
+        );
+        rows(format!("s{round}"), sum).await;
+    }
+    // Parallel relationships and a self-loop.
+    write(
+        "parallel",
+        "MATCH (a:C {id: 2}), (b:C {id: 3}) CREATE (a)-[:R]->(b), (a)-[:R]->(b), (a)-[:R]->(a)",
+    )
+    .await;
+    assert_eq!(rows("c-parallel".to_string(), count).await, "[[Count(13)]]");
+    let top_after = rows("t-parallel".to_string(), top).await;
+    assert!(
+        top_after.starts_with("[[VertexId(2), Count(4)]"),
+        "{top_after}"
+    );
+    write("g", "MATCH (u:C {id: 1}) SET u.g = 100").await;
+    let summed = rows("s-after".to_string(), sum).await;
+    assert_eq!(summed, "[[Property(Integer(120)), Count(4)]]");
+    write(
+        "delete",
+        "MATCH (:C {id: 2})-[r:R]->(:C {id: 3}) WITH r LIMIT 2 DELETE r",
+    )
+    .await;
+    assert_eq!(rows("c-deleted".to_string(), count).await, "[[Count(11)]]");
+    // Inside an explicit transaction: its own parallel relationships count.
+    let explicit = Arc::new(crate::core::state::ExplicitTransaction::default());
+    let inside = crate::core::state::EXPLICIT_TRANSACTION
+        .scope(Arc::clone(&explicit), async {
+            shard
+                .execute_cypher(
+                    QueryContext::new(cell, "txn-write"),
+                    "MATCH (a:C {id: 5}), (b:C {id: 2}) CREATE (a)-[:R]->(b), (a)-[:R]->(b)",
+                )
+                .await
+                .unwrap();
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, "txn-read"), count)
+                .await
+                .unwrap()
+                .rows
+        })
+        .await;
+    assert_eq!(inside[0].values, vec![QueryValue::Count(13)]);
+    explicit.commit().await.expect("the transaction commits");
+    assert_eq!(
+        rows("c-committed".to_string(), count).await,
+        "[[Count(13)]]"
+    );
+}
+
+#[cfg(feature = "opencypher")]
+async fn escaped_name_write(shard: &GraphShard, name: &str, statement: &str) {
+    shard
+        .execute_cypher(QueryContext::new("reddit-home", name), statement)
+        .await
+        .unwrap_or_else(|error| panic!("{statement}: {error}"));
+}
+
+#[cfg(feature = "opencypher")]
+async fn escaped_name_rows(shard: &GraphShard, name: &str, statement: &str) -> String {
+    let result = shard
+        .execute_cypher_rows(QueryContext::new("reddit-home", name), statement)
+        .await
+        .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    format!(
+        "{:?}",
+        result
+            .rows
+            .iter()
+            .map(|row| &row.values)
+            .collect::<Vec<_>>()
+    )
+}
+
+/// Labels, relationship types and property keys outside the key alphabet
+/// (spaces, `/`, `%`, tabs, any Unicode) are stored escaped and read back as
+/// written, through writes, seeks, traversals, deletes, the catalog and a
+/// reopen. A name inside the alphabet keys exactly as before.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn names_outside_the_key_alphabet_round_trip() {
+    assert_eq!(codec::name_component("KNOWS_v2.x-y"), "KNOWS_v2.x-y");
+    for name in [
+        "My Label", "a/b", "50%", "%2F", "t\tab", "Café", "名前", "x\ny",
+    ] {
+        let component = codec::name_component(name);
+        assert!(component
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.%".contains(&b)));
+        assert_eq!(codec::name_from_component(&component).unwrap(), name);
+    }
+    assert!(codec::name_from_component("bad%2").is_err());
+
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let path = "graph/escaped-names";
+    let shard = open_test_shard(path, Arc::clone(&object_store)).await;
+    for (name, statement) in [
+        ("w1", "CREATE (:`My Label` {`first name`: 'a b', x: 1})"),
+        ("w2", "CREATE (:Café:`a/b` {prénom: 'Zoë', `t\tab`: 2})"),
+        (
+            "w3",
+            "CREATE (a:P {n: 'a'})-[:`LIKES TO` {`since when`: 1}]->(b:P {n: 'b'})-[:AIMÉ]->(c:P {n: 'c'})",
+        ),
+        ("w4", "CREATE (:`50%` {`%2F`: 5})"),
+    ] {
+        escaped_name_write(&shard, name, statement).await;
+    }
+    let checks = [
+        ("r1", "MATCH (n:`My Label` {`first name`: 'a b'}) RETURN n.x", "[[Property(Integer(1))]]"),
+        ("r2", "MATCH (n:Café) RETURN labels(n), n.prénom, n.`t\tab`", "[[List([Property(String(\"Café\")), Property(String(\"a/b\"))]), Property(String(\"Zoë\")), Property(Integer(2))]]"),
+        ("r3", "MATCH (n:`50%`) RETURN n.`%2F`", "[[Property(Integer(5))]]"),
+        ("r4", "MATCH (:P {n: 'a'})-[:`LIKES TO`|AIMÉ*1..2]->(x) RETURN x.n ORDER BY x.n", "[[Property(String(\"b\"))], [Property(String(\"c\"))]]"),
+        ("r5", "MATCH ()-[r]->() RETURN type(r) ORDER BY type(r)", "[[Property(String(\"AIMÉ\"))], [Property(String(\"LIKES TO\"))]]"),
+        ("r6", "CALL db.labels() YIELD label WHERE label CONTAINS ' ' OR label CONTAINS '/' RETURN label ORDER BY label", "[[Property(String(\"My Label\"))], [Property(String(\"a/b\"))]]"),
+        ("r7", "CALL db.relationshipTypes() YIELD relationshipType AS t RETURN t ORDER BY t", "[[Property(String(\"AIMÉ\"))], [Property(String(\"LIKES TO\"))]]"),
+    ];
+    for (name, statement, expected) in checks {
+        assert_eq!(
+            escaped_name_rows(&shard, name, statement).await,
+            expected,
+            "{statement}"
+        );
+    }
+    // Index DDL on escaped names round-trips through the schema records.
+    for (name, statement) in [
+        (
+            "i1",
+            "CREATE INDEX cafe IF NOT EXISTS FOR (n:Café) ON (n.prénom)",
+        ),
+        ("i2", "CREATE INDEX ON :`My Label`(`first name`)"),
+    ] {
+        escaped_name_write(&shard, name, statement).await;
+    }
+    assert_eq!(
+        escaped_name_rows(
+            &shard,
+            "i3",
+            "SHOW INDEXES YIELD name, labelsOrTypes, properties WHERE name = 'cafe'"
+        )
+        .await,
+        "[[Property(String(\"cafe\")), List([Property(String(\"Café\"))]), List([Property(String(\"prénom\"))])]]"
+    );
+    for (name, statement) in [
+        ("i4", "DROP INDEX cafe IF EXISTS"),
+        ("i5", "DROP INDEX ON :`My Label`(`first name`)"),
+    ] {
+        escaped_name_write(&shard, name, statement).await;
+    }
+    shard.close().await.unwrap();
+    let shard = open_test_shard(path, object_store).await;
+    for (name, statement, expected) in checks {
+        assert_eq!(
+            escaped_name_rows(&shard, name, statement).await,
+            expected,
+            "reopened: {statement}"
+        );
+    }
+    escaped_name_write(&shard, "d1", "MATCH (:P {n: 'b'})-[r:AIMÉ]->() DELETE r").await;
+    escaped_name_write(&shard, "d2", "MATCH (n:P {n: 'a'}) DETACH DELETE n").await;
+    escaped_name_write(&shard, "d3", "MATCH (n:Café) REMOVE n:`a/b`, n.`t\tab`").await;
+    assert_eq!(
+        escaped_name_rows(&shard, "r8", "MATCH ()-[r]->() RETURN count(r)").await,
+        "[[Count(0)]]"
+    );
+    assert_eq!(
+        escaped_name_rows(&shard, "r9", "MATCH (n:Café) RETURN labels(n), keys(n)").await,
+        "[[List([Property(String(\"Café\"))]), List([Property(String(\"prénom\"))])]]"
+    );
+    assert_eq!(
+        escaped_name_rows(&shard, "r10", "MATCH (n:`a/b`) RETURN count(n)").await,
+        "[[Count(0)]]"
+    );
+}
+
+#[cfg(feature = "opencypher")]
+async fn schema_run(shard: &GraphShard, statement: &str) -> Result<QueryOutput> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let key = format!(
+        "schema-{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    shard
+        .execute_cypher(QueryContext::new("reddit-home", &key), statement)
+        .await
+}
+
+/// Uniqueness constraints are enforced on every write that gives a node the
+/// label and values another holds, as Neo4j does: numbers by value, the
+/// pinned integer `id`, composites only with every property, existing
+/// duplicates refusing the constraint, and the rule surviving a reopen.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn uniqueness_constraints_are_enforced_on_every_write() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let path = "graph/unique-constraints";
+    let shard = open_test_shard(path, Arc::clone(&object_store)).await;
+    let refused = |result: Result<QueryOutput>, class: &str| match result {
+        Err(error) => assert!(error.to_string().contains(class), "{error}"),
+        Ok(output) => panic!("expected {class}, got {output:?}"),
+    };
+    schema_run(&shard, "CREATE (:U {k: 1}), (:U {k: 1})")
+        .await
+        .unwrap();
+    refused(
+        schema_run(
+            &shard,
+            "CREATE CONSTRAINT c1 FOR (n:U) REQUIRE n.k IS UNIQUE",
+        )
+        .await,
+        "ConstraintCreationFailed",
+    );
+    schema_run(&shard, "MATCH (n:U) DETACH DELETE n")
+        .await
+        .unwrap();
+    schema_run(
+        &shard,
+        "CREATE CONSTRAINT c1 FOR (n:U) REQUIRE n.k IS UNIQUE",
+    )
+    .await
+    .unwrap();
+    refused(
+        schema_run(
+            &shard,
+            "CREATE CONSTRAINT c1 FOR (n:U) REQUIRE n.k IS UNIQUE",
+        )
+        .await,
+        "EquivalentSchemaRuleAlreadyExists",
+    );
+    refused(
+        schema_run(
+            &shard,
+            "CREATE CONSTRAINT c2 FOR (n:U) REQUIRE n.k IS UNIQUE",
+        )
+        .await,
+        "ConstraintAlreadyExists",
+    );
+    schema_run(
+        &shard,
+        "CREATE CONSTRAINT c1 IF NOT EXISTS FOR (n:U) REQUIRE n.k IS UNIQUE",
+    )
+    .await
+    .unwrap();
+    schema_run(&shard, "CREATE (:U {k: 1})").await.unwrap();
+    for statement in [
+        "CREATE (:U {k: 1})",
+        "CREATE (:U {k: 1.0})",
+        "UNWIND [5, 5] AS x CREATE (:U {k: x})",
+        "CREATE (:V {k: 1}) WITH 1 AS one MATCH (v:V) SET v:U",
+    ] {
+        refused(
+            schema_run(&shard, statement).await,
+            "ConstraintValidationFailed",
+        );
+    }
+    schema_run(&shard, "CREATE (:U {k: '1'}), (:V {k: 1}), (:U {k: 2})")
+        .await
+        .unwrap();
+    refused(
+        schema_run(&shard, "MATCH (v:V) SET v:U").await,
+        "ConstraintValidationFailed",
+    );
+    refused(
+        schema_run(&shard, "MATCH (n:U {k: 2}) SET n.k = 1").await,
+        "ConstraintValidationFailed",
+    );
+    schema_run(&shard, "MERGE (n:U {k: 1}) RETURN n")
+        .await
+        .unwrap();
+    let rows = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "c"),
+            "MATCH (n:U) RETURN count(n)",
+        )
+        .await
+        .unwrap();
+    // k: 1, '1', 2 — nothing of the refused statements was written.
+    assert_eq!(format!("{:?}", rows.rows[0].values), "[Count(3)]");
+
+    // `id`: a node whose integer `id` names its vertex stores none.
+    schema_run(&shard, "CREATE CONSTRAINT FOR (n:I) REQUIRE n.id IS UNIQUE")
+        .await
+        .unwrap();
+    schema_run(&shard, "CREATE (:I {id: 7})").await.unwrap();
+    refused(
+        schema_run(&shard, "CREATE (:I {id: 7})").await,
+        "ConstraintValidationFailed",
+    );
+    refused(
+        schema_run(&shard, "CREATE (:I {id: 7.0})").await,
+        "ConstraintValidationFailed",
+    );
+    schema_run(&shard, "CREATE (:J {id: 7})").await.unwrap();
+    refused(
+        schema_run(&shard, "MATCH (n:J) SET n:I").await,
+        "ConstraintValidationFailed",
+    );
+
+    // Composite: only with every property.
+    schema_run(
+        &shard,
+        "CREATE CONSTRAINT FOR (n:C) REQUIRE (n.a, n.b) IS UNIQUE",
+    )
+    .await
+    .unwrap();
+    schema_run(
+        &shard,
+        "CREATE (:C {a: 1, b: 1}), (:C {a: 1, b: 2}), (:C {a: 1}), (:C {a: 1})",
+    )
+    .await
+    .unwrap();
+    refused(
+        schema_run(&shard, "CREATE (:C {a: 1, b: 1})").await,
+        "ConstraintValidationFailed",
+    );
+
+    refused(
+        schema_run(
+            &shard,
+            "CREATE CONSTRAINT FOR (n:U) REQUIRE n.q IS NOT NULL",
+        )
+        .await,
+        "ConstraintCreationFailed",
+    );
+    refused(
+        schema_run(&shard, "CREATE INDEX x FOR (n:U) ON (n.k)").await,
+        "ConstraintAlreadyExists",
+    );
+    let shown = shard
+        .execute_cypher_rows(
+            QueryContext::new("reddit-home", "s"),
+            "SHOW CONSTRAINTS YIELD name, labelsOrTypes, properties WHERE name = 'c1'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        format!("{:?}", shown.rows.iter().map(|row| &row.values).collect::<Vec<_>>()),
+        "[[Property(String(\"c1\")), List([Property(String(\"U\"))]), List([Property(String(\"k\"))])]]"
+    );
+
+    shard.close().await.unwrap();
+    let shard = open_test_shard(path, object_store).await;
+    refused(
+        schema_run(&shard, "CREATE (:U {k: 1})").await,
+        "ConstraintValidationFailed",
+    );
+    schema_run(&shard, "DROP CONSTRAINT c1").await.unwrap();
+    refused(
+        schema_run(&shard, "DROP CONSTRAINT c1").await,
+        "ConstraintDropFailed",
+    );
+    schema_run(&shard, "DROP CONSTRAINT c1 IF EXISTS")
+        .await
+        .unwrap();
+    schema_run(&shard, "CREATE (:U {k: 1})").await.unwrap();
+
+    // Relationships: each relationship record over its edge's metadata.
+    schema_run(
+        &shard,
+        "CREATE (:R {id: 101}), (:R {id: 102}), (:R {id: 103})",
+    )
+    .await
+    .unwrap();
+    schema_run(
+        &shard,
+        "MATCH (a:R {id: 101}), (b:R {id: 102}) CREATE (a)-[:K {w: 1}]->(b), (a)-[:K {w: 1}]->(b)",
+    )
+    .await
+    .unwrap();
+    refused(
+        schema_run(
+            &shard,
+            "CREATE CONSTRAINT rk FOR ()-[r:K]-() REQUIRE r.w IS UNIQUE",
+        )
+        .await,
+        "ConstraintCreationFailed",
+    );
+    schema_run(&shard, "MATCH ()-[r:K]->() WITH r LIMIT 1 DELETE r")
+        .await
+        .unwrap();
+    schema_run(
+        &shard,
+        "CREATE CONSTRAINT rk FOR ()-[r:K]-() REQUIRE r.w IS UNIQUE",
+    )
+    .await
+    .unwrap();
+    for statement in [
+        "MATCH (b:R {id: 102}), (c:R {id: 103}) CREATE (b)-[:K {w: 1}]->(c)",
+        "MATCH (b:R {id: 102}), (c:R {id: 103}) CREATE (b)-[:K {w: 1.0}]->(c)",
+        "MATCH (a:R {id: 101}), (b:R {id: 102}) CREATE (a)-[:K {w: 1}]->(b)",
+        "MATCH (a:R {id: 101}), (c:R {id: 103}) CREATE (a)-[:K {w: 9}]->(c), (c)-[:K {w: 9}]->(a)",
+    ] {
+        refused(
+            schema_run(&shard, statement).await,
+            "ConstraintValidationFailed",
+        );
+    }
+    schema_run(
+        &shard,
+        "MATCH (b:R {id: 102}), (c:R {id: 103}) CREATE (b)-[:K {w: 2}]->(c)",
+    )
+    .await
+    .unwrap();
+    refused(
+        schema_run(&shard, "MATCH ()-[r:K {w: 2}]->() SET r.w = 1").await,
+        "ConstraintValidationFailed",
+    );
+    // A node label of the same name is not the relationship type's rule.
+    schema_run(&shard, "CREATE (:K {w: 1}), (:K {w: 1})")
+        .await
+        .unwrap();
+}
+
+/// `PROFILE`'s collector records each step the matcher runs, with the rows
+/// it produced and the storage reads it made; outside one nothing is kept.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn profile_records_each_step_with_rows_and_reads() {
+    use crate::core::state::{QueryProfile, QUERY_PROFILE};
+    let shard = open_test_shard("graph/profile-steps", Arc::new(InMemory::new())).await;
+    schema_run(
+        &shard,
+        "UNWIND range(1, 50) AS i CREATE (:U {id: i, g: i % 5})",
+    )
+    .await
+    .unwrap();
+    schema_run(
+        &shard,
+        "UNWIND range(1, 50) AS i MATCH (a:U {id: i}), (b:U {id: (i * 7) % 50 + 1}) \
+         CREATE (a)-[:F {w: i % 5}]->(b)",
+    )
+    .await
+    .unwrap();
+    let profile = Arc::new(QueryProfile::default());
+    let rows = QUERY_PROFILE
+        .scope(
+            Arc::clone(&profile),
+            shard.execute_cypher_rows(
+                QueryContext::new("reddit-home", "p"),
+                "MATCH (u:U)-[f:F]->(v) WHERE f.w = 3 AND v.g < 2 RETURN count(*)",
+            ),
+        )
+        .await
+        .unwrap();
+    let steps = profile.steps();
+    assert!(!steps.is_empty(), "no steps recorded");
+    assert!(profile.reads() > 0);
+    // The aggregation returns one row, counting what the filter kept.
+    let last = steps.last().unwrap();
+    assert_eq!((last.operator.as_str(), last.rows), ("EagerAggregation", 1));
+    let filter = steps
+        .iter()
+        .rev()
+        .find(|step| step.operator == "Filter")
+        .unwrap();
+    assert_eq!(
+        format!("{:?}", rows.rows[0].values),
+        format!("[Count({})]", filter.rows)
+    );
+    assert!(steps
+        .iter()
+        .any(|step| step.operator == "DirectedRelationshipIndexSeek"));
+    assert!(steps.iter().any(|step| step.operator == "Filter"));
+    assert_eq!(crate::core::state::profile_reads(), None);
+}
+
+/// A type mismatch planning can see (literals, parameters and calls of them,
+/// even in a branch that never runs) is a compile-time `SyntaxError`, as in
+/// Neo4j; on a stored value it is found as the query runs, a `TypeError`; a
+/// value's own failure (an overflow) is always found as it runs.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn type_mismatches_planning_can_see_are_syntax_errors() {
+    let shard = open_test_shard("graph/static-types", Arc::new(InMemory::new())).await;
+    schema_run(&shard, "CREATE (:T {b: true})").await.unwrap();
+    let error = |statement: &'static str, parameters: Option<VertexPropertyValue>| {
+        let shard = &shard;
+        async move {
+            let mut context = QueryContext::new("reddit-home", "t");
+            if let Some(value) = parameters {
+                context.parameters.insert("p".to_string(), value);
+            }
+            match shard.execute_cypher_rows(context, statement).await {
+                Err(error) => error,
+                Ok(rows) => panic!("{statement} answered {rows:?}"),
+            }
+        }
+    };
+    for statement in [
+        "RETURN toFloat(true)",
+        "RETURN 'x' * 2",
+        "RETURN -'x'",
+        "RETURN date('2024-01-01') + 1",
+        "RETURN CASE WHEN false THEN abs('x') ELSE 1 END",
+    ] {
+        assert!(
+            matches!(error(statement, None).await, GraphError::QueryParse { .. }),
+            "{statement}"
+        );
+    }
+    assert!(matches!(
+        error("RETURN toFloat($p)", Some(VertexPropertyValue::Bool(true))).await,
+        GraphError::QueryParse { .. }
+    ));
+    let runtime = error("MATCH (t:T) RETURN toFloat(t.b)", None).await;
+    assert!(
+        matches!(&runtime, GraphError::UnsupportedQuery { feature, .. } if feature.ends_with("(TypeError)")),
+        "{runtime}"
+    );
+    assert!(matches!(
+        error("RETURN toInteger('9223372036854775808')", None).await,
+        GraphError::UnsupportedQuery { .. }
+    )); // A value passed through `WITH` is typed too; a name rebound later is not.
+    for statement in [
+        "WITH true AS b RETURN toFloat(b)",
+        "WITH 'x' AS s WITH s AS t RETURN t * 2",
+        "WITH 'x' AS s UNWIND [1, 2] AS s RETURN s",
+    ] {
+        assert!(
+            matches!(error(statement, None).await, GraphError::QueryParse { .. }),
+            "{statement}"
+        );
+    }
+    for statement in [
+        "WITH 2 AS s WITH 'x' AS s RETURN s",
+        "WITH 'x' AS s MATCH (w:T) RETURN toUpper(s)",
+        "WITH 'x' AS s RETURN [s IN [1, 2] | s * 2]",
+    ] {
+        shard
+            .execute_cypher_rows(QueryContext::new("reddit-home", "ok"), statement)
+            .await
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
 }

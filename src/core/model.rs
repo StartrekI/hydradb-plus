@@ -144,9 +144,50 @@ pub enum VertexPropertyValue {
     Bool(bool),
     Float(QueryFloat),
     String(String),
+    /// A Cypher `DATE`: days since 1970-01-01.
+    Date(i64),
+    /// A Cypher `DATETIME`.
+    DateTime(super::temporal::CypherDateTime),
+    /// A Cypher `LOCAL TIME`: nanoseconds since midnight.
+    LocalTime(i64),
+    /// A Cypher `ZONED TIME`.
+    Time(super::temporal::CypherTime),
+    /// A Cypher `LOCAL DATETIME`.
+    LocalDateTime(super::temporal::CypherLocalDateTime),
+    /// A Cypher `DURATION`.
+    Duration(super::temporal::CypherDuration),
+    /// A homogeneous list of simple values, as Neo4j stores (no nulls, no
+    /// nested lists; checked where a list is written).
+    List(Vec<VertexPropertyValue>),
 }
 
 impl VertexPropertyValue {
+    /// A storable list: every element the same kind of simple value (an
+    /// integer of either sign counts as one kind), none a list.
+    pub fn list(values: Vec<VertexPropertyValue>) -> Option<Self> {
+        let kind = |value: &VertexPropertyValue| match value {
+            Self::Integer(_) | Self::SignedInteger(_) => 0,
+            Self::Bool(_) => 1,
+            Self::Float(_) => 2,
+            Self::String(_) => 3,
+            Self::Date(_) => 4,
+            Self::DateTime(_) => 5,
+            Self::LocalTime(_) => 6,
+            Self::Time(_) => 7,
+            Self::LocalDateTime(_) => 8,
+            Self::Duration(_) => 9,
+            Self::List(_) => usize::MAX,
+        };
+        let first = values.first().map(kind);
+        if values
+            .iter()
+            .any(|value| Some(kind(value)) != first || kind(value) == usize::MAX)
+        {
+            return None;
+        }
+        Some(Self::List(values))
+    }
+
     pub fn from_i64(value: i64) -> Self {
         match u64::try_from(value) {
             Ok(value) => Self::Integer(value),
@@ -335,6 +376,10 @@ pub struct RelationshipImportResult {
     pub relationships_already_existed: u64,
     pub structural_edges_inserted: u64,
     pub structural_edges_already_existed: u64,
+    /// For a CREATE batch, the id given each relationship, in input order
+    /// (what `CREATE (a)-[r]->(b) RETURN r` binds); empty otherwise, and for
+    /// results replayed from before ids were recorded.
+    pub relationship_ids: Vec<RelationshipId>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

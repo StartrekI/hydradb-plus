@@ -17,6 +17,8 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 mod client;
 mod core;
 mod engine;
+#[cfg(feature = "opencypher")]
+mod graph_algorithms;
 // Storage locality layout: which SlateDB prefix a key belongs to. Named
 // `locality` and not `placement` because the kernel now has a real placement
 // module (`engine::placement`, which decides who owns a cell's *writer*), and
@@ -53,9 +55,11 @@ pub(crate) use core::config::{open_graph_db, open_graph_reader};
 pub use core::config::{
     GraphBackpressurePolicy, GraphCacheConfig, GraphDurabilityConfig, GraphIndexPolicy,
     GraphLimits, GraphMemoryConfig, GraphOpenOptions, GraphStorageMemoryConfig,
-    DEFAULT_TRUSTED_APPEND_CHUNK_EDGES,
+    DEFAULT_META_CACHE_BYTES, DEFAULT_TRUSTED_APPEND_CHUNK_EDGES,
 };
 pub use core::error::{GraphError, Result};
+pub use core::state::set_general_path_only;
+pub use core::storage_metrics::{storage_metrics, StorageMetric};
 // Widen this as H1 converts the remaining client duration counters. It is no
 // longer feature-gated: `GraphOperationalMetrics::query_rows_latency` is a
 // default-features field, so the type is constructed on every build.
@@ -84,12 +88,17 @@ pub use core::namespace::{
 pub use core::snapshot::GraphSnapshot;
 #[cfg(feature = "opencypher")]
 pub use core::state::QueryStatsRefreshHandle;
+#[cfg(feature = "opencypher")]
+pub(crate) use core::state::QueryVertexMetadata;
 pub(crate) use core::state::{
     finish_local_write, is_retryable_write_conflict, process_writer_registry, GraphStorageSnapshot,
     GraphStore, GraphWriteAuthority, GraphWriteOp, LocalWriteGuard,
 };
 pub use core::state::{
     GraphCacheEntryCounts, GraphCacheResidentBytes, GraphShard, ProcessWriterRegistry,
+};
+pub use core::temporal::{
+    date_string as cypher_date_string, render as cypher_temporal_string, CypherDateTime,
 };
 pub use core::trace_context::{install_trace_context_bridge, TraceContextBridge};
 pub(crate) use core::write_batch::{GraphWriteBatch, GraphWriteGuard};
@@ -116,6 +125,7 @@ pub use query::algebra::{
     QueryResultSet, QueryRow, QueryStatement, QueryStatsHistogramRefresh, QueryStatsRecord,
     QueryStatsRefreshKind, QueryStatsRefreshResult, QueryStatsRefreshSpec, QueryValue, QueryWindow,
     RowQueryAccess, RowQueryOptimizerPass, RowQueryPlan, RowQueryPlanGroup, RowQueryPlanPattern,
+    WriteCounters,
 };
 #[cfg(feature = "query-service-discovery")]
 pub use query::coordination::{
@@ -151,9 +161,10 @@ pub use query::corpus::{
 pub use query::opencypher::{
     parse_opencypher_mutation_query_with_parameters, parse_opencypher_row_query,
     parse_opencypher_row_query_with_parameters, ParsedMutationQuery, ParsedRowQuery,
-    RowAggregateFunction, RowComparisonOp, RowEdgePattern, RowExpression, RowMatchGroup,
-    RowMutationAction, RowNodePattern, RowPattern, RowPredicate, RowProjection, RowSort,
-    RowSortExpression,
+    RowAggregateFunction, RowComparisonOp, RowEdgeAlternatives, RowEdgePattern, RowExpression,
+    RowJoinKey, RowMatchGroup, RowMutationAction, RowNamedPath, RowNodePattern, RowPattern,
+    RowPredicate, RowProjection, RowPropertySeek, RowRangeBound, RowShortestPath, RowSort,
+    RowSortExpression, RowWithStage,
 };
 pub use sparse_kernel::SparseKernelBackend;
 
@@ -184,13 +195,17 @@ impl MatrixCacheKey {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct ParsedRowQueryCacheKey {
     query: String,
+    /// Whether an integer `id` was lowered as the vertex it names
+    /// (`opencypher::integer_ids_pinned`).
+    pinned_ids: bool,
 }
 
 #[cfg(feature = "opencypher")]
 impl ParsedRowQueryCacheKey {
-    pub(crate) fn new(query: &str) -> Self {
+    pub(crate) fn new(query: &str, pinned_ids: bool) -> Self {
         Self {
             query: query.to_string(),
+            pinned_ids,
         }
     }
 }

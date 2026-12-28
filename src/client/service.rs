@@ -18,11 +18,13 @@ use crate::query::coordination::{
     QueryTransportScopeAuthorizer, QueryTransportSecret, QueryTransportServerConfig,
 };
 use crate::query::opencypher::{
-    classify_opencypher_query_access, opencypher_query_fingerprint,
-    parse_opencypher_mutation_query_with_parameters, parse_opencypher_row_query_with_parameters,
-    parse_opencypher_unwind_batch, OpenCypherQueryAccess, ParsedUnwindBatchKind,
+    classify_opencypher_query_access, opencypher_query_fingerprint, parse_catalog_query,
+    parse_opencypher_row_query_with_parameters, parse_opencypher_unwind_batch, parse_write_segment,
+    OpenCypherQueryAccess, ParsedUnwindBatchKind, WriteSegment,
 };
-use crate::query::path_procedure::parse_native_path_procedure_columns;
+use crate::query::path_procedure::{
+    parse_graph_algorithm_columns, parse_native_path_procedure_columns,
+};
 use crate::{
     validate_component, AtomicDurationHistogram, DurationHistogramSnapshot, EdgeMetadata,
     GraphError, GraphId, GraphScope, NamespaceId, NamespacePath, QueryBatchEdge,
@@ -435,7 +437,9 @@ fn hex_decode(value: &str) -> Result<Vec<u8>> {
     }
     value
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let high = hex_nibble(pair[0])?;
             let low = hex_nibble(pair[1])?;
@@ -677,6 +681,25 @@ pub struct ClientQueryPage {
     pub page: QueryResultPage,
     pub read_epoch: Option<StorageSequence>,
     pub bookmark: Option<ClientBookmark>,
+    /// `EXPLAIN` / `PROFILE`: the plan, with the first page.
+    pub plan: Option<ClientQueryPlan>,
+}
+
+/// One operator of a statement's plan, in the shape Bolt reports Neo4j's
+/// (`operatorType`, `args`, `identifiers`, `children`): HydraDB's access
+/// paths under Neo4j-style names, suffixed `@hydradb`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ClientQueryPlan {
+    pub operator: String,
+    /// `args` text entries (`Details`, the planner and runtime on the root).
+    pub arguments: BTreeMap<String, String>,
+    /// The planner's estimate, as `args.EstimatedRows`.
+    pub estimated_rows: Option<u64>,
+    pub identifiers: Vec<String>,
+    pub children: Vec<ClientQueryPlan>,
+    /// `PROFILE`: the rows the operator produced and its storage reads.
+    pub rows: Option<u64>,
+    pub db_hits: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -686,6 +709,137 @@ pub(crate) struct PreparedClientQuery {
     pub(crate) columns: Vec<QueryColumn>,
     pub(crate) scalar_parameters: BTreeMap<String, VertexPropertyValue>,
     pub(crate) batch_operation: Option<QueryBatchOperation>,
+    /// `EXPLAIN` (answer with the columns, a plan and no rows) or
+    /// `PROFILE` (run it, and add the plan).
+    pub(crate) mode: Option<crate::query::opencypher::StatementMode>,
+    /// The statement after `EXPLAIN` / `PROFILE` only reads: its plan comes
+    /// from the shard's planner.
+    pub(crate) statement_reads: bool,
+}
+
+/// The operators of a planned read, leaf first: each pattern's access path
+/// on the one before it, a `Filter` over a clause with a `WHERE`, an
+/// `Optional` around an `OPTIONAL MATCH`, a `Union` of a union's arms.
+fn row_plan_operator(plan: &crate::RowQueryPlan) -> Option<ClientQueryPlan> {
+    if !plan.union_arms.is_empty() {
+        return Some(ClientQueryPlan {
+            operator: if plan.union_all {
+                "Union@hydradb"
+            } else {
+                "Distinct@hydradb"
+            }
+            .to_string(),
+            children: plan
+                .union_arms
+                .iter()
+                .filter_map(row_plan_operator)
+                .collect(),
+            ..ClientQueryPlan::default()
+        });
+    }
+    let mut node: Option<ClientQueryPlan> = None;
+    for group in &plan.groups {
+        let mut group_node: Option<ClientQueryPlan> = None;
+        for pattern in &group.patterns {
+            let (operator, details) = access_operator(&pattern.access);
+            // `u:U`, `u.g`: the variable the access binds, as Neo4j writes it.
+            let details = match (pattern.bindings.first(), details.chars().next()) {
+                (Some(binding), Some(':' | '.')) => format!("{binding}{details}"),
+                _ => details,
+            };
+            group_node = Some(ClientQueryPlan {
+                operator: format!("{operator}@hydradb"),
+                arguments: BTreeMap::from([("Details".to_string(), details)]),
+                estimated_rows: Some(pattern.estimated_cardinality),
+                identifiers: pattern.bindings.clone(),
+                children: group_node.or_else(|| node.take()).into_iter().collect(),
+                ..ClientQueryPlan::default()
+            });
+        }
+        let Some(mut current) = group_node else {
+            continue;
+        };
+        if group.has_predicate {
+            current = ClientQueryPlan {
+                operator: "Filter@hydradb".to_string(),
+                estimated_rows: Some(group.estimated_cardinality),
+                identifiers: current.identifiers.clone(),
+                children: vec![current],
+                ..ClientQueryPlan::default()
+            };
+        }
+        if group.optional {
+            current = ClientQueryPlan {
+                operator: "Optional@hydradb".to_string(),
+                estimated_rows: Some(group.estimated_cardinality),
+                identifiers: current.identifiers.clone(),
+                children: vec![current],
+                ..ClientQueryPlan::default()
+            };
+        }
+        node = Some(current);
+    }
+    node
+}
+
+/// `PROFILE`'s plan: the steps the matcher recorded as they ran, leaf first,
+/// each with its rows and reads, under `root` (which keeps its estimate and
+/// takes the reads no step made: projection, aggregation, sorting). A
+/// statement that ran no recorded step (a count from the label counters, a
+/// catalog call, a write) keeps the planner's operators under the root's
+/// totals.
+fn profiled_plan(root: &mut ClientQueryPlan, profile: &crate::core::state::QueryProfile) {
+    let steps = profile.steps();
+    let step_reads = steps.iter().map(|step| step.db_hits).sum::<u64>();
+    root.db_hits = Some(profile.reads().saturating_sub(step_reads));
+    if steps.is_empty() {
+        return;
+    }
+    let mut node: Option<ClientQueryPlan> = None;
+    for step in steps {
+        node = Some(ClientQueryPlan {
+            operator: format!("{}@hydradb", step.operator),
+            arguments: BTreeMap::from([("Details".to_string(), step.details)]),
+            identifiers: step.identifiers,
+            children: node.into_iter().collect(),
+            rows: Some(step.rows),
+            db_hits: Some(step.db_hits),
+            ..ClientQueryPlan::default()
+        });
+    }
+    root.children = node.into_iter().collect();
+}
+
+/// A Neo4j-style operator name for an access path, and its details.
+fn access_operator(access: &crate::RowQueryAccess) -> (&'static str, String) {
+    use crate::RowQueryAccess as Access;
+    match access {
+        Access::VertexIdSeek => ("NodeByIdSeek", String::new()),
+        Access::VertexPropertyIndex { property } => ("NodeIndexSeek", format!("n.{property}")),
+        Access::VertexLabelScan { label } => ("NodeByLabelScan", format!(":{label}")),
+        Access::AllVertexScan => ("AllNodesScan", String::new()),
+        Access::BoundOutExpand { edge_type } => ("Expand(All)", format!("-[:{edge_type}]->")),
+        Access::BoundInExpand { edge_type } => ("Expand(All)", format!("<-[:{edge_type}]-")),
+        Access::ExpandInto { edge_type } => ("Expand(Into)", format!("-[:{edge_type}]-")),
+        Access::EdgePropertyIndex {
+            edge_type,
+            property,
+        } => (
+            "DirectedRelationshipIndexSeek",
+            format!("[:{edge_type}].{property}"),
+        ),
+        Access::FullEdgeScan { edge_type } => {
+            ("DirectedRelationshipTypeScan", format!("[:{edge_type}]"))
+        }
+        Access::VariableLengthExpand {
+            edge_type,
+            min_hops,
+            max_hops,
+        } => (
+            "VarLengthExpand(All)",
+            format!("-[:{edge_type}*{min_hops}..{max_hops}]->"),
+        ),
+    }
 }
 
 #[derive(Clone)]
@@ -1012,11 +1166,190 @@ impl Drop for ClientQueryDropGuard {
     }
 }
 
+/// Executing queries, bounded in total and shared fairly among tenants, as
+/// Kubernetes' API Priority and Fairness does and 2DFQ (Mace et al., SIGCOMM
+/// 2016) argues for: at most `slots` run at once, and when they are all
+/// taken, each released slot goes to the next tenant in round-robin order
+/// that has a query waiting, FIFO within a tenant. A tenant with many clients
+/// then cannot make one with few wait behind its whole backlog (K3: a
+/// 24-client tenant raised its neighbours' p99 14x).
+struct TenantShares {
+    slots: usize,
+    state: std::sync::Mutex<TenantQueues>,
+}
+
+#[derive(Default)]
+struct TenantQueues {
+    running: usize,
+    running_by: BTreeMap<GraphScope, usize>,
+    /// When each tenant last asked for a slot: the bound applies while two or
+    /// more asked within `TENANT_ACTIVE_WINDOW`, so a lone tenant is not held
+    /// below the CPUs, and a neighbour between quick queries still counts.
+    asked: BTreeMap<GraphScope, Instant>,
+    waiting: BTreeMap<GraphScope, VecDeque<tokio::sync::oneshot::Sender<()>>>,
+    /// The tenant last granted a slot from the queues; the next grant goes
+    /// to the first tenant after it.
+    last: Option<GraphScope>,
+}
+
+struct TenantSlot {
+    shares: Arc<TenantShares>,
+    tenant: GraphScope,
+}
+
+impl Drop for TenantSlot {
+    fn drop(&mut self) {
+        let mut state = self
+            .shares
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.running = state.running.saturating_sub(1);
+        if let Some(count) = state.running_by.get_mut(&self.tenant) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.running_by.remove(&self.tenant);
+            }
+        }
+        TenantShares::grant(&mut state, self.shares.slots);
+    }
+}
+
+/// How long a tenant counts as active after it last asked for a slot.
+const TENANT_ACTIVE_WINDOW: Duration = Duration::from_secs(1);
+
+impl TenantQueues {
+    /// The bound on running queries now: `slots` while tenants share the
+    /// node, none for a tenant alone.
+    fn limit(&mut self, slots: usize) -> usize {
+        let now = Instant::now();
+        self.asked
+            .retain(|_, at| now.duration_since(*at) < TENANT_ACTIVE_WINDOW);
+        if self.asked.len() >= 2 {
+            slots
+        } else {
+            usize::MAX
+        }
+    }
+}
+
+impl TenantShares {
+    fn new(slots: usize) -> Self {
+        Self {
+            slots,
+            state: std::sync::Mutex::new(TenantQueues::default()),
+        }
+    }
+
+    /// Hands free slots to waiters: the waiting tenant with the fewest
+    /// queries running first, round-robin among equals.
+    fn grant(state: &mut TenantQueues, slots: usize) {
+        while state.running < state.limit(slots) {
+            let after_last =
+                |tenant: &GraphScope| state.last.as_ref().is_none_or(|last| tenant <= last);
+            let next = state
+                .waiting
+                .keys()
+                .min_by_key(|tenant| {
+                    (
+                        state.running_by.get(*tenant).copied().unwrap_or(0),
+                        after_last(tenant),
+                        (*tenant).clone(),
+                    )
+                })
+                .cloned();
+            let Some(tenant) = next else {
+                return;
+            };
+            let queue = state
+                .waiting
+                .get_mut(&tenant)
+                .expect("tenant was just found");
+            let waiter = queue.pop_front();
+            if queue.is_empty() {
+                state.waiting.remove(&tenant);
+            }
+            state.last = Some(tenant.clone());
+            // A waiter that gave up (cancelled) takes no slot.
+            if waiter.is_some_and(|waiter| waiter.send(()).is_ok()) {
+                state.running += 1;
+                *state.running_by.entry(tenant).or_default() += 1;
+            }
+        }
+    }
+
+    async fn acquire(
+        self: &Arc<Self>,
+        tenant: &GraphScope,
+        cancellation_token: &QueryCancellationToken,
+    ) -> Result<TenantSlot> {
+        let granted = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.asked.insert(tenant.clone(), Instant::now());
+            if state.running < state.limit(self.slots) && state.waiting.is_empty() {
+                state.running += 1;
+                *state.running_by.entry(tenant.clone()).or_default() += 1;
+                None
+            } else {
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                state
+                    .waiting
+                    .entry(tenant.clone())
+                    .or_default()
+                    .push_back(sender);
+                Some(receiver)
+            }
+        };
+        if let Some(granted) = granted {
+            tokio::select! {
+                result = granted => {
+                    result.map_err(|_| GraphError::CorruptValue {
+                        key: "client/query/tenant_shares".to_string(),
+                        reason: "tenant slot queue dropped a waiter".to_string(),
+                    })?;
+                }
+                _ = cancellation_token.cancelled() => return Err(client_query_cancelled()),
+            }
+        }
+        Ok(TenantSlot {
+            shares: Arc::clone(self),
+            tenant: tenant.clone(),
+        })
+    }
+}
+
+/// Running queries while tenants share the node: one fewer than the CPUs,
+/// which is the runtime's worker count. Query work is cooperative, so a
+/// running query holds its worker until it awaits; with every worker held by
+/// one tenant's heavy queries, another's sub-millisecond query waited ~100 ms
+/// (K3 on 10 cores: 1.2 ms p50 at 6 slots, 100 ms at 10).
+// ponytail: a slot is held through I/O waits too, so under a cold object
+// store tenants sharing a node run at most this many queries each round
+// trip; raise GRAPH_TENANT_FAIR_SLOTS there, or yield inside long CPU loops.
+fn default_tenant_slots() -> usize {
+    std::env::var("GRAPH_TENANT_FAIR_SLOTS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|slots| *slots >= 1)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|cores| cores.get().saturating_sub(1).max(1))
+                .unwrap_or(4)
+        })
+}
+
 struct ClientQueryServiceInner {
     client: Arc<dyn QueryCellClient>,
     config: ClientQueryServiceConfig,
     metrics: ClientQueryMetrics,
     query_gate: Arc<Semaphore>,
+    tenant_shares: Arc<TenantShares>,
+    /// When `query_gate` last had a free permit, as ms since `gate_epoch`.
+    gate_last_free_ms: AtomicU64,
+    gate_epoch: Instant,
     namespace_gates: BTreeMap<NamespacePath, Arc<Semaphore>>,
     active_queries: Mutex<BTreeMap<ClientQueryKey, ActiveClientQuery>>,
     next_generation: AtomicU64,
@@ -1044,6 +1377,39 @@ pub struct ClientQueryService {
 }
 
 impl ClientQueryService {
+    /// Runs a client `UNWIND` lowered as a batch. A cell holding a node whose
+    /// integer `id` is stored apart from its vertex refuses it (the batch names
+    /// vertices by those ids), and the statement runs as Cypher instead.
+    async fn execute_unwind_batch(
+        &self,
+        context: QueryContext,
+        operation: QueryBatchOperation,
+        request: &ClientQueryRequest,
+    ) -> Result<QueryResultSet> {
+        match self
+            .inner
+            .client
+            .execute_batch(context.clone().with_batch_ids_as_integer_ids(), operation)
+            .await
+        {
+            Err(err) if batch_ids_unpinned(&err, &context.cell_id) => {
+                self.inner
+                    .client
+                    .execute_cypher_rows(
+                        context.with_parameters(scalar_query_parameters(&request.parameters)?),
+                        &request.query,
+                    )
+                    .await
+            }
+            result => result,
+        }
+    }
+
+    /// Whether statements run in this process (`QueryCellClient::executes_locally`).
+    pub(crate) fn executes_locally(&self) -> bool {
+        self.inner.client.executes_locally()
+    }
+
     pub fn new(client: Arc<dyn QueryCellClient>, config: ClientQueryServiceConfig) -> Result<Self> {
         config.validate()?;
         let query_gate = Arc::new(Semaphore::new(config.max_concurrent_queries));
@@ -1054,6 +1420,9 @@ impl ClientQueryService {
                 config,
                 metrics: ClientQueryMetrics::default(),
                 query_gate,
+                tenant_shares: Arc::new(TenantShares::new(default_tenant_slots())),
+                gate_last_free_ms: AtomicU64::new(0),
+                gate_epoch: Instant::now(),
                 namespace_gates,
                 active_queries: Mutex::new(BTreeMap::new()),
                 next_generation: AtomicU64::new(1),
@@ -1072,23 +1441,17 @@ impl ClientQueryService {
         self.inner.config.max_page_size
     }
 
+    /// The runtime a query gets: what the client asked for, capped at the
+    /// server's limit. Zero — which Neo4j drivers send for "no timeout" — and
+    /// anything above the limit both get the limit, as Neo4j 4.2–5.2 fall back
+    /// to `db.transaction.timeout`. Refusing them instead failed every query
+    /// from a driver configured with a long timeout.
     pub(crate) fn effective_runtime_limit_ms(&self, requested: Option<u64>) -> Result<u64> {
         let limit = self.inner.config.max_query_runtime_ms;
-        let requested = requested.unwrap_or(limit);
-        if requested == 0 {
-            return Err(GraphError::UnsupportedQuery {
-                dialect: "ClientProtocol",
-                feature: "query timeout must be greater than zero".to_string(),
-            });
-        }
-        if requested > limit {
-            return Err(GraphError::AdmissionRejected {
-                operation: "client_query_runtime_ms",
-                actual: requested,
-                limit,
-            });
-        }
-        Ok(requested)
+        Ok(match requested {
+            Some(requested) if requested > 0 => requested.min(limit),
+            _ => limit,
+        })
     }
 
     pub async fn active_query_count(&self) -> usize {
@@ -1264,13 +1627,28 @@ impl ClientQueryService {
         // it was measured against.
         tracing::Span::current().record("runtime_limit_ms", runtime_limit_ms);
         let action = self.authorize_query(session, &request)?;
-        let parsed_unwind = parse_opencypher_unwind_batch(&request.query)?;
-        let (batch_operation, scalar_parameters) = match parsed_unwind {
-            Some(parsed) => (
-                Some(resolve_unwind_batch(parsed, &request.parameters)?),
-                BTreeMap::new(),
-            ),
-            None => (None, scalar_query_parameters(&request.parameters)?),
+        // Inside an explicit transaction the batch path writes into it too:
+        // each batch transaction checks the pinned-id marker before any write
+        // (`ensure_integer_ids_pinned_txn`), so its fallback to the general
+        // pipeline never re-runs a statement that wrote. Off only when every
+        // fast path is (`fast_paths_enabled`).
+        let parsed_unwind = if !crate::core::state::fast_paths_enabled() {
+            None
+        } else {
+            parse_opencypher_unwind_batch(&request.query)?
+        };
+        // A batch past `max_parameters` rows runs in the general pipeline
+        // (one statement transaction, bounded by query memory), not refused:
+        // the fast path must never turn away what the general path answers.
+        let batch_operation = match parsed_unwind {
+            Some(parsed) => resolve_unwind_batch(parsed, &request.parameters)?
+                .filter(|operation| operation.len() <= self.inner.config.max_parameters),
+            None => None,
+        };
+        let scalar_parameters = if batch_operation.is_some() {
+            BTreeMap::new()
+        } else {
+            scalar_query_parameters(&request.parameters)?
         };
         if batch_operation.as_ref().is_some_and(|operation| {
             operation.is_write() != (action == QueryTransportAction::Write)
@@ -1281,13 +1659,7 @@ impl ClientQueryService {
                     .to_string(),
             });
         }
-        if let Some(operation) = &batch_operation {
-            enforce_limit(
-                "client_query_batch_items",
-                operation.len(),
-                self.inner.config.max_parameters,
-            )?;
-        }
+
         let key = client_query_key(session, &request);
         let (generation, cancellation_token) = self.begin_query(key.clone()).await?;
         let result = self
@@ -1296,6 +1668,7 @@ impl ClientQueryService {
                 generation,
                 &cancellation_token,
                 runtime_limit_ms,
+                action,
                 async {
                     self.validate_bookmark(&request).await?;
                     self.refresh_strong_read(&request, action, &cancellation_token)
@@ -1312,7 +1685,8 @@ impl ClientQueryService {
                     }
                     let result = match batch_operation {
                         Some(operation) => {
-                            self.inner.client.execute_batch(context, operation).await?
+                            self.execute_unwind_batch(context, operation, &request)
+                                .await?
                         }
                         None => {
                             self.inner
@@ -1436,10 +1810,40 @@ impl ClientQueryService {
         let PreparedClientQuery {
             request,
             action,
-            columns: _,
+            columns,
             scalar_parameters,
             batch_operation,
+            mode,
+            statement_reads,
         } = prepared;
+        let profile = (mode == Some(crate::query::opencypher::StatementMode::Profile)
+            && cursor.is_none())
+        .then(|| Arc::new(crate::core::state::QueryProfile::default()));
+        let plan = match mode {
+            Some(crate::query::opencypher::StatementMode::Explain) if cursor.is_none() => {
+                self.authorize_scope(session, &request.target.scope, action)?;
+                Some(
+                    self.statement_plan(
+                        session,
+                        &request,
+                        &scalar_parameters,
+                        &columns,
+                        statement_reads,
+                    )
+                    .await,
+                )
+            }
+            _ => None,
+        };
+        if mode == Some(crate::query::opencypher::StatementMode::Explain) {
+            return Ok(ClientQueryPage {
+                query_id: request.query_id.clone(),
+                page: QueryResultPage::new(columns, Vec::new(), None),
+                read_epoch: None,
+                bookmark: None,
+                plan,
+            });
+        }
         // Grants can change while a Bolt cursor is open. The parsed query and
         // access classification are reusable, but authorization is not.
         self.authorize_scope(session, &request.target.scope, action)?;
@@ -1454,78 +1858,109 @@ impl ClientQueryService {
             .expect("prepared client queries have a normalized runtime limit");
         let key = client_query_key(session, &request);
         let (generation, cancellation_token) = self.begin_query(key.clone()).await?;
+        let body = async {
+            if let Some(cursor) = cursor {
+                return self
+                    .continue_server_cursor(session, &request, cursor, page_size)
+                    .await;
+            }
+            let mut context = query_context(
+                session,
+                &request,
+                scalar_parameters.clone(),
+                cancellation_token.clone(),
+            );
+            context.max_runtime_ms = request.max_runtime_ms;
+            context.cancellation_token = Some(cancellation_token.clone());
+            if action == QueryTransportAction::Read {
+                // The client-visible topology watermark is not a
+                // storage snapshot selector. Shard execution creates
+                // one SlateDB DbSnapshot for this complete result.
+                context.read_epoch = None;
+                context.max_result_bytes = Some(self.inner.config.max_cursor_buffer_bytes);
+                self.refresh_strong_read(&request, action, &cancellation_token)
+                    .await?;
+                let result = match batch_operation {
+                    Some(operation) => {
+                        self.execute_unwind_batch(context, operation, &request)
+                            .await?
+                    }
+                    None => {
+                        self.inner
+                            .client
+                            .execute_cypher_rows(context, &request.query)
+                            .await?
+                    }
+                };
+                let read_epoch = result_read_epoch(&result, action)?;
+                let storage_sequence = result_storage_sequence(&result, action)?;
+                let bookmark = self
+                    .bookmark_after(&request, action, storage_sequence)
+                    .await?;
+                return self
+                    .start_server_cursor(session, &request, result, read_epoch, bookmark, page_size)
+                    .await;
+            }
+            let page = match batch_operation {
+                Some(operation) => {
+                    let fallback = context.clone();
+                    match self
+                        .inner
+                        .client
+                        .execute_batch_page(
+                            context.with_batch_ids_as_integer_ids(),
+                            operation,
+                            None,
+                            page_size,
+                        )
+                        .await
+                    {
+                        Err(err) if batch_ids_unpinned(&err, &fallback.cell_id) => {
+                            self.inner
+                                .client
+                                .execute_cypher_rows_page(
+                                    fallback.with_parameters(scalar_query_parameters(
+                                        &request.parameters,
+                                    )?),
+                                    &request.query,
+                                    None,
+                                    page_size,
+                                )
+                                .await?
+                        }
+                        page => page?,
+                    }
+                }
+                None => {
+                    self.inner
+                        .client
+                        .execute_cypher_rows_page(context, &request.query, None, page_size)
+                        .await?
+                }
+            };
+            let bookmark = self.bookmark_after(&request, action, None).await?;
+            Ok(ClientQueryPage {
+                query_id: request.query_id.clone(),
+                page,
+                read_epoch: request.read_epoch,
+                bookmark,
+                plan: None,
+            })
+        };
+        let body = match &profile {
+            Some(profile) => futures::future::Either::Left(
+                crate::core::state::QUERY_PROFILE.scope(Arc::clone(profile), body),
+            ),
+            None => futures::future::Either::Right(body),
+        };
         let result = self
             .run_query_with_timeout(
                 &key,
                 generation,
                 &cancellation_token,
                 runtime_limit_ms,
-                async {
-                    if let Some(cursor) = cursor {
-                        return self
-                            .continue_server_cursor(session, &request, cursor, page_size)
-                            .await;
-                    }
-                    let mut context = query_context(
-                        session,
-                        &request,
-                        scalar_parameters.clone(),
-                        cancellation_token.clone(),
-                    );
-                    context.max_runtime_ms = request.max_runtime_ms;
-                    context.cancellation_token = Some(cancellation_token.clone());
-                    if action == QueryTransportAction::Read {
-                        // The client-visible topology watermark is not a
-                        // storage snapshot selector. Shard execution creates
-                        // one SlateDB DbSnapshot for this complete result.
-                        context.read_epoch = None;
-                        context.max_result_bytes = Some(self.inner.config.max_cursor_buffer_bytes);
-                        self.refresh_strong_read(&request, action, &cancellation_token)
-                            .await?;
-                        let result = match batch_operation {
-                            Some(operation) => {
-                                self.inner.client.execute_batch(context, operation).await?
-                            }
-                            None => {
-                                self.inner
-                                    .client
-                                    .execute_cypher_rows(context, &request.query)
-                                    .await?
-                            }
-                        };
-                        let read_epoch = result_read_epoch(&result, action)?;
-                        let storage_sequence = result_storage_sequence(&result, action)?;
-                        let bookmark = self
-                            .bookmark_after(&request, action, storage_sequence)
-                            .await?;
-                        return self
-                            .start_server_cursor(
-                                session, &request, result, read_epoch, bookmark, page_size,
-                            )
-                            .await;
-                    }
-                    let page = match batch_operation {
-                        Some(operation) => {
-                            self.inner
-                                .client
-                                .execute_batch_page(context, operation, None, page_size)
-                                .await?
-                        }
-                        None => {
-                            self.inner
-                                .client
-                                .execute_cypher_rows_page(context, &request.query, None, page_size)
-                                .await?
-                        }
-                    };
-                    let bookmark = self.bookmark_after(&request, action, None).await?;
-                    Ok(ClientQueryPage {
-                        query_id: request.query_id.clone(),
-                        page,
-                        read_epoch: request.read_epoch,
-                        bookmark,
-                    })
-                },
+                action,
+                body,
             )
             .await;
         self.record_result_metrics(
@@ -1539,7 +1974,97 @@ impl ClientQueryService {
         self.inner
             .metrics
             .record_execution(action, execution_started.elapsed());
-        result
+        let mut result = result;
+        if let (Some(profile), Ok(page)) = (&profile, &mut result) {
+            let mut root = self
+                .statement_plan(
+                    session,
+                    &request,
+                    &scalar_parameters,
+                    &columns,
+                    statement_reads,
+                )
+                .await;
+            profiled_plan(&mut root, profile);
+            page.plan = Some(root);
+        }
+        result.map(|mut page| {
+            if page.plan.is_none() {
+                page.plan = plan;
+            }
+            page
+        })
+    }
+
+    /// The plan `EXPLAIN` and `PROFILE` report: for a read, what the shard's
+    /// planner chose (`explain_cypher_rows`: each pattern's access path and
+    /// estimate, the clause's filter); otherwise, or where the client cannot
+    /// plan (a remote cell), the statement as one operator.
+    async fn statement_plan(
+        &self,
+        session: &ClientQuerySession,
+        request: &ClientQueryRequest,
+        scalar_parameters: &BTreeMap<String, VertexPropertyValue>,
+        columns: &[QueryColumn],
+        reads: bool,
+    ) -> ClientQueryPlan {
+        let identifiers = columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>();
+        let mut child = None;
+        if reads {
+            let context = query_context(
+                session,
+                request,
+                scalar_parameters.clone(),
+                QueryCancellationToken::new(),
+            );
+            if let Ok(plan) = self
+                .inner
+                .client
+                .explain_cypher_rows(context, &request.query)
+                .await
+            {
+                child = row_plan_operator(&plan);
+            }
+        }
+        let child = child.unwrap_or_else(|| ClientQueryPlan {
+            operator: if reads {
+                "Read@hydradb"
+            } else {
+                "Write@hydradb"
+            }
+            .to_string(),
+            arguments: BTreeMap::from([(
+                "Details".to_string(),
+                request
+                    .query
+                    .split_whitespace()
+                    .take(12)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )]),
+            ..ClientQueryPlan::default()
+        });
+        ClientQueryPlan {
+            operator: "ProduceResults@hydradb".to_string(),
+            arguments: BTreeMap::from(
+                [
+                    ("Details", identifiers.join(", ").as_str()),
+                    ("planner", "COST"),
+                    ("planner-impl", "HYDRADB"),
+                    ("runtime", "HYDRADB"),
+                    ("runtime-impl", "HYDRADB"),
+                    ("version", "CYPHER 5"),
+                ]
+                .map(|(key, value)| (key.to_string(), value.to_string())),
+            ),
+            estimated_rows: child.estimated_rows,
+            identifiers,
+            children: vec![child],
+            ..ClientQueryPlan::default()
+        }
     }
 
     pub(crate) async fn prepare_page_request(
@@ -1554,18 +2079,44 @@ impl ClientQueryService {
             .prepare_requests
             .fetch_add(1, Ordering::Relaxed);
         self.validate_request(&request, Some(page_size))?;
+        // `EXPLAIN` prepares the statement it names (parsed, checked, its
+        // columns known) and runs nothing; `PROFILE` runs it. Both answer
+        // with its plan (`statement_plan`).
+        let mode = match crate::query::opencypher::split_statement_mode(&request.query) {
+            Some((mode, statement)) => {
+                request.query = statement.to_string();
+                Some(mode)
+            }
+            None => None,
+        };
+        let explain_only = mode == Some(crate::query::opencypher::StatementMode::Explain);
         let runtime_limit_ms = self.normalize_runtime_limit(&mut request)?;
         tracing::Span::current().record("runtime_limit_ms", runtime_limit_ms);
         let action = self.authorize_query(session, &request)?;
         self.validate_bookmark(&request).await?;
 
-        let parsed_unwind = parse_opencypher_unwind_batch(&request.query)?;
-        let (batch_operation, scalar_parameters) = match parsed_unwind {
-            Some(parsed) => (
-                Some(resolve_unwind_batch(parsed, &request.parameters)?),
-                BTreeMap::new(),
-            ),
-            None => (None, scalar_query_parameters(&request.parameters)?),
+        // Inside an explicit transaction the batch path writes into it too:
+        // each batch transaction checks the pinned-id marker before any write
+        // (`ensure_integer_ids_pinned_txn`), so its fallback to the general
+        // pipeline never re-runs a statement that wrote. Off only when every
+        // fast path is (`fast_paths_enabled`).
+        let parsed_unwind = if !crate::core::state::fast_paths_enabled() {
+            None
+        } else {
+            parse_opencypher_unwind_batch(&request.query)?
+        };
+        // A batch past `max_parameters` rows runs in the general pipeline
+        // (one statement transaction, bounded by query memory), not refused:
+        // the fast path must never turn away what the general path answers.
+        let batch_operation = match parsed_unwind {
+            Some(parsed) => resolve_unwind_batch(parsed, &request.parameters)?
+                .filter(|operation| operation.len() <= self.inner.config.max_parameters),
+            None => None,
+        };
+        let scalar_parameters = if batch_operation.is_some() {
+            BTreeMap::new()
+        } else {
+            scalar_query_parameters(&request.parameters)?
         };
 
         let columns = if let Some(operation) = &batch_operation {
@@ -1573,31 +2124,107 @@ impl ClientQueryService {
         } else {
             match action {
                 QueryTransportAction::Read => {
-                    match parse_native_path_procedure_columns(&request.query)? {
+                    match parse_native_path_procedure_columns(&request.query)?.map_or_else(
+                        || parse_graph_algorithm_columns(&request.query),
+                        |c| Ok(Some(c)),
+                    )? {
                         Some(columns) => columns,
-                        None => {
-                            parse_opencypher_row_query_with_parameters(
-                                &request.query,
-                                &scalar_parameters,
-                            )?
-                            .columns
-                        }
+                        None => match parse_catalog_query(&request.query, &scalar_parameters)? {
+                            Some(catalog) => catalog.columns(),
+                            None => {
+                                // A catalog pipeline's columns are its later
+                                // clauses', whatever rows the call yields.
+                                let query = match crate::query::opencypher::parse_catalog_pipeline(
+                                    &request.query,
+                                )? {
+                                    Some(pipeline) => pipeline.query(&[])?,
+                                    None => request.query.clone(),
+                                };
+                                crate::query::opencypher::with_composite_parameters(
+                                    &composite_query_parameters(&request.parameters),
+                                    || {
+                                        parse_opencypher_row_query_with_parameters(
+                                            &query,
+                                            &scalar_parameters,
+                                        )
+                                    },
+                                )?
+                                .columns
+                            }
+                        },
                     }
                 }
+                QueryTransportAction::Write
+                    if crate::query::cypher_rewrite::parse_schema_ddl(&request.query).is_some() =>
+                {
+                    Vec::new()
+                }
                 QueryTransportAction::Write => {
-                    let mutation = parse_opencypher_mutation_query_with_parameters(
-                        &request.query,
-                        &scalar_parameters,
-                    )?
-                    .is_some();
-                    if !mutation {
+                    // A catalog call feeding writes: its later clauses' columns.
+                    let query =
+                        match crate::query::opencypher::parse_catalog_pipeline(&request.query)? {
+                            Some(pipeline) => pipeline.query(&[])?,
+                            None => request.query.clone(),
+                        };
+                    // A statement in write segments returns what its last
+                    // segment returns.
+                    let parse = |segment: &WriteSegment| {
+                        crate::query::opencypher::with_composite_parameters(
+                            &composite_query_parameters(&request.parameters),
+                            || parse_write_segment(segment, &scalar_parameters),
+                        )
+                    };
+                    let returning =
+                        match crate::query::opencypher::plan_write_segments(&query, parse)? {
+                            Some(mut segments) => segments.pop().unwrap_or_default(),
+                            None => WriteSegment {
+                                text: query.clone(),
+                                carried: BTreeMap::new(),
+                            },
+                        };
+                    // As the shard runs it: segments split after a MERGE only
+                    // when the statement as it is is refused.
+                    let mutation = match parse(&returning) {
+                        Err(refused @ GraphError::UnsupportedQuery { .. }) => {
+                            match crate::query::opencypher::split_write_segments_implicit(&query)? {
+                                Some(mut segments) => parse(&segments.pop().unwrap_or_default())?,
+                                None => match crate::query::opencypher::single_row_merge_statement(
+                                    &query,
+                                ) {
+                                    Some(text) => match parse(&WriteSegment {
+                                        text,
+                                        carried: BTreeMap::new(),
+                                    }) {
+                                        Ok(Some(mutation)) => Some(mutation),
+                                        _ => return Err(refused),
+                                    },
+                                    None => return Err(refused),
+                                },
+                            }
+                        }
+                        parsed => parsed?,
+                    };
+                    let Some(mutation) = mutation else {
                         return Err(GraphError::UnsupportedQuery {
                             dialect: "ClientProtocol",
                             feature: "write query is not executable by the mutation engine"
                                 .to_string(),
                         });
-                    }
-                    Vec::new()
+                    };
+                    // A write that goes on to RETURN (`… SET … RETURN n`,
+                    // `UNWIND … CREATE … RETURN`) streams the RETURN's columns.
+                    let pipeline_tail = match mutation.actions.as_slice() {
+                        [crate::query::opencypher::RowMutationAction::WritePipeline(pipeline)] => {
+                            pipeline.tail.as_ref()
+                        }
+                        _ => None,
+                    };
+                    mutation
+                        .tail
+                        .as_ref()
+                        .or(pipeline_tail)
+                        .map(|tail| tail.columns.clone())
+                        .unwrap_or_default()
                 }
                 QueryTransportAction::Cancel | QueryTransportAction::Admin => {
                     unreachable!("query access classification only returns read or write")
@@ -1613,19 +2240,20 @@ impl ClientQueryService {
                     .to_string(),
             });
         }
-        if let Some(operation) = &batch_operation {
-            enforce_limit(
-                "client_query_batch_items",
-                operation.len(),
-                self.inner.config.max_parameters,
-            )?;
-        }
+
         let prepared = PreparedClientQuery {
             request,
-            action,
+            // Nothing runs, so nothing writes.
+            action: if explain_only {
+                QueryTransportAction::Read
+            } else {
+                action
+            },
             columns,
             scalar_parameters,
             batch_operation,
+            mode,
+            statement_reads: action == QueryTransportAction::Read,
         };
         self.inner.metrics.prepare_duration_us.fetch_add(
             prepare_started
@@ -1664,6 +2292,8 @@ impl ClientQueryService {
             rows,
             read_epoch: _,
             storage_sequence: _,
+            contains_updates: _,
+            write_counters: _,
         } = result;
         let mut remaining = VecDeque::from(rows);
         let page_rows = take_cursor_rows(&mut remaining, page_size);
@@ -1673,6 +2303,7 @@ impl ClientQueryService {
                 page: QueryResultPage::new(columns, page_rows, None),
                 read_epoch,
                 bookmark,
+                plan: None,
             });
         }
 
@@ -1707,6 +2338,7 @@ impl ClientQueryService {
             page: QueryResultPage::new(columns, page_rows, Some(QueryCursorToken::new(cursor_id))),
             read_epoch,
             bookmark,
+            plan: None,
         })
     }
 
@@ -1733,7 +2365,9 @@ impl ClientQueryService {
         {
             return Err(GraphError::UnsupportedQuery {
                 dialect: "ClientProtocol",
-                feature: "result cursor does not belong to this query request".to_string(),
+                feature: "result cursor does not belong to this query request: a page after the \
+                          first must repeat the first page's query, parameters and query_id"
+                    .to_string(),
             });
         }
 
@@ -1763,6 +2397,7 @@ impl ClientQueryService {
             page: QueryResultPage::new(columns, page_rows, next_cursor),
             read_epoch,
             bookmark,
+            plan: None,
         })
     }
 
@@ -2030,6 +2665,7 @@ impl ClientQueryService {
         key: &ClientQueryKey,
         generation: u64,
         cancellation_token: &QueryCancellationToken,
+        action: QueryTransportAction,
         execute: F,
     ) -> Result<T>
     where
@@ -2060,7 +2696,20 @@ impl ClientQueryService {
                     .acquire_namespace_permits(&key.scope.namespace, cancellation_token)
                     .await?;
                 let query_permit = self.acquire_query_permit(cancellation_token).await?;
-                Ok((namespace_permits, query_permit))
+                // Reads only: a write spends its time waiting on a durable
+                // commit, not a worker, and its scope's writer already
+                // serialises it. Bounded by worker count, 16 writers over 4
+                // scopes lost 30% of their throughput to the wait.
+                let tenant_slot = match action {
+                    QueryTransportAction::Read => Some(
+                        self.inner
+                            .tenant_shares
+                            .acquire(&key.scope, cancellation_token)
+                            .await?,
+                    ),
+                    _ => None,
+                };
+                Ok((namespace_permits, (query_permit, tenant_slot)))
             }
             .instrument(admission.clone())
             .await;
@@ -2095,7 +2744,13 @@ impl ClientQueryService {
             cancelled
         };
         drop_guard.disarm();
-        if cancelled {
+        // A write that finished although cancelled was past its commit when
+        // the cancellation came: it happened, and its outcome is the answer.
+        // Reporting "cancelled" told clients a durable write had failed
+        // (during a storage outage, writes committed once storage returned
+        // and their clients were told they were terminated).
+        let completed_write = action == QueryTransportAction::Write && result.is_ok();
+        if cancelled && !completed_write {
             return Err(client_query_cancelled());
         }
         result
@@ -2107,12 +2762,13 @@ impl ClientQueryService {
         generation: u64,
         cancellation_token: &QueryCancellationToken,
         runtime_limit_ms: u64,
+        action: QueryTransportAction,
         execute: F,
     ) -> Result<T>
     where
         F: Future<Output = Result<T>>,
     {
-        let query = self.run_query(key, generation, cancellation_token, execute);
+        let query = self.run_query(key, generation, cancellation_token, action, execute);
         tokio::pin!(query);
         tokio::select! {
             result = &mut query => result,
@@ -2121,7 +2777,21 @@ impl ClientQueryService {
                 // started. Signal cooperative cancellation, then keep the query
                 // and namespace permits until the executor has actually stopped.
                 cancellation_token.cancel();
-                let _ = query.await;
+                // A write is waited out (`settle_cancelled_query`), and what
+                // it did is the answer: committed, it succeeded, if late;
+                // stopped by the cancellation before its commit, nothing was
+                // written and it timed out. The timeout alone was returned
+                // either way, so a write that had committed read as failed,
+                // and an application retrying it applied it twice.
+                if action == QueryTransportAction::Write {
+                    return match query.await {
+                        Err(GraphError::QueryTimeout { .. }) => {
+                            Err(client_query_runtime_exceeded(runtime_limit_ms))
+                        }
+                        outcome => outcome,
+                    };
+                }
+                settle_cancelled_query(query, action, CANCELLED_READ_GRACE).await;
                 Err(client_query_runtime_exceeded(runtime_limit_ms))
             }
         }
@@ -2131,13 +2801,37 @@ impl ClientQueryService {
         &self,
         cancellation_token: &QueryCancellationToken,
     ) -> Result<OwnedSemaphorePermit> {
+        let now_ms =
+            || u64::try_from(self.inner.gate_epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
         match Arc::clone(&self.inner.query_gate).try_acquire_owned() {
-            Ok(permit) => Ok(permit),
+            Ok(permit) => {
+                self.inner
+                    .gate_last_free_ms
+                    .store(now_ms(), Ordering::Relaxed);
+                Ok(permit)
+            }
             Err(_) => {
                 self.inner
                     .metrics
                     .backpressure_waits
                     .fetch_add(1, Ordering::Relaxed);
+                // CoDel as Facebook applies it to request queues (§11): a queue
+                // that has drained within the last interval is absorbing a
+                // burst, so a request may wait the whole interval; one that has
+                // not is a standing queue, where waiting only adds latency to a
+                // request that will time out anyway, so the budget drops to the
+                // target and the rest are refused with a retryable error.
+                // ponytail: FIFO, not adaptive LIFO — tokio's semaphore is fair;
+                // add LIFO if refused requests still see long queue waits.
+                let standing = now_ms()
+                    .saturating_sub(self.inner.gate_last_free_ms.load(Ordering::Relaxed))
+                    > QUERY_QUEUE_DELAY_INTERVAL.as_millis() as u64;
+                let budget = if standing {
+                    QUERY_QUEUE_DELAY_TARGET
+                } else {
+                    QUERY_QUEUE_DELAY_INTERVAL
+                };
+                let queued = Instant::now();
                 tokio::select! {
                     permit = Arc::clone(&self.inner.query_gate).acquire_owned() => {
                         permit.map_err(|err| GraphError::CorruptValue {
@@ -2145,6 +2839,11 @@ impl ClientQueryService {
                             reason: err.to_string(),
                         })
                     }
+                    _ = tokio::time::sleep(budget) => Err(GraphError::AdmissionRejected {
+                        operation: "query_queue_delay",
+                        actual: queued.elapsed().as_millis() as u64,
+                        limit: budget.as_millis() as u64,
+                    }),
                     _ = cancellation_token.cancelled() => Err(client_query_cancelled()),
                 }
             }
@@ -2376,6 +3075,7 @@ fn query_context(
     let mut context = QueryContext::new(&request.target.cell_id, mutation_idempotency_key)
         .in_scope(request.target.scope.clone())
         .with_parameters(parameters)
+        .with_composite_parameters(composite_query_parameters(&request.parameters))
         .with_cancellation_token(cancellation_token);
     if let Some(read_epoch) = request.read_epoch {
         context = context.at_epoch(read_epoch);
@@ -2404,26 +3104,157 @@ fn principal_scoped_mutation_idempotency_key(
     )
 }
 
+/// The scalar parameters; lists and maps travel separately
+/// (`composite_query_parameters`), lowered into list and map expressions.
 fn scalar_query_parameters(
     parameters: &BTreeMap<String, QueryParameterValue>,
 ) -> Result<BTreeMap<String, VertexPropertyValue>> {
+    Ok(parameters
+        .iter()
+        .filter_map(|(name, value)| match value {
+            QueryParameterValue::Scalar(value) => Some((name.clone(), value.clone())),
+            QueryParameterValue::Null
+            | QueryParameterValue::List(_)
+            | QueryParameterValue::Map(_) => None,
+        })
+        .collect())
+}
+
+fn composite_query_parameters(
+    parameters: &BTreeMap<String, QueryParameterValue>,
+) -> BTreeMap<String, QueryParameterValue> {
     parameters
         .iter()
-        .map(|(name, value)| match value {
-            QueryParameterValue::Scalar(value) => Ok((name.clone(), value.clone())),
-            QueryParameterValue::List(_) | QueryParameterValue::Map(_) => {
-                Err(GraphError::UnsupportedQuery {
-                    dialect: "ClientProtocol",
-                    feature: format!(
-                        "composite parameter ${name} is only supported as an UNWIND input"
-                    ),
-                })
-            }
-        })
+        .filter(|(_, value)| !matches!(value, QueryParameterValue::Scalar(_)))
+        .map(|(name, value)| (name.clone(), value.clone()))
         .collect()
 }
 
+/// The batch operation for an UNWIND of a list parameter, or `None` when a
+/// row holds a `null`: the general pipeline runs it then (a `null` property
+/// is left unset there, a `null` id matches nothing), where this path reads
+/// every field as a stored value.
+/// A batch refused because its cell's integer ids are not all pinned
+/// (`ensure_batch_integer_ids_pinned`).
+fn batch_ids_unpinned(err: &GraphError, cell_id: &str) -> bool {
+    matches!(err, GraphError::StatementReadConflict { key, .. }
+        if *key == crate::keys::shared_integer_ids(cell_id))
+}
+
 fn resolve_unwind_batch(
+    parsed: crate::query::opencypher::ParsedUnwindBatch,
+    parameters: &BTreeMap<String, QueryParameterValue>,
+) -> Result<Option<QueryBatchOperation>> {
+    fn has_null(value: &QueryParameterValue) -> bool {
+        match value {
+            QueryParameterValue::Null => true,
+            QueryParameterValue::Scalar(_) => false,
+            QueryParameterValue::List(items) => items.iter().any(has_null),
+            QueryParameterValue::Map(fields) => fields.values().any(has_null),
+        }
+    }
+    let rows = parameters
+        .get(&parsed.parameter)
+        .or_else(|| parameters.get(&format!("${}", parsed.parameter)));
+    if rows.is_some_and(has_null) {
+        return Ok(None);
+    }
+    if let Some(QueryParameterValue::List(rows)) = rows {
+        if unwind_rows_need_statement(&parsed.kind, rows) {
+            // The `__hydradb_*` update guards mean something only to a batch.
+            if unwind_batch_is_guarded(&parsed.kind) {
+                return Err(GraphError::UnsupportedQuery {
+                    dialect: "OpenCypher",
+                    feature: "a guarded UNWIND batch takes integer ids below 2^62 only".to_string(),
+                });
+            }
+            return Ok(None);
+        }
+    }
+    // Rows the batch cannot take as they are (a field missing, which Cypher
+    // reads as null, or not a scalar) run as the statement: resolving them
+    // writes nothing. A guarded batch keeps its refusal.
+    let guarded = unwind_batch_is_guarded(&parsed.kind);
+    match resolve_unwind_batch_rows(parsed, parameters) {
+        Err(GraphError::UnsupportedQuery { .. }) if !guarded => Ok(None),
+        resolved => resolved.map(Some),
+    }
+}
+
+/// Whether the batch would write or answer other than the statement does,
+/// which then runs as Cypher: a row's node `id` that is not an integer below
+/// 2^62 (the statement matches it as a property; a batch would take it as a
+/// vertex, numbered automatically from 2^62), or a `MERGE` key an earlier row
+/// repeats (the statement applies the rows in turn; a batch refuses).
+fn unwind_rows_need_statement(kind: &ParsedUnwindBatchKind, rows: &[QueryParameterValue]) -> bool {
+    let (ids, key): (&[&String], Option<&String>) = match kind {
+        ParsedUnwindBatchKind::OutNeighbors { source_field, .. } => (&[source_field], None),
+        ParsedUnwindBatchKind::CreateEdgesBetweenLabeledVertices {
+            source_field,
+            destination_field,
+            ..
+        }
+        | ParsedUnwindBatchKind::DeleteEdges {
+            source_field,
+            destination_field,
+            ..
+        }
+        | ParsedUnwindBatchKind::CreateRelationshipsBetweenLabeledVertices {
+            source_field,
+            destination_field,
+            ..
+        } => (&[source_field, destination_field], None),
+        ParsedUnwindBatchKind::MergeRelationshipsBetweenLabeledVertices {
+            source_field,
+            destination_field,
+            relationship_id_field,
+            ..
+        } => (
+            &[source_field, destination_field],
+            Some(relationship_id_field),
+        ),
+        ParsedUnwindBatchKind::DeleteVertices { vertex_field, .. } => (&[vertex_field], None),
+        ParsedUnwindBatchKind::UpsertVertices { vertex_field, .. } => {
+            (&[vertex_field], Some(vertex_field))
+        }
+        ParsedUnwindBatchKind::DeleteRelationshipsByProperty { .. } => (&[], None),
+    };
+    // A guarded batch keeps its own refusal of a key repeated differently.
+    let key = key.filter(|_| !unwind_batch_is_guarded(kind));
+    let mut keys = std::collections::BTreeSet::new();
+    rows.iter().any(|row| {
+        let QueryParameterValue::Map(row) = row else {
+            return false;
+        };
+        let pinned = |field: &String| match row.get(field) {
+            Some(QueryParameterValue::Scalar(VertexPropertyValue::Integer(id))) => {
+                *id < crate::query::opencypher::AUTO_VERTEX_ID_BASE
+            }
+            Some(QueryParameterValue::Scalar(VertexPropertyValue::SignedInteger(id))) => {
+                u64::try_from(*id)
+                    .is_ok_and(|id| id < crate::query::opencypher::AUTO_VERTEX_ID_BASE)
+            }
+            _ => false,
+        };
+        !ids.iter().all(|field| pinned(field))
+            || key.is_some_and(|field| !keys.insert(format!("{:?}", row.get(field))))
+    })
+}
+
+fn unwind_batch_is_guarded(kind: &ParsedUnwindBatchKind) -> bool {
+    matches!(
+        kind,
+        ParsedUnwindBatchKind::UpsertVertices {
+            update_if_newer_by: Some(_),
+            ..
+        } | ParsedUnwindBatchKind::MergeRelationshipsBetweenLabeledVertices {
+            update_if_newer_by: Some(_),
+            ..
+        }
+    )
+}
+
+fn resolve_unwind_batch_rows(
     parsed: crate::query::opencypher::ParsedUnwindBatch,
     parameters: &BTreeMap<String, QueryParameterValue>,
 ) -> Result<QueryBatchOperation> {
@@ -2455,14 +3286,6 @@ fn resolve_unwind_batch(
                 .collect::<Result<Vec<_>>>()?,
             source_column,
             destination_column,
-        }),
-        ParsedUnwindBatchKind::CreateEdges {
-            edge_type,
-            source_field,
-            destination_field,
-        } => Ok(QueryBatchOperation::CreateEdges {
-            edge_type,
-            edges: unwind_batch_edges(rows, &source_field, &destination_field)?,
         }),
         ParsedUnwindBatchKind::CreateEdgesBetweenLabeledVertices {
             edge_type,
@@ -2678,7 +3501,8 @@ fn unwind_row_vertex_id(
         QueryParameterValue::Scalar(VertexPropertyValue::SignedInteger(value)) if *value >= 0 => {
             Ok(*value as u64)
         }
-        QueryParameterValue::Scalar(_)
+        QueryParameterValue::Null
+        | QueryParameterValue::Scalar(_)
         | QueryParameterValue::List(_)
         | QueryParameterValue::Map(_) => Err(GraphError::UnsupportedQuery {
             dialect: "OpenCypher",
@@ -2700,12 +3524,12 @@ fn unwind_row_scalar(
     };
     match row.get(field) {
         Some(QueryParameterValue::Scalar(value)) => Ok(value.clone()),
-        Some(QueryParameterValue::List(_) | QueryParameterValue::Map(_)) => {
-            Err(GraphError::UnsupportedQuery {
-                dialect: "OpenCypher",
-                feature: format!("UNWIND row {index} field {field} must be scalar"),
-            })
-        }
+        Some(
+            QueryParameterValue::Null | QueryParameterValue::List(_) | QueryParameterValue::Map(_),
+        ) => Err(GraphError::UnsupportedQuery {
+            dialect: "OpenCypher",
+            feature: format!("UNWIND row {index} field {field} must be scalar"),
+        }),
         None => Err(GraphError::UnsupportedQuery {
             dialect: "OpenCypher",
             feature: format!("UNWIND row {index} is missing field {field}"),
@@ -2751,11 +3575,41 @@ fn authentication_error() -> GraphError {
     }
 }
 
+/// CoDel's target and interval (Nichols & Jacobson, 2012), at the values
+/// Facebook reports for request queues: 5 ms and 100 ms.
+const QUERY_QUEUE_DELAY_TARGET: Duration = Duration::from_millis(5);
+const QUERY_QUEUE_DELAY_INTERVAL: Duration = Duration::from_millis(100);
+
 fn client_query_cancelled() -> GraphError {
     GraphError::QueryTimeout {
         operation: "client_query_cancelled",
         elapsed_ms: 0,
         limit_ms: 0,
+    }
+}
+
+/// How long an overdue read may take to stop once cancelled before it is
+/// dropped. See `settle_cancelled_query`.
+const CANCELLED_READ_GRACE: Duration = Duration::from_secs(10);
+
+/// Waits for a query whose cancellation was just signalled. A write is waited
+/// out: dropping it mid-commit would leave its outcome unknown. A read gets
+/// `grace`, then is dropped. Cancellation is cooperative, and a read parked on
+/// storage never reaches a check: an object-store request the store retries
+/// without bound (a missing bucket answers 404 to every LIST, which SlateDB
+/// retries) or a partition would otherwise hold the client past its deadline
+/// forever. Dropping a read only drops its state. The cost: a read computing
+/// on a blocking thread that outlives the grace finishes there after its
+/// permits are returned.
+async fn settle_cancelled_query<F: Future>(
+    query: std::pin::Pin<&mut F>,
+    action: QueryTransportAction,
+    grace: Duration,
+) {
+    if action == QueryTransportAction::Write {
+        query.await;
+    } else {
+        let _ = tokio::time::timeout(grace, query).await;
     }
 }
 

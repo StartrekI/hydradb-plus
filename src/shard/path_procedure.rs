@@ -21,6 +21,11 @@ const NATIVE_PATH_PAGE_CURSOR_TTL: std::time::Duration = std::time::Duration::fr
 const NATIVE_PATH_HYDRATION_CONCURRENCY: usize = 16;
 const NATIVE_PATH_SELECTOR_HYDRATION_BATCH_SIZE: usize = 256;
 
+pub(super) type CompiledTopology = (
+    Arc<crate::sparse_kernel::CompiledGraphBlasMatrix>,
+    Option<GraphTopologyOverlay>,
+);
+
 enum PathTopologySource {
     Compiled {
         matrix: Arc<crate::sparse_kernel::CompiledGraphBlasMatrix>,
@@ -83,11 +88,28 @@ impl GraphShard {
         let cell_id = context.cell_id.clone();
         let parameters = context.parameters.clone();
         let result = self.execute_native_path_rows(context, procedure).await?;
+        self.page_native_rows(scope, cell_id, parameters, query, result, page_size)
+            .await
+    }
+
+    /// The first `page_size` rows of a procedure's whole result, the rest
+    /// kept behind a cursor that `continue_native_path_page` reads.
+    pub(crate) async fn page_native_rows(
+        &self,
+        scope: GraphScope,
+        cell_id: String,
+        parameters: BTreeMap<String, VertexPropertyValue>,
+        query: &str,
+        result: QueryResultSet,
+        page_size: usize,
+    ) -> Result<QueryResultPage> {
         let QueryResultSet {
             columns,
             rows,
             read_epoch: _,
             storage_sequence: _,
+            contains_updates: _,
+            write_counters: _,
         } = result;
         let mut rows = VecDeque::from(rows);
         let page_rows = take_native_path_page_rows(&mut rows, page_size);
@@ -142,7 +164,7 @@ impl GraphShard {
         ))
     }
 
-    async fn continue_native_path_page(
+    pub(crate) async fn continue_native_path_page(
         &self,
         context: &QueryContext,
         query: &str,
@@ -316,12 +338,14 @@ impl GraphShard {
             read_epoch,
             max_result_bytes: context.max_result_bytes,
         };
-        if let Some(cached) = self
-            .native_path_result_cache
-            .lock()
-            .await
-            .get(&result_cache_key)
-        {
+        if let Some(cached) = if GraphStore::reads_committed_only() {
+            self.native_path_result_cache
+                .lock()
+                .await
+                .get(&result_cache_key)
+        } else {
+            None
+        } {
             tracing::Span::current().record("hydradb.query.result_cache", "hit");
             let mut result = (*cached).clone();
             result.storage_sequence = context.validated_storage_sequence();
@@ -561,14 +585,20 @@ impl GraphShard {
                 rows.push(row);
             }
         }
-        let result = QueryResultSet::new(
-            procedure
-                .projections
-                .iter()
-                .map(|projection| projection.column())
-                .collect(),
-            rows,
-        )
+        let result = match &procedure.count_column {
+            Some(column) => QueryResultSet::new(
+                vec![QueryColumn::new(column.clone())],
+                vec![QueryRow::new(vec![QueryValue::Count(rows.len() as u64)])],
+            ),
+            None => QueryResultSet::new(
+                procedure
+                    .projections
+                    .iter()
+                    .map(|projection| projection.column())
+                    .collect(),
+                rows,
+            ),
+        }
         .with_read_epoch(read_epoch);
         let result = match context.validated_storage_sequence() {
             Some(sequence) => result.with_storage_sequence(sequence),
@@ -577,14 +607,16 @@ impl GraphShard {
         let resident_bytes = result_cache_key
             .estimated_resident_bytes()
             .saturating_add(native_path_result_resident_bytes(&result));
-        self.native_path_result_cache.lock().await.insert_sized(
-            result_cache_key,
-            Arc::new(result.clone()),
-            context.cell_id,
-            false,
-            resident_bytes,
-            &self.cache_metrics,
-        );
+        if self.db.cacheable_at(read_epoch) {
+            self.native_path_result_cache.lock().await.insert_sized(
+                result_cache_key,
+                Arc::new(result.clone()),
+                context.cell_id,
+                false,
+                resident_bytes,
+                &self.cache_metrics,
+            );
+        }
         Ok(result)
     }
 
@@ -705,6 +737,50 @@ impl GraphShard {
         Ok(())
     }
 
+    /// The published compiled matrix for `edge_type` plus the WAL-tail overlay
+    /// that brings it to `read_epoch`, or `None` when there is none to use.
+    pub(super) async fn compiled_topology(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+    ) -> Result<Option<CompiledTopology>> {
+        // A compiled topology is of committed edges; a statement transaction
+        // reads its own too.
+        if !GraphStore::reads_committed_only()
+            || crate::sparse_kernel::default_matrix_kernel(&self.cache_policy)
+                == SparseKernelBackend::Adjacency
+        {
+            return Ok(None);
+        }
+        let Some(artifact) = self
+            .traced_latest_matrix_artifact(cell_id, edge_type, read_epoch)
+            .await?
+        else {
+            // No published matrix: the topology compiled from storage, exact
+            // at this snapshot's generation, as the reachability kernels use.
+            // Without it this path walked storage even with one cached.
+            return Ok(self
+                .topology_on_read(cell_id, edge_type)
+                .await?
+                .map(|matrix| (matrix, None)));
+        };
+        Ok(self
+            .compiled_graphblas_query_snapshot(
+                cell_id,
+                edge_type,
+                artifact.base_epoch,
+                read_epoch,
+                budget,
+            )
+            .await?
+            .map(|(matrix, overlay, rebuilt)| {
+                self.record_graphblas_snapshot(rebuilt);
+                (matrix, overlay)
+            }))
+    }
+
     async fn native_path_topologies(
         &self,
         cell_id: &str,
@@ -715,32 +791,12 @@ impl GraphShard {
         let mut topologies = Vec::with_capacity(procedure.rel_types.len());
         for edge_type in &procedure.rel_types {
             budget.check("native_path_artifact_lookup")?;
-            let source = if crate::sparse_kernel::default_matrix_kernel(&self.cache_policy)
-                == SparseKernelBackend::Adjacency
-            {
-                PathTopologySource::Storage
-            } else if let Some(artifact) = self
-                .traced_latest_matrix_artifact(cell_id, edge_type, read_epoch)
+            let source = match self
+                .compiled_topology(cell_id, edge_type, read_epoch, budget)
                 .await?
             {
-                match self
-                    .compiled_graphblas_query_snapshot(
-                        cell_id,
-                        edge_type,
-                        artifact.base_epoch,
-                        read_epoch,
-                        budget,
-                    )
-                    .await?
-                {
-                    Some((matrix, overlay, rebuilt)) => {
-                        self.record_graphblas_snapshot(rebuilt);
-                        PathTopologySource::Compiled { matrix, overlay }
-                    }
-                    None => PathTopologySource::Storage,
-                }
-            } else {
-                PathTopologySource::Storage
+                Some((matrix, overlay)) => PathTopologySource::Compiled { matrix, overlay },
+                None => PathTopologySource::Storage,
             };
             topologies.push(TypedPathTopology {
                 edge_type: edge_type.clone(),
@@ -1575,6 +1631,7 @@ mod tests {
             path_count: 1,
             result_limit: None,
             projections: vec![NativePathProjection::Path],
+            count_column: None,
         }
     }
 

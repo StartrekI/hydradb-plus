@@ -16,6 +16,10 @@ pub struct ObjectStoreGraphScopeDirectory {
     root_namespace: NamespacePath,
     graph_id: GraphId,
     object_store: Arc<dyn ObjectStore>,
+    /// Scopes this process has seen registered. Markers are never deleted,
+    /// so once present a scope needs no further PUT: every routed write
+    /// used to pay one object-store round trip here.
+    registered: Arc<std::sync::Mutex<std::collections::HashSet<GraphScope>>>,
 }
 
 impl ObjectStoreGraphScopeDirectory {
@@ -30,6 +34,7 @@ impl ObjectStoreGraphScopeDirectory {
             root_namespace,
             graph_id,
             object_store,
+            registered: Arc::default(),
         }
     }
 
@@ -39,6 +44,9 @@ impl ObjectStoreGraphScopeDirectory {
 
     pub async fn register(&self, scope: &GraphScope) -> Result<()> {
         self.validate_scope(scope)?;
+        if self.is_registered(scope) {
+            return Ok(());
+        }
         let location = self.marker_path(scope);
         let payload = Bytes::from_static(SCOPE_MARKER_VERSION.as_bytes());
         match self
@@ -46,9 +54,22 @@ impl ObjectStoreGraphScopeDirectory {
             .put_opts(&location, payload.into(), PutMode::Create.into())
             .await
         {
-            Ok(_) | Err(slatedb::object_store::Error::AlreadyExists { .. }) => Ok(()),
+            Ok(_) | Err(slatedb::object_store::Error::AlreadyExists { .. }) => {
+                self.registered
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(scope.clone());
+                Ok(())
+            }
             Err(error) => Err(error.into()),
         }
+    }
+
+    fn is_registered(&self, scope: &GraphScope) -> bool {
+        self.registered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(scope)
     }
 
     pub async fn list(&self) -> Result<Vec<GraphScope>> {
@@ -148,6 +169,7 @@ fn path_from_base(base_path: &str, suffix: &str) -> Path {
 #[cfg(test)]
 mod tests {
     use slatedb::object_store::memory::InMemory;
+    use slatedb::object_store::ObjectStoreExt;
 
     use super::*;
 
@@ -158,6 +180,34 @@ mod tests {
                 .map(|segment| NamespaceId::new(*segment).unwrap()),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_registered_scope_is_not_written_again() {
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let directory = ObjectStoreGraphScopeDirectory::new(
+            "graph/data",
+            namespace(&["production"]),
+            GraphId::new("hydradb").unwrap(),
+            Arc::clone(&object_store),
+        );
+        let scope = GraphScope::new(
+            namespace(&["production", "tenant-a"]),
+            GraphId::new("hydradb").unwrap(),
+        );
+        directory.register(&scope).await.unwrap();
+        object_store
+            .delete(&directory.marker_path(&scope))
+            .await
+            .unwrap();
+        directory.clone().register(&scope).await.unwrap();
+        assert!(
+            object_store
+                .head(&directory.marker_path(&scope))
+                .await
+                .is_err(),
+            "the second register, through a clone, made a request"
+        );
     }
 
     #[tokio::test]

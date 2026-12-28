@@ -190,7 +190,7 @@ impl From<&str> for QueryTransportSecret {
 #[cfg(feature = "query-transport")]
 impl QueryTransportClientConfig {
     pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
-        self.bearer_token = QueryTransportSecret::try_new(token).ok();
+        self.bearer_token = Some(QueryTransportSecret::new(token));
         self
     }
 
@@ -272,6 +272,13 @@ impl QueryTransportClientConfig {
             return transport_config_error(
                 "client connection and control-connection limits must be greater than zero",
             );
+        }
+        if self
+            .bearer_token
+            .as_ref()
+            .is_some_and(|secret| !secret.is_valid())
+        {
+            return transport_config_error("bearer token cannot be empty");
         }
         #[cfg(feature = "query-transport-tls")]
         {
@@ -1640,6 +1647,14 @@ impl QueryServiceDiscovery for EtcdQueryServiceDiscovery {
 
 #[async_trait]
 pub trait QueryCellClient: Send + Sync {
+    /// Whether statements run in this process, on the caller's task: only
+    /// then can an explicit transaction keep one storage transaction open
+    /// across them (`core::state::ExplicitTransaction`). A client that sends
+    /// statements elsewhere commits each one where it runs.
+    fn executes_locally(&self) -> bool {
+        false
+    }
+
     async fn execute_cypher_rows(
         &self,
         context: QueryContext,
@@ -1653,6 +1668,19 @@ pub trait QueryCellClient: Send + Sync {
         cursor: Option<QueryCursorToken>,
         page_size: usize,
     ) -> Result<QueryResultPage>;
+
+    /// The plan the cell's planner chooses for a read (`EXPLAIN`); clients
+    /// that run statements elsewhere have none.
+    async fn explain_cypher_rows(
+        &self,
+        _context: QueryContext,
+        _query: &str,
+    ) -> Result<crate::RowQueryPlan> {
+        Err(GraphError::UnsupportedQuery {
+            dialect: "QueryCellClient",
+            feature: "plans are not available from this query client".to_string(),
+        })
+    }
 
     async fn execute_batch(
         &self,
@@ -1730,11 +1758,32 @@ fn paginate_query_batch_result(
     }
     let end = offset.saturating_add(page_size).min(result.rows.len());
     let next_cursor = (end < result.rows.len()).then(|| QueryCursorToken::new(end as u64));
-    Ok(QueryResultPage::new(
+    let page = QueryResultPage::new(
         result.columns,
         result.rows[offset..end].to_vec(),
         next_cursor,
-    ))
+    )
+    .with_write_counters(result.write_counters);
+    Ok(match result.contains_updates {
+        Some(contains_updates) => page.with_contains_updates(contains_updates),
+        None => page,
+    })
+}
+
+/// Whether a write changed anything. A `SET` that stores the value already
+/// there counts as no change (Neo4j would still count it as a property set).
+fn output_contains_updates(output: &crate::QueryOutput) -> bool {
+    match output {
+        crate::QueryOutput::Mutation(result) => {
+            result.created_edges > 0
+                || result.created_relationships > 0
+                || result.deleted_edges > 0
+                || result.updated_vertices > 0
+                || result.updated_relationships > 0
+        }
+        crate::QueryOutput::Write(commit) => !commit.already_existed,
+        _ => false,
+    }
 }
 
 #[cfg(feature = "query-transport")]
@@ -1791,7 +1840,7 @@ impl TcpQueryCellClient {
     }
 
     pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
-        self.config.bearer_token = QueryTransportSecret::try_new(token).ok();
+        self.config.bearer_token = Some(QueryTransportSecret::new(token));
         self
     }
 
@@ -3018,6 +3067,10 @@ fn merge_distributed_inner_join(
                     reason: "right row is missing join column".to_string(),
                 });
             };
+            // An inner join drops a null-keyed row: null = null is not true.
+            if matches!(key, QueryValue::Null) {
+                continue;
+            }
             right_by_key.entry(key).or_default().push(row);
         }
 
@@ -3045,6 +3098,9 @@ fn merge_distributed_inner_join(
                     reason: "left row is missing join column".to_string(),
                 });
             };
+            if matches!(key, QueryValue::Null) {
+                continue;
+            }
             left_by_key.entry(key).or_default().push(row);
         }
 
@@ -3085,55 +3141,9 @@ fn column_index(result: &QueryResultSet, column: &str) -> Result<usize> {
         })
 }
 
-#[async_trait]
-impl QueryCellClient for RoutedGraphCluster {
-    async fn execute_cypher_rows(
-        &self,
-        context: QueryContext,
-        query: &str,
-    ) -> Result<QueryResultSet> {
-        if routed_client_query_is_mutation(&context, query)? {
-            return match RoutedGraphCluster::execute_cypher(self, context, query).await? {
-                crate::QueryOutput::Mutation(_) | crate::QueryOutput::Write(_) => {
-                    Ok(QueryResultSet::new(Vec::new(), Vec::new()))
-                }
-                output => Err(GraphError::CorruptValue {
-                    key: "query/client/mutation_output".to_string(),
-                    reason: format!("mutation query returned non-mutation output {output:?}"),
-                }),
-            };
-        }
-        RoutedGraphCluster::execute_cypher_rows(self, context, query).await
-    }
-
-    async fn execute_cypher_rows_page(
-        &self,
-        context: QueryContext,
-        query: &str,
-        cursor: Option<QueryCursorToken>,
-        page_size: usize,
-    ) -> Result<QueryResultPage> {
-        if routed_client_query_is_mutation(&context, query)? {
-            if cursor.is_some() {
-                return Err(GraphError::UnsupportedQuery {
-                    dialect: "ClientProtocol",
-                    feature: "mutation queries cannot continue from a result cursor".to_string(),
-                });
-            }
-            return match RoutedGraphCluster::execute_cypher(self, context, query).await? {
-                crate::QueryOutput::Mutation(_) | crate::QueryOutput::Write(_) => {
-                    Ok(QueryResultPage::new(Vec::new(), Vec::new(), None))
-                }
-                output => Err(GraphError::CorruptValue {
-                    key: "query/client/mutation_page_output".to_string(),
-                    reason: format!("mutation query returned non-mutation output {output:?}"),
-                }),
-            };
-        }
-        RoutedGraphCluster::execute_cypher_rows_page(self, context, query, cursor, page_size).await
-    }
-
-    async fn execute_batch(
+impl RoutedGraphCluster {
+    /// `QueryCellClient::execute_batch`, which counts its writes.
+    async fn execute_batch_uncounted(
         &self,
         context: QueryContext,
         operation: crate::QueryBatchOperation,
@@ -3145,6 +3155,12 @@ impl QueryCellClient for RoutedGraphCluster {
             });
         }
         let shard = self.shard(&context.cell_id)?;
+        // A write checks the cell's ids inside its own transaction
+        // (`ensure_integer_ids_pinned_txn`); a read, against its snapshot below.
+        #[cfg(feature = "opencypher")]
+        let pinned = context.batch_ids_are_integer_ids();
+        #[cfg(not(feature = "opencypher"))]
+        let pinned = false;
         match operation {
             crate::QueryBatchOperation::OutNeighbors {
                 edge_type,
@@ -3160,10 +3176,29 @@ impl QueryCellClient for RoutedGraphCluster {
                             .await?
                     }
                 };
+                // After the snapshot: the mark is never removed, so a snapshot
+                // taken before the cell was seen unmarked has its ids pinned.
+                #[cfg(feature = "opencypher")]
+                ensure_batch_integer_ids_pinned(shard, &context).await?;
                 let read_epoch = snapshot.read_epoch();
                 let storage_sequence = snapshot
                     .storage_sequence()
                     .expect("all graph snapshots pin a SlateDB sequence");
+                // A pair's neighbour is listed once; the statement returns a
+                // row per relationship, so a type with parallel ones runs it.
+                #[cfg(feature = "opencypher")]
+                if context.batch_ids_are_integer_ids()
+                    && !crate::GraphStore::scope_snapshot(
+                        Arc::clone(&snapshot.storage_snapshot),
+                        shard.edge_type_is_simple(&context.cell_id, &edge_type, storage_sequence),
+                    )
+                    .await?
+                {
+                    return Err(GraphError::StatementReadConflict {
+                        key: crate::keys::shared_integer_ids(&context.cell_id),
+                        committed_seq: 0,
+                    });
+                }
                 let entries = crate::GraphStore::scope_snapshot(
                     Arc::clone(&snapshot.storage_snapshot),
                     shard.out_neighbors_batch_at_with_cancellation(
@@ -3175,6 +3210,22 @@ impl QueryCellClient for RoutedGraphCluster {
                     ),
                 )
                 .await?;
+                // A destination numbered from 2^62 has no integer `id` naming
+                // it, so its vertex is no answer for `b.id`: the statement runs.
+                #[cfg(feature = "opencypher")]
+                if context.batch_ids_are_integer_ids()
+                    && entries
+                        .iter()
+                        .flat_map(|entry| &entry.neighbors)
+                        .any(|destination| {
+                            *destination >= crate::query::opencypher::AUTO_VERTEX_ID_BASE
+                        })
+                {
+                    return Err(GraphError::StatementReadConflict {
+                        key: crate::keys::shared_integer_ids(&context.cell_id),
+                        committed_seq: 0,
+                    });
+                }
                 let row_count = entries
                     .iter()
                     .map(|entry| entry.neighbors.len())
@@ -3220,26 +3271,33 @@ impl QueryCellClient for RoutedGraphCluster {
                         .with_storage_sequence(storage_sequence),
                 )
             }
+            // `CREATE` makes a new relationship for every row, even one
+            // identical to a relationship that exists: Cypher's multigraph.
+            // These once wrote structural edges, which are a set, so a repeated
+            // or duplicated row silently created nothing.
             crate::QueryBatchOperation::CreateEdges { edge_type, edges } => {
                 self.ensure_local_writer(&context.cell_id).await?;
-                let mutations =
-                    edges
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, edge)| crate::EdgeMutation {
+                let imported = shard
+                    .create_relationships_batch(
+                        &context.cell_id,
+                        &edge_type,
+                        edges.into_iter().map(|edge| crate::RelationshipMutation {
                             cell_id: context.cell_id.clone(),
                             edge_type: edge_type.clone(),
                             src: edge.src,
                             dst: edge.dst,
-                            idempotency_key: format!(
-                                "{}.unwind-create.{index:020}",
-                                context.idempotency_key
-                            ),
-                        });
-                shard
-                    .write_edge_mutations_batch(&context.cell_id, mutations)
+                            relationship_id: 0,
+                            metadata: Default::default(),
+                        }),
+                        &format!("{}.unwind-create", context.idempotency_key),
+                    )
                     .await?;
-                Ok(QueryResultSet::new(Vec::new(), Vec::new()))
+                Ok(
+                    QueryResultSet::new(Vec::new(), Vec::new()).with_contains_updates(
+                        imported.relationships_inserted > 0
+                            || imported.structural_edges_inserted > 0,
+                    ),
+                )
             }
             crate::QueryBatchOperation::CreateEdgesBetweenLabeledVertices {
                 edge_type,
@@ -3248,58 +3306,63 @@ impl QueryCellClient for RoutedGraphCluster {
                 destination_label,
             } => {
                 self.ensure_local_writer(&context.cell_id).await?;
-                let mutations =
-                    edges
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, edge)| crate::EdgeMutation {
+                let imported = shard
+                    .create_relationships_batch_between_labeled_vertices(
+                        &context.cell_id,
+                        &edge_type,
+                        edges.into_iter().map(|edge| crate::RelationshipMutation {
                             cell_id: context.cell_id.clone(),
                             edge_type: edge_type.clone(),
                             src: edge.src,
                             dst: edge.dst,
-                            idempotency_key: format!(
-                                "{}.unwind-create-matched.{index:020}",
-                                context.idempotency_key
-                            ),
-                        });
-                shard
-                    .write_edge_mutations_batch_between_labeled_vertices(
-                        &context.cell_id,
-                        mutations,
+                            relationship_id: 0,
+                            metadata: Default::default(),
+                        }),
+                        &format!("{}.unwind-create-matched", context.idempotency_key),
                         &source_label,
                         &destination_label,
+                        pinned,
                     )
                     .await?;
-                Ok(QueryResultSet::new(Vec::new(), Vec::new()))
+                Ok(
+                    QueryResultSet::new(Vec::new(), Vec::new()).with_contains_updates(
+                        imported.relationships_inserted > 0
+                            || imported.structural_edges_inserted > 0,
+                    ),
+                )
             }
             crate::QueryBatchOperation::UpsertVertices { vertices } => {
                 self.ensure_local_writer(&context.cell_id).await?;
-                shard
-                    .merge_vertex_metadata_batch(
+                let changed = shard
+                    .merge_vertex_metadata_batch_conditional(
                         &context.cell_id,
                         vertices
                             .into_iter()
                             .map(|vertex| (vertex.vertex, vertex.metadata)),
                         None,
+                        &Default::default(),
+                        pinned,
                     )
                     .await?;
-                Ok(QueryResultSet::new(Vec::new(), Vec::new()))
+                Ok(QueryResultSet::new(Vec::new(), Vec::new()).with_contains_updates(changed > 0))
             }
             crate::QueryBatchOperation::GuardedUpsertVertices {
                 vertices,
                 merge_policy,
             } => {
                 self.ensure_local_writer(&context.cell_id).await?;
-                shard
-                    .merge_vertex_metadata_batch(
+                let changed = shard
+                    .merge_vertex_metadata_batch_conditional(
                         &context.cell_id,
                         vertices
                             .into_iter()
                             .map(|vertex| (vertex.vertex, vertex.metadata)),
                         Some(&merge_policy),
+                        &Default::default(),
+                        pinned,
                     )
                     .await?;
-                Ok(QueryResultSet::new(Vec::new(), Vec::new()))
+                Ok(QueryResultSet::new(Vec::new(), Vec::new()).with_contains_updates(changed > 0))
             }
             crate::QueryBatchOperation::CreateRelationshipsBetweenLabeledVertices {
                 edge_type,
@@ -3308,7 +3371,7 @@ impl QueryCellClient for RoutedGraphCluster {
                 destination_label,
             } => {
                 self.ensure_local_writer(&context.cell_id).await?;
-                shard
+                let imported = shard
                     .create_relationships_batch_between_labeled_vertices(
                         &context.cell_id,
                         &edge_type,
@@ -3325,9 +3388,15 @@ impl QueryCellClient for RoutedGraphCluster {
                         &format!("{}.unwind-relationship-create", context.idempotency_key),
                         &source_label,
                         &destination_label,
+                        pinned,
                     )
                     .await?;
-                Ok(QueryResultSet::new(Vec::new(), Vec::new()))
+                Ok(
+                    QueryResultSet::new(Vec::new(), Vec::new()).with_contains_updates(
+                        imported.relationships_inserted > 0
+                            || imported.structural_edges_inserted > 0,
+                    ),
+                )
             }
             crate::QueryBatchOperation::MergeRelationshipsBetweenLabeledVertices {
                 edge_type,
@@ -3336,7 +3405,7 @@ impl QueryCellClient for RoutedGraphCluster {
                 destination_label,
             } => {
                 self.ensure_local_writer(&context.cell_id).await?;
-                shard
+                let imported = shard
                     .merge_relationships_batch_between_labeled_vertices(
                         &context.cell_id,
                         &edge_type,
@@ -3358,9 +3427,18 @@ impl QueryCellClient for RoutedGraphCluster {
                         &format!("{}.unwind-relationship-merge", context.idempotency_key),
                         (&source_label, &destination_label),
                         None,
+                        pinned,
                     )
                     .await?;
-                Ok(QueryResultSet::new(Vec::new(), Vec::new()))
+                // A matched row's properties are rewritten, which the import
+                // does not count; Neo4j reports a property set for it too.
+                Ok(
+                    QueryResultSet::new(Vec::new(), Vec::new()).with_contains_updates(
+                        imported.relationships_inserted > 0
+                            || imported.structural_edges_inserted > 0
+                            || imported.relationships_already_existed > 0,
+                    ),
+                )
             }
             crate::QueryBatchOperation::GuardedMergeRelationshipsBetweenLabeledVertices {
                 edge_type,
@@ -3370,7 +3448,7 @@ impl QueryCellClient for RoutedGraphCluster {
                 merge_policy,
             } => {
                 self.ensure_local_writer(&context.cell_id).await?;
-                shard
+                let imported = shard
                     .merge_relationships_batch_between_labeled_vertices(
                         &context.cell_id,
                         &edge_type,
@@ -3392,9 +3470,18 @@ impl QueryCellClient for RoutedGraphCluster {
                         &format!("{}.unwind-relationship-merge", context.idempotency_key),
                         (&source_label, &destination_label),
                         Some(&merge_policy),
+                        pinned,
                     )
                     .await?;
-                Ok(QueryResultSet::new(Vec::new(), Vec::new()))
+                // A matched row's properties are rewritten, which the import
+                // does not count; Neo4j reports a property set for it too.
+                Ok(
+                    QueryResultSet::new(Vec::new(), Vec::new()).with_contains_updates(
+                        imported.relationships_inserted > 0
+                            || imported.structural_edges_inserted > 0
+                            || imported.relationships_already_existed > 0,
+                    ),
+                )
             }
             crate::QueryBatchOperation::DeleteEdges { edge_type, edges } => {
                 self.ensure_local_writer(&context.cell_id).await?;
@@ -3412,13 +3499,15 @@ impl QueryCellClient for RoutedGraphCluster {
                                 context.idempotency_key
                             ),
                         });
-                shard
-                    .delete_edge_mutations_batch(&context.cell_id, mutations)
+                let deleted = shard
+                    .delete_edge_mutations_batch_named(&context.cell_id, mutations, pinned)
                     .await?;
-                Ok(QueryResultSet::new(Vec::new(), Vec::new()))
+                Ok(QueryResultSet::new(Vec::new(), Vec::new())
+                    .with_contains_updates(deleted.deleted > 0))
             }
             crate::QueryBatchOperation::DeleteVertices { vertices, detach } => {
                 self.ensure_local_writer(&context.cell_id).await?;
+                let mut contains_updates = false;
                 for (index, vertex) in vertices.into_iter().enumerate() {
                     if context
                         .cancellation_token
@@ -3435,17 +3524,21 @@ impl QueryCellClient for RoutedGraphCluster {
                         "{}.unwind-delete-vertex.{index:020}.{vertex}",
                         context.idempotency_key
                     );
-                    if detach {
-                        shard
-                            .detach_delete_vertex(&context.cell_id, vertex, &idempotency_key)
-                            .await?;
-                    } else {
-                        shard
-                            .delete_vertex(&context.cell_id, vertex, &idempotency_key)
-                            .await?;
-                    }
+                    let deleted = shard
+                        .delete_vertex_named(
+                            &context.cell_id,
+                            vertex,
+                            &idempotency_key,
+                            detach,
+                            pinned,
+                        )
+                        .await?;
+                    contains_updates |= deleted.vertex_deleted
+                        || deleted.incident_edges_deleted > 0
+                        || deleted.relationships_deleted > 0;
                 }
-                Ok(QueryResultSet::new(Vec::new(), Vec::new()))
+                Ok(QueryResultSet::new(Vec::new(), Vec::new())
+                    .with_contains_updates(contains_updates))
             }
             crate::QueryBatchOperation::DeleteRelationshipsByProperty {
                 edge_type,
@@ -3453,14 +3546,122 @@ impl QueryCellClient for RoutedGraphCluster {
                 values,
             } => {
                 self.ensure_local_writer(&context.cell_id).await?;
-                shard
+                let (deleted, _) = shard
                     .delete_relationships_by_property_values_batch(
                         &context, &edge_type, &property, values,
                     )
                     .await?;
-                Ok(QueryResultSet::new(Vec::new(), Vec::new()))
+                Ok(QueryResultSet::new(Vec::new(), Vec::new()).with_contains_updates(deleted > 0))
             }
         }
+    }
+}
+
+#[async_trait]
+impl QueryCellClient for RoutedGraphCluster {
+    fn executes_locally(&self) -> bool {
+        true
+    }
+
+    async fn execute_cypher_rows(
+        &self,
+        context: QueryContext,
+        query: &str,
+    ) -> Result<QueryResultSet> {
+        if routed_client_query_is_mutation(&context, query)? {
+            let (output, counters) = crate::core::state::counting_writes(
+                RoutedGraphCluster::execute_cypher(self, context, query),
+            )
+            .await;
+            return match output? {
+                output @ (crate::QueryOutput::Mutation(_) | crate::QueryOutput::Write(_)) => {
+                    Ok(QueryResultSet::new(Vec::new(), Vec::new())
+                        .with_contains_updates(
+                            output_contains_updates(&output)
+                                || counters != crate::WriteCounters::default(),
+                        )
+                        .with_write_counters(counters))
+                }
+                // A write that returns rows (`CREATE … RETURN`).
+                crate::QueryOutput::Rows(rows) => Ok(rows.with_write_counters(counters)),
+                output => Err(GraphError::CorruptValue {
+                    key: "query/client/mutation_output".to_string(),
+                    reason: format!("mutation query returned non-mutation output {output:?}"),
+                }),
+            };
+        }
+        RoutedGraphCluster::execute_cypher_rows(self, context, query).await
+    }
+
+    async fn explain_cypher_rows(
+        &self,
+        context: QueryContext,
+        query: &str,
+    ) -> Result<crate::RowQueryPlan> {
+        RoutedGraphCluster::explain_cypher_rows(self, context, query).await
+    }
+
+    async fn execute_cypher_rows_page(
+        &self,
+        context: QueryContext,
+        query: &str,
+        cursor: Option<QueryCursorToken>,
+        page_size: usize,
+    ) -> Result<QueryResultPage> {
+        if routed_client_query_is_mutation(&context, query)? {
+            if cursor.is_some() {
+                return Err(GraphError::UnsupportedQuery {
+                    dialect: "ClientProtocol",
+                    feature: "mutation queries cannot continue from a result cursor".to_string(),
+                });
+            }
+            let (output, counters) = crate::core::state::counting_writes(
+                RoutedGraphCluster::execute_cypher(self, context, query),
+            )
+            .await;
+            return match output? {
+                output @ (crate::QueryOutput::Mutation(_) | crate::QueryOutput::Write(_)) => {
+                    Ok(QueryResultPage::new(Vec::new(), Vec::new(), None)
+                        .with_contains_updates(
+                            output_contains_updates(&output)
+                                || counters != crate::WriteCounters::default(),
+                        )
+                        .with_write_counters(counters))
+                }
+                crate::QueryOutput::Rows(rows) => {
+                    let contains_updates = rows.contains_updates;
+                    let page = QueryResultPage::new(rows.columns, rows.rows, None)
+                        .with_write_counters(counters);
+                    Ok(match contains_updates {
+                        Some(contains_updates) => page.with_contains_updates(contains_updates),
+                        None => page,
+                    })
+                }
+                output => Err(GraphError::CorruptValue {
+                    key: "query/client/mutation_page_output".to_string(),
+                    reason: format!("mutation query returned non-mutation output {output:?}"),
+                }),
+            };
+        }
+        RoutedGraphCluster::execute_cypher_rows_page(self, context, query, cursor, page_size).await
+    }
+
+    async fn execute_batch(
+        &self,
+        context: QueryContext,
+        operation: crate::QueryBatchOperation,
+    ) -> Result<QueryResultSet> {
+        let (result, counters) =
+            crate::core::state::counting_writes(self.execute_batch_uncounted(context, operation))
+                .await;
+        result.map(|result| {
+            let changed = counters != crate::WriteCounters::default();
+            match result.contains_updates {
+                Some(contains_updates) => result.with_contains_updates(contains_updates || changed),
+                None => result,
+            }
+            .with_write_counters(counters)
+        })
     }
 
     async fn current_storage_sequence(
@@ -3522,6 +3723,10 @@ impl QueryCellClient for RoutedGraphCluster {
 #[cfg(feature = "query-transport")]
 #[async_trait]
 impl QueryCellClient for crate::ScopedRoutedGraphCluster {
+    fn executes_locally(&self) -> bool {
+        true
+    }
+
     async fn execute_cypher_rows(
         &self,
         context: QueryContext,
@@ -3534,6 +3739,15 @@ impl QueryCellClient for crate::ScopedRoutedGraphCluster {
             self.cluster_for_scope(&context.scope).await?
         };
         QueryCellClient::execute_cypher_rows(cluster.as_ref(), context, query).await
+    }
+
+    async fn explain_cypher_rows(
+        &self,
+        context: QueryContext,
+        query: &str,
+    ) -> Result<crate::RowQueryPlan> {
+        let cluster = self.cluster_for_scope(&context.scope).await?;
+        QueryCellClient::explain_cypher_rows(cluster.as_ref(), context, query).await
     }
 
     async fn execute_cypher_rows_page(
@@ -4917,6 +5131,24 @@ fn transport_protocol_error(key: &str, reason: &str) -> GraphError {
     }
 }
 
+/// Refuses a batch whose vertex ids are Cypher integer `id`s
+/// (`QueryContext::batch_ids_are_integer_ids`) once the cell holds a node whose
+/// `id` is stored apart from its vertex, as the general pipeline's pinned
+/// lowering is refused (`ensure_integer_ids_still_pinned`).
+#[cfg(feature = "opencypher")]
+async fn ensure_batch_integer_ids_pinned(
+    shard: &crate::GraphShard,
+    context: &QueryContext,
+) -> Result<()> {
+    if context.batch_ids_are_integer_ids() && shard.integer_ids_shared(&context.cell_id).await? {
+        return Err(GraphError::StatementReadConflict {
+            key: crate::keys::shared_integer_ids(&context.cell_id),
+            committed_seq: 0,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(feature = "query-transport")]
 fn transport_remote_error(key: &str, message: String) -> GraphError {
     GraphError::UnsupportedQuery {
@@ -4953,5 +5185,73 @@ mod scope_grant_tests {
             &GraphScope::new(tenant, GraphId::new("other").unwrap()),
             QueryTransportAction::Read,
         ));
+    }
+}
+
+#[cfg(test)]
+mod distributed_inner_join_tests {
+    use super::*;
+
+    fn leg(columns: &[&str], rows: Vec<Vec<QueryValue>>) -> QueryResultSet {
+        QueryResultSet::new(
+            columns
+                .iter()
+                .map(|name| crate::QueryColumn::new(*name))
+                .collect(),
+            rows.into_iter().map(QueryRow::new).collect(),
+        )
+    }
+
+    /// null = null is not true, so a null key joins nothing, on either of
+    /// the two hashing branches (which leg is smaller picks the branch).
+    #[test]
+    fn null_keys_never_join() {
+        let small = leg(
+            &["k"],
+            vec![vec![QueryValue::Null], vec![QueryValue::VertexId(1)]],
+        );
+        let big = leg(
+            &["k"],
+            vec![
+                vec![QueryValue::Null],
+                vec![QueryValue::VertexId(1)],
+                vec![QueryValue::VertexId(2)],
+            ],
+        );
+        for (left, right) in [(big.clone(), small.clone()), (small, big)] {
+            let legs = BTreeMap::from([("a".to_string(), left), ("b".to_string(), right)]);
+            let joined = merge_distributed_inner_join(
+                &legs,
+                &DistributedQueryJoin::inner("a", "k", "b", "k"),
+            )
+            .unwrap();
+            assert_eq!(joined.rows.len(), 1, "{:?}", joined.rows);
+            assert_eq!(
+                joined.rows[0].values,
+                vec![QueryValue::VertexId(1), QueryValue::VertexId(1)]
+            );
+        }
+    }
+}
+
+#[cfg(all(test, feature = "query-transport"))]
+mod bearer_token_tests {
+    use super::*;
+
+    /// An empty token is a configuration mistake, not a request to connect
+    /// anonymously: it used to be dropped silently.
+    #[test]
+    fn an_empty_bearer_token_is_refused_not_dropped() {
+        for token in ["", "   "] {
+            let config = QueryTransportClientConfig::default()
+                .with_bearer_token(token)
+                .insecure_allow_plaintext();
+            assert!(config.validate().is_err(), "{token:?} was accepted");
+        }
+        assert!(QueryTransportClientConfig::default()
+            .with_bearer_token("a-real-token")
+            .insecure_allow_plaintext()
+            .validate()
+            .is_ok());
     }
 }

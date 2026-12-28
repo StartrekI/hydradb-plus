@@ -389,15 +389,37 @@ async fn transport_tokens_are_confined_to_granted_namespace_and_graph_scopes() {
             .unwrap_err();
         assert!(denied.to_string().contains("not authorized to write"));
     }
+    // A literal-list UNWIND that only reads is a read.
+    tenant_client
+        .execute_cypher_rows(
+            QueryContext::new("cell-a", "unwind-read").in_scope(search.clone()),
+            "UNWIND [1] AS value RETURN value",
+        )
+        .await
+        .unwrap();
+    // A final FOREACH runs as UNWIND + its body, so it is a write.
+    let foreach = tenant_client
+        .execute_cypher_rows(
+            QueryContext::new("cell-a", "foreach-write").in_scope(search.clone()),
+            "FOREACH (x IN [1] | CREATE ({id: 1}))",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        foreach.to_string().contains("not authorized to write"),
+        "{foreach}"
+    );
+    // A clause the classifier cannot place (FOREACH before another clause is not
+    // rewritten) is refused, never guessed.
     let unclassified = tenant_client
         .execute_cypher_rows(
             QueryContext::new("cell-a", "unsupported-clause").in_scope(search.clone()),
-            "UNWIND [1] AS value RETURN value",
+            "FOREACH (x IN [1] | CREATE ({id: 1})) RETURN 1",
         )
         .await
         .unwrap_err();
     let unclassified = unclassified.to_string();
-    assert!(unclassified.contains("UNWIND"), "{unclassified}");
+    assert!(unclassified.contains("unsupported"), "{unclassified}");
 
     let writer_client = TcpQueryCellClient::new(server.local_addr())
         .with_bearer_token("writer-token")
@@ -443,7 +465,7 @@ async fn transport_tokens_are_confined_to_granted_namespace_and_graph_scopes() {
 
     let metrics = server.metrics();
     assert_eq!(metrics.auth_failures, 0);
-    assert_eq!(metrics.namespace_access_denials, 7);
+    assert_eq!(metrics.namespace_access_denials, 8);
     server.stop().await.unwrap();
 }
 

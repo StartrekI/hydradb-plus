@@ -5,6 +5,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use hydradb_placement::cell_writer;
 use slatedb::bytes::Bytes;
 use slatedb::config::{ReadOptions, ScanOptions};
 use slatedb::object_store::{memory::InMemory, path::Path, ObjectStore};
@@ -16,7 +17,6 @@ use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard, RwLock as AsyncRwLock, Semap
 #[cfg(feature = "opencypher")]
 use tokio::task::JoinHandle;
 use tracing::Instrument as _;
-use hydradb_placement::cell_writer;
 
 #[cfg(feature = "opencypher")]
 use crate::query::opencypher::ParsedRowQuery;
@@ -29,6 +29,356 @@ use crate::{
 
 tokio::task_local! {
     static ACTIVE_STORAGE_SNAPSHOT: Arc<GraphStorageSnapshot>;
+}
+#[cfg(feature = "opencypher")]
+tokio::task_local! {
+    /// One read query's decoded vertex metadata, for the snapshot it pinned.
+    static QUERY_VERTEX_METADATA: QueryVertexMetadata;
+}
+
+/// Vertex metadata a read query has decoded, shared by all its chunks:
+/// streaming 4,096 seeds at a time had each chunk re-read and re-decode the
+/// destinations the previous chunks had already read (~5 reads per vertex,
+/// 55–65% of an aggregate over every edge of a label). Valid for exactly one
+/// snapshot, and bounded so a query over a huge label stops adding entries
+/// rather than holding all of them.
+#[cfg(feature = "opencypher")]
+pub(crate) struct QueryVertexMetadata {
+    snapshot: Arc<GraphStorageSnapshot>,
+    entries: std::cell::RefCell<std::collections::HashMap<VertexId, Arc<crate::VertexMetadata>>>,
+    /// Out-neighbour lists by type, for the same reason: a cycle
+    /// (`(a)->(b)->(a)`) streamed in chunks re-read each `b`'s list once per
+    /// chunk reaching it.
+    out_neighbors: std::cell::RefCell<QueryAdjacency>,
+    /// Each label's vertex ids, ascending, read once from the label index
+    /// for a node checked only for that label (a semi-join); `None` once the
+    /// query's memory limit refused it.
+    label_members: std::cell::RefCell<std::collections::HashMap<String, Option<Arc<[VertexId]>>>>,
+    /// Vertices a read found a record for. Not `entries`: those hold an
+    /// empty record for an id with none (`vertex_metadata_for`), so they say
+    /// nothing of whether a vertex exists.
+    present: std::cell::RefCell<std::collections::HashSet<VertexId>>,
+    /// Set for a write statement's MATCH (`scope_write_match`): its snapshot
+    /// is the statement's transaction, which nothing writes to while the
+    /// MATCH runs, so the vertices it decodes stay what that snapshot reads.
+    /// Only `entries` honours it.
+    entries_over_pending_writes: bool,
+}
+
+/// What one sequence memo (`label_scan_memo`, `degree_scan_memo`,
+/// `edge_index_memo`, `seek_memo`) may hold: they were bounded only to 32
+/// entries, each a whole label's or type's ids, so a large graph could hold
+/// gigabytes no budget counted.
+// ponytail: a fixed budget per memo, a quarter of it per entry (a label of
+// 4M vertices); a share of the configured cache if memos must grow with it.
+#[cfg(feature = "opencypher")]
+pub(crate) const MEMO_BYTES: usize = 128 << 20;
+#[cfg(feature = "opencypher")]
+pub(crate) const MEMO_ENTRIES: usize = 32;
+
+/// Holds `value` for `key` at `sequence` in a sequence memo: entries of an
+/// older sequence go first (a memo answers only its current one), a value
+/// larger than a quarter of `MEMO_BYTES` is not held, and the oldest keys
+/// make room past the byte or entry budget.
+#[cfg(feature = "opencypher")]
+pub(crate) fn memo_insert<K: Ord, T>(
+    memo: &mut std::collections::BTreeMap<K, (crate::StorageSequence, Arc<Vec<T>>)>,
+    key: K,
+    sequence: crate::StorageSequence,
+    value: Arc<Vec<T>>,
+) {
+    let bytes = |values: &Vec<T>| values.len().saturating_mul(std::mem::size_of::<T>());
+    memo.retain(|_, (at, _)| *at == sequence);
+    memo.remove(&key);
+    let size = bytes(&value);
+    if size > MEMO_BYTES / 4 {
+        return;
+    }
+    let mut held = memo
+        .values()
+        .map(|(_, values)| bytes(values))
+        .sum::<usize>();
+    while held.saturating_add(size) > MEMO_BYTES || memo.len() >= MEMO_ENTRIES {
+        let Some((_, (_, evicted))) = memo.pop_first() else {
+            break;
+        };
+        held = held.saturating_sub(bytes(&evicted));
+    }
+    memo.insert(key, (sequence, value));
+}
+
+#[cfg(all(test, feature = "opencypher"))]
+#[test]
+fn sequence_memos_keep_to_their_budget() {
+    let mut memo = std::collections::BTreeMap::<u32, (u64, Arc<Vec<u64>>)>::new();
+    memo_insert(&mut memo, 1, 5, Arc::new(vec![0; 10]));
+    memo_insert(&mut memo, 2, 6, Arc::new(vec![0; 10]));
+    // The entry of sequence 5 can never be read at 6.
+    assert_eq!(memo.keys().copied().collect::<Vec<_>>(), [2]);
+    // Too large to hold: not held, and it replaces nothing.
+    memo_insert(&mut memo, 3, 6, Arc::new(vec![0; MEMO_BYTES / 8 / 4 + 1]));
+    assert!(!memo.contains_key(&3));
+    for key in 10..(10 + MEMO_ENTRIES as u32 + 5) {
+        memo_insert(&mut memo, key, 6, Arc::new(vec![0; 1]));
+    }
+    assert!(memo.len() <= MEMO_ENTRIES);
+    // Three quarter-budget entries and a fourth: the byte budget holds.
+    for key in 100..104 {
+        memo_insert(&mut memo, key, 6, Arc::new(vec![0; MEMO_BYTES / 8 / 4]));
+    }
+    let held: usize = memo.values().map(|(_, values)| values.len() * 8).sum();
+    assert!(held <= MEMO_BYTES, "{held}");
+}
+
+/// See `GraphShard::label_scan_memo`: (cell, label) to the members read at
+/// a sequence.
+#[cfg(feature = "opencypher")]
+pub(crate) type LabelScanMemo =
+    std::collections::BTreeMap<(String, String), (crate::StorageSequence, Arc<Vec<VertexId>>)>;
+
+/// See `GraphShard::degree_scan_memo`: (cell, type, outgoing) to the
+/// degree counters read at a sequence.
+#[cfg(feature = "opencypher")]
+pub(crate) type DegreeScanMemo = std::collections::BTreeMap<
+    (String, String, bool),
+    (crate::StorageSequence, Arc<Vec<(VertexId, u64)>>),
+>;
+
+/// See `GraphShard::edge_index_memo`.
+#[cfg(feature = "opencypher")]
+pub(crate) type EdgeIndexMemo = std::collections::BTreeMap<
+    (String, String, String, String),
+    (crate::StorageSequence, Arc<Vec<(VertexId, VertexId)>>),
+>;
+
+/// See `GraphShard::vertex_record_memo`. Only filled from snapshots without
+/// pending writes, whose reads are exactly their sequence's state.
+#[cfg(feature = "opencypher")]
+#[derive(Default)]
+pub(crate) struct VertexRecordMemo {
+    pub(crate) cell: String,
+    pub(crate) sequence: crate::StorageSequence,
+    /// The newest (cell, sequence) a read stored at without filling:
+    /// records are kept only from the second read of a sequence on, so a
+    /// workload alternating writes and reads never pays to fill entries no
+    /// read will hit.
+    pub(crate) seen: Option<(String, crate::StorageSequence, usize)>,
+    #[allow(clippy::type_complexity)]
+    pub(crate) entries: std::collections::HashMap<
+        VertexId,
+        (
+            Arc<crate::VertexMetadata>,
+            Option<Arc<std::collections::BTreeSet<String>>>,
+        ),
+    >,
+}
+
+#[cfg(feature = "opencypher")]
+impl VertexRecordMemo {
+    /// ponytail: the per-query cache's cap (~50 MB of small property maps);
+    /// a byte budget if vertices carry large properties.
+    pub(crate) const MAX_ENTRIES: usize = 1 << 17;
+
+    /// Whether it holds `cell` at `sequence`.
+    pub(crate) fn holds(&self, cell: &str, sequence: crate::StorageSequence) -> bool {
+        self.sequence == sequence && self.cell == cell
+    }
+
+    /// Called for a read at a sequence it does not hold: whether to start
+    /// holding it now. The first read of a sequence only marks it seen; the
+    /// second replaces the held entries (dropped off the query's thread
+    /// when a runtime is there). Never an older sequence of the held cell.
+    pub(crate) fn admit(&mut self, cell: &str, sequence: crate::StorageSequence) -> bool {
+        if self.cell == cell && sequence < self.sequence {
+            return false;
+        }
+        // A query is the per-query cache it reads through: its chunks are one
+        // read, not several.
+        let query = QUERY_VERTEX_METADATA
+            .try_with(|cache| std::ptr::from_ref(cache) as usize)
+            .unwrap_or(0);
+        match &self.seen {
+            Some((seen_cell, seen_at, seen_query)) if seen_cell == cell && *seen_at == sequence => {
+                if *seen_query == query && query != 0 {
+                    return false;
+                }
+            }
+            _ => {
+                self.seen = Some((cell.to_string(), sequence, query));
+                return false;
+            }
+        }
+        let old = std::mem::take(&mut self.entries);
+        if !old.is_empty() {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn_blocking(move || drop(old));
+            }
+        }
+        self.cell = cell.to_string();
+        self.sequence = sequence;
+        true
+    }
+}
+
+#[cfg(feature = "opencypher")]
+#[derive(Default)]
+pub(crate) struct QueryAdjacency {
+    by_type:
+        std::collections::HashMap<String, std::collections::HashMap<VertexId, Arc<[VertexId]>>>,
+    ids: usize,
+}
+
+#[cfg(feature = "opencypher")]
+impl QueryAdjacency {
+    /// ponytail: a fixed budget of cached neighbour ids (~16 MB), out- and
+    /// in-lists together — a whole SCALE-16 Kronecker graph's both directions.
+    const MAX_IDS: usize = 1 << 21;
+
+    pub(crate) fn get(&self, edge_type: &str, src: VertexId) -> Option<&Arc<[VertexId]>> {
+        self.by_type.get(edge_type)?.get(&src)
+    }
+
+    pub(crate) fn insert(&mut self, edge_type: &str, src: VertexId, neighbors: Arc<[VertexId]>) {
+        if self.ids + neighbors.len() > Self::MAX_IDS {
+            return;
+        }
+        self.ids += neighbors.len();
+        if !self.by_type.contains_key(edge_type) {
+            self.by_type
+                .insert(edge_type.to_string(), Default::default());
+        }
+        if let Some(lists) = self.by_type.get_mut(edge_type) {
+            lists.insert(src, neighbors);
+        }
+    }
+}
+
+#[cfg(feature = "opencypher")]
+impl QueryVertexMetadata {
+    /// ponytail: a fixed entry cap (~50 MB of small property maps); a byte
+    /// budget if vertices carry large properties.
+    const MAX_ENTRIES: usize = 1 << 17;
+
+    /// Runs `f` with the current query's cache when it was made for
+    /// `snapshot`; `None` outside a read query or for another snapshot.
+    pub(crate) fn with<R>(
+        snapshot: &GraphStorageSnapshot,
+        f: impl FnOnce(&mut std::collections::HashMap<VertexId, Arc<crate::VertexMetadata>>) -> R,
+    ) -> Option<R> {
+        QUERY_VERTEX_METADATA
+            .try_with(|cache| {
+                (std::ptr::eq(Arc::as_ptr(&cache.snapshot), snapshot)
+                    && (!snapshot.has_pending_writes() || cache.entries_over_pending_writes))
+                    .then(|| f(&mut cache.entries.borrow_mut()))
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// `with` for the snapshot the task reads through (`read_remote`): a
+    /// point read and a re-read of the same vertex share one decode.
+    pub(crate) fn with_active<R>(
+        f: impl FnOnce(&mut std::collections::HashMap<VertexId, Arc<crate::VertexMetadata>>) -> R,
+    ) -> Option<R> {
+        let snapshot = ACTIVE_STORAGE_SNAPSHOT.try_with(Arc::clone).ok()?;
+        Self::with(&snapshot, f)
+    }
+
+    /// Whether the task runs a write statement's MATCH (`scope_write_match`)
+    /// over the snapshot it reads through. Only there do the existence check
+    /// and the metadata read share records: a read query already has
+    /// `vertex_metadata_for`, and the extra decode and clone cost it 3–6% (a
+    /// third of the concurrent one-hop pages).
+    ///
+    /// No `Arc` clone: concurrent queries share a snapshot, and cloning it on
+    /// every vertex read bounced its count between cores (concurrent one-hop
+    /// pages 0.78x). A read query stops at the flag.
+    pub(crate) fn in_write_match() -> bool {
+        QUERY_VERTEX_METADATA
+            .try_with(|cache| {
+                cache.entries_over_pending_writes
+                    && ACTIVE_STORAGE_SNAPSHOT
+                        .try_with(|snapshot| {
+                            std::ptr::eq(Arc::as_ptr(&cache.snapshot), Arc::as_ptr(snapshot))
+                        })
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false)
+    }
+
+    /// A vertex whose record a read of the active snapshot found: kept with
+    /// its metadata, and known to exist.
+    pub(crate) fn remember_present(vertex_id: VertexId, metadata: &crate::VertexMetadata) {
+        let Ok(snapshot) = ACTIVE_STORAGE_SNAPSHOT.try_with(Arc::clone) else {
+            return;
+        };
+        let _ = QUERY_VERTEX_METADATA.try_with(|cache| {
+            if std::ptr::eq(Arc::as_ptr(&cache.snapshot), Arc::as_ptr(&snapshot))
+                && (!snapshot.has_pending_writes() || cache.entries_over_pending_writes)
+            {
+                let mut entries = cache.entries.borrow_mut();
+                if Self::has_room(&entries) {
+                    entries.insert(vertex_id, Arc::new(metadata.clone()));
+                    cache.present.borrow_mut().insert(vertex_id);
+                }
+            }
+        });
+    }
+
+    /// Whether a read of the active snapshot found `vertex_id`'s record;
+    /// `false` when unknown.
+    pub(crate) fn known_present(vertex_id: VertexId) -> bool {
+        let Ok(snapshot) = ACTIVE_STORAGE_SNAPSHOT.try_with(Arc::clone) else {
+            return false;
+        };
+        QUERY_VERTEX_METADATA
+            .try_with(|cache| {
+                std::ptr::eq(Arc::as_ptr(&cache.snapshot), Arc::as_ptr(&snapshot))
+                    && (!snapshot.has_pending_writes() || cache.entries_over_pending_writes)
+                    && cache.present.borrow().contains(&vertex_id)
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn has_room(
+        entries: &std::collections::HashMap<VertexId, Arc<crate::VertexMetadata>>,
+    ) -> bool {
+        entries.len() < Self::MAX_ENTRIES
+    }
+
+    /// `with` for the label member sets.
+    pub(crate) fn with_label_members<R>(
+        snapshot: &GraphStorageSnapshot,
+        f: impl FnOnce(&mut std::collections::HashMap<String, Option<Arc<[VertexId]>>>) -> R,
+    ) -> Option<R> {
+        if snapshot.has_pending_writes() {
+            return None;
+        }
+        QUERY_VERTEX_METADATA
+            .try_with(|cache| {
+                std::ptr::eq(Arc::as_ptr(&cache.snapshot), snapshot)
+                    .then(|| f(&mut cache.label_members.borrow_mut()))
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// `with` for the out-neighbour lists.
+    pub(crate) fn with_out_neighbors<R>(
+        snapshot: &GraphStorageSnapshot,
+        f: impl FnOnce(&mut QueryAdjacency) -> R,
+    ) -> Option<R> {
+        if snapshot.has_pending_writes() {
+            return None;
+        }
+        QUERY_VERTEX_METADATA
+            .try_with(|cache| {
+                std::ptr::eq(Arc::as_ptr(&cache.snapshot), snapshot)
+                    .then(|| f(&mut cache.out_neighbors.borrow_mut()))
+            })
+            .ok()
+            .flatten()
+    }
 }
 #[cfg(feature = "opencypher")]
 use crate::{
@@ -67,12 +417,44 @@ impl Default for NativePathPageCursorStore {
     }
 }
 
+/// A cell's relationship types and the storage sequence they were read at.
+#[cfg(feature = "opencypher")]
+pub(crate) type EdgeTypeCatalog = (crate::StorageSequence, Arc<Vec<String>>);
+
+/// Whether a relationship type has records, and the sequence that says so.
+#[cfg(feature = "opencypher")]
+pub(crate) type RelationshipRecordPresence = (crate::StorageSequence, bool);
+
+/// One relationship type's demand for a compiled topology built from storage
+/// (`GraphShard::topology_on_read`).
+#[derive(Debug)]
+pub(crate) struct TopologyDemand {
+    /// The `adjacency_generation` the latest walks read, and how many did.
+    pub(crate) generation: crate::StorageSequence,
+    pub(crate) walks: u32,
+    /// A build is running; no second one is scheduled meanwhile.
+    pub(crate) building: bool,
+    /// The generation last built, and when; it is what to evict once a write
+    /// supersedes it.
+    pub(crate) built: Option<(crate::StorageSequence, std::time::Instant)>,
+    /// No build before this. A built topology that a write supersedes before
+    /// `TOPOLOGY_MIN_USEFUL` doubles the wait (up to `TOPOLOGY_MAX_BACKOFF`), so
+    /// a type written faster than it is read stops being rebuilt.
+    pub(crate) not_before: std::time::Instant,
+    pub(crate) backoff: std::time::Duration,
+}
+
 pub struct GraphShard {
     pub(crate) db: GraphStore,
     pub(crate) limits: GraphLimits,
     pub(crate) cache_policy: GraphCachePolicy,
     pub(crate) cache_metrics: Arc<GraphCacheMetrics>,
     pub(crate) operation_metrics: Arc<GraphOperationalMetrics>,
+    /// When a statement last lost a commit to another writer (ms since the
+    /// epoch; 0: never): the store is contended for `CONTENDED_FOR` after it
+    /// (`GraphShard::write_contended`).
+    #[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
+    pub(crate) last_write_conflict_ms: std::sync::atomic::AtomicU64,
     pub(crate) hydration_gate: Arc<Semaphore>,
     pub(crate) matrix_compilation_gate: Arc<Semaphore>,
     pub(crate) graph_write_gate: Arc<Semaphore>,
@@ -80,8 +462,8 @@ pub struct GraphShard {
     pub(crate) gc_gate: Arc<Semaphore>,
     pub(crate) index_policy: GraphIndexPolicy,
     pub(crate) await_durable_writes: bool,
+    pub(crate) early_lock_release: bool,
     pub(crate) write_authority: GraphWriteAuthority,
-    pub(crate) local_write_guard: Arc<Mutex<()>>,
     pub(crate) local_artifact_guard: Arc<Mutex<()>>,
     pub(crate) writer_lanes: Vec<Mutex<()>>,
     pub(crate) matrix_artifact_cache:
@@ -91,24 +473,116 @@ pub struct GraphShard {
     pub(crate) matrix_cache: Mutex<BoundedGraphCache<MatrixCacheKey, Arc<MatrixAdjacency>>>,
     pub(crate) graphblas_cache:
         Mutex<BoundedGraphCache<MatrixCacheKey, Arc<sparse_kernel::CompiledGraphBlasMatrix>>>,
+    /// Per (cell, relationship type): when a lookup last found no matrix
+    /// artifact or graph index published. A miss is remembered for
+    /// `MATRIX_ARTIFACT_ABSENT_TTL`, so a traversal does not pay two
+    /// object-store round trips per query to learn there is still none; an
+    /// index published meanwhile elsewhere is found once it expires, and
+    /// until then traversals take the exact storage path.
+    pub(crate) matrix_artifact_absent:
+        Mutex<std::collections::BTreeMap<(String, String), std::time::Instant>>,
+    /// Per (cell, relationship type): when discovery last found no graph
+    /// index manifest. `graph_index_generation_at` trusts it for
+    /// `MATRIX_ARTIFACT_ABSENT_TTL` instead of asking the object store again:
+    /// every traversal over a type with matrix artifacts but no index paid a
+    /// 404 round trip (three on a cold query), ~13% of a hot 10-hop count.
+    /// Explicit refreshes call `discover_graph_index`, which always asks.
+    pub(crate) graph_index_absent:
+        Mutex<std::collections::BTreeMap<(String, String), std::time::Instant>>,
+    /// Each cell's relationship types as of a storage sequence, for untyped
+    /// patterns: reused only at that exact sequence, where no write can have
+    /// added a type.
+    #[cfg(feature = "opencypher")]
+    pub(crate) edge_type_catalog: StdMutex<std::collections::BTreeMap<String, EdgeTypeCatalog>>,
+    /// This shard, weakly, once its owner holds it in an `Arc`
+    /// (`enable_topology_on_read`): what a background topology build runs
+    /// against without keeping an evicted shard alive. Unset, no build is
+    /// ever scheduled and `topology_on_read` only reads the cache.
+    pub(crate) topology_self: std::sync::OnceLock<std::sync::Weak<GraphShard>>,
+    /// Per (cell, relationship type): demand for a topology compiled from
+    /// storage (`topology_on_read`), and when to build the next one.
+    pub(crate) topology_demand:
+        StdMutex<std::collections::BTreeMap<(String, String), TopologyDemand>>,
+    /// Per (cell, relationship type): whether any out-edge segment (a bulk
+    /// import's packed adjacency) exists, as of a storage sequence. See
+    /// `has_out_segments`.
+    pub(crate) out_segment_types:
+        StdMutex<std::collections::BTreeMap<(String, String), (crate::StorageSequence, bool)>>,
+    /// Per (cell, label): the label's members as one scan read them, as of
+    /// a storage sequence (`scan_vertex_label_index_at`). Only filled and
+    /// read where a scan reads exactly that sequence's durable state
+    /// (`GraphStore::memoizable_reads`), so a hit is the scan's answer.
+    /// Decoded vertex records of one cell at one storage sequence, shared by
+    /// the queries reading that sequence (`vertex_metadata_for`): each entry
+    /// whole (`None`) or the projection on a set of properties.
+    #[cfg(feature = "opencypher")]
+    pub(crate) vertex_record_memo: StdMutex<VertexRecordMemo>,
+    #[cfg(feature = "opencypher")]
+    pub(crate) label_scan_memo: StdMutex<LabelScanMemo>,
+    /// Per (cell, relationship type, outgoing): every vertex's degree counter,
+    /// as `label_scan_memo` (`counted_degrees`).
+    #[cfg(feature = "opencypher")]
+    pub(crate) degree_scan_memo: StdMutex<DegreeScanMemo>,
+    /// Per (cell, type, property, value): the relationship property index's
+    /// pairs, as `label_scan_memo` (`scan_edge_property_index_at`).
+    #[cfg(feature = "opencypher")]
+    pub(crate) edge_index_memo: StdMutex<EdgeIndexMemo>,
+    /// Per (cell, seek): a property seek's candidates (`seek_vertex_candidates`:
+    /// a range or IN over the vertex property index), as `label_scan_memo`.
+    #[cfg(feature = "opencypher")]
+    pub(crate) seek_memo: StdMutex<LabelScanMemo>,
+    /// How many vertices each seek found last time, at any sequence, or that
+    /// it passed the limit it was scanned with: a narrowing seek
+    /// (`seek_vertex_candidates_within`) skips one known to be too broad
+    /// instead of scanning up to its limit on every query.
+    #[cfg(feature = "opencypher")]
+    pub(crate) seek_size_hints: StdMutex<std::collections::HashMap<(String, String), usize>>,
+    /// Cells known to hold a node whose integer `id` is stored apart from the
+    /// vertex it names (`keys::shared_integer_ids`). The mark is never
+    /// removed, so once seen it is kept; an unmarked cell is re-read.
+    #[cfg(feature = "opencypher")]
+    pub(crate) shared_integer_id_cells: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Whether this handle has read a `shared_integer_ids` mark yet. The first
+    /// read is a range read: see `GraphShard::integer_ids_shared`.
+    #[cfg(feature = "opencypher")]
+    pub(crate) shared_integer_ids_read: std::sync::atomic::AtomicBool,
+    /// Cells read as unmarked, with the durable sequence read before that
+    /// read: still unmarked while the sequence has not moved (a mark is a
+    /// commit). Read and filled only by plain reads, which see the durable
+    /// store (`reads_durable_store`).
+    #[cfg(feature = "opencypher")]
+    pub(crate) unshared_integer_ids_at: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+    /// Per (cell, relationship type): whether any relationship record exists,
+    /// as of a storage sequence. A type written only as structural edges has
+    /// none, and its edges need no per-edge record scan.
+    #[cfg(feature = "opencypher")]
+    pub(crate) relationship_record_types:
+        StdMutex<std::collections::BTreeMap<(String, String), RelationshipRecordPresence>>,
+    /// Per (cell, relationship type): whether each structural edge is exactly
+    /// one relationship (no parallel relationships, no structural properties),
+    /// as of a storage sequence. See `edge_type_is_simple`.
+    #[cfg(feature = "opencypher")]
+    pub(crate) simple_relationship_types:
+        StdMutex<std::collections::BTreeMap<(String, String), RelationshipRecordPresence>>,
     #[cfg(feature = "opencypher")]
     pub(crate) parsed_row_query_cache:
-        Mutex<BoundedGraphCache<ParsedRowQueryCacheKey, ParsedRowQuery>>,
+        StdMutex<BoundedGraphCache<ParsedRowQueryCacheKey, Arc<ParsedRowQuery>>>,
     #[cfg(feature = "opencypher")]
     pub(crate) relationship_rows_cache:
-        Mutex<BoundedGraphCache<RelationshipRowsCacheKey, RelationshipRowsCacheValue>>,
+        StdMutex<BoundedGraphCache<RelationshipRowsCacheKey, RelationshipRowsCacheValue>>,
     #[cfg(feature = "opencypher")]
     pub(crate) source_relationship_rows_cache:
-        Mutex<BoundedGraphCache<SourceRelationshipRowsCacheKey, Arc<Vec<VertexId>>>>,
+        StdMutex<BoundedGraphCache<SourceRelationshipRowsCacheKey, Arc<Vec<VertexId>>>>,
     #[cfg(feature = "opencypher")]
     pub(crate) relationship_property_rows_cache:
-        Mutex<BoundedGraphCache<RelationshipPropertyRowsCacheKey, RelationshipRowsCacheValue>>,
+        StdMutex<BoundedGraphCache<RelationshipPropertyRowsCacheKey, RelationshipRowsCacheValue>>,
     #[cfg(feature = "opencypher")]
     pub(crate) native_path_result_cache:
         Mutex<BoundedGraphCache<NativePathResultCacheKey, NativePathResultCacheValue>>,
     #[cfg(feature = "opencypher")]
     pub(crate) native_path_page_cursors: Mutex<NativePathPageCursorStore>,
     pub(crate) wal_tail_file_cache: Mutex<crate::shard::topology_tail::WalTailFileCache>,
+    pub(crate) wal_tail_overlay_cache: Mutex<crate::shard::topology_tail::WalTailOverlayCache>,
     /// `(cell_id, edge_type)` pairs whose xlog low-water key has been observed
     /// present, so the write path can skip the per-transaction floor check.
     /// Only populated after a read confirms the key exists — a pending put is
@@ -136,7 +610,19 @@ struct GraphStoreInner {
     reader_refreshed_generation: AtomicU64,
     reader_open_gate: Mutex<()>,
     reader_refresh_gate: Mutex<()>,
+    /// When a read last started a background reader refresh.
+    reader_revalidated: StdMutex<Instant>,
     retiring: AtomicBool,
+    /// The storage feature level the writer writes (`core::feature_level`),
+    /// resolved when it opens; the newest until then.
+    feature_level: std::sync::atomic::AtomicU32,
+    /// The store's write lock (`GraphShard::acquire_local_write_guard` takes it):
+    /// every write holds it to commit, and an explicit transaction holds it
+    /// from its first write to its COMMIT.
+    write_lock: Arc<Mutex<()>>,
+    /// How long a writer waits for `write_lock` (`GraphLimits::max_write_lock_wait_ms`);
+    /// zero waits.
+    write_lock_wait_ms: AtomicU64,
 }
 
 struct ProcessWriterState {
@@ -146,7 +632,32 @@ struct ProcessWriterState {
     closing: AtomicBool,
     heartbeat_interval: Duration,
     reopen_gate: StdMutex<WriterReopenGate>,
+    /// When `refresh_writer_fence` last succeeded; the write path skips it for
+    /// `WRITER_FENCE_REFRESH_INTERVAL` after that.
+    last_fence_refresh: StdMutex<Option<Instant>>,
+    /// A write-path fence refresh is running in the background.
+    fence_refresh_running: AtomicBool,
 }
+
+/// How long a successful fence refresh stands for the write path.
+///
+/// The refresh is a manifest read (one LIST and two GETs) and it ran before
+/// every write, inside the cell's write lock: three of the five object-store
+/// requests a single write made, and a failing LIST hung every write. It is
+/// not what keeps a fenced writer out: SlateDB writes each WAL object
+/// create-if-absent and a new writer claims the next id, so a stale writer's
+/// commit fails with `Fenced` at its WAL PUT whether or not it refreshed (and
+/// a refresh could not close that race anyway). It only finds the fence a
+/// little earlier, and once a second is early enough.
+const WRITER_FENCE_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How stale a reader that is being read may get before a read starts a
+/// background refresh (§9(c), B10: unbookmarked reads were exactly the 10 s
+/// manifest poll behind). Stale-while-revalidate: the read that notices is
+/// served as-is, so no read waits on the object store, and an idle scope still
+/// costs only the background poll. Bookmarked reads are unaffected — they
+/// already force a refresh to their sequence.
+const READER_FRESHNESS_TARGET: Duration = Duration::from_secs(1);
 
 struct ProcessWriterClosingGuard<'a>(&'a AtomicBool);
 
@@ -249,6 +760,8 @@ fn process_writer_state(
             closing: AtomicBool::new(false),
             heartbeat_interval,
             reopen_gate: StdMutex::new(WriterReopenGate::default()),
+            last_fence_refresh: StdMutex::new(None),
+            fence_refresh_running: AtomicBool::new(false),
         })
     };
     let Some((node_id, registry)) = process_writer else {
@@ -525,6 +1038,778 @@ pub(crate) enum GraphStorageSnapshot {
     Writer(Arc<DbSnapshot>),
     Reader(Arc<DbReaderSnapshot>),
     Empty(Arc<DbSnapshot>),
+    /// A statement's own write transaction: reads see its snapshot plus the
+    /// writes it has made so far (`GraphStore::with_statement_transaction`).
+    #[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
+    Txn(Arc<slatedb::DbTransaction>),
+}
+
+/// A write transaction: one a write opened for itself, or the statement's
+/// shared one, whose commit waits for the statement's end (see
+/// `GraphStore::with_statement_transaction`).
+pub(crate) enum GraphTxn {
+    /// With the store it was begun on (`GraphStore::writer_identity`), when
+    /// known: only such a commit may defer its durable wait to its guard.
+    Owned(slatedb::DbTransaction, Option<usize>),
+    Shared(Arc<slatedb::DbTransaction>),
+}
+
+impl std::ops::Deref for GraphTxn {
+    type Target = slatedb::DbTransaction;
+
+    fn deref(&self) -> &slatedb::DbTransaction {
+        match self {
+            Self::Owned(txn, _) => txn,
+            Self::Shared(txn) => txn,
+        }
+    }
+}
+
+impl From<slatedb::DbTransaction> for GraphTxn {
+    fn from(txn: slatedb::DbTransaction) -> Self {
+        Self::Owned(txn, None)
+    }
+}
+
+tokio::task_local! {
+    /// The write transaction of a statement whose clauses read what earlier
+    /// clauses of it wrote: every write begins it, every read reads it.
+    static STATEMENT_TRANSACTION: Arc<slatedb::DbTransaction>;
+    /// The explicit (BEGIN … COMMIT) transaction a client session has open,
+    /// scoped around each of its statements (`ExplicitTransaction`).
+    pub(crate) static EXPLICIT_TRANSACTION: Arc<ExplicitTransaction>;
+}
+
+/// An explicit transaction: BEGIN to COMMIT or ROLLBACK, any number of
+/// statements, committed once.
+///
+/// Its first write on a store begins one serializable SlateDB transaction
+/// there; every later statement's writes go into it and every read of that
+/// store reads through it (its own writes included). COMMIT commits it, once,
+/// and waits for durability; ROLLBACK, a failed statement or a dropped
+/// connection drops it, so nothing it wrote is ever visible. A driver that
+/// retries the whole unit of work after a failure therefore never applies a
+/// write twice — what a deferred commit gives every SQL engine (Neo4j
+/// included), and what committing each statement at RUN could not.
+///
+/// Its first write takes the store's write lock and holds it to COMMIT, so no
+/// other commit lands between its snapshot and its own: every commit is
+/// pinned to its snapshot's sequence + 1 (the epoch its records carry), and
+/// an optimistic transaction kept open across client round trips would lose
+/// to any concurrent write. Strict two-phase locking at store granularity,
+/// bounded by a timeout (`expire`) so an idle client cannot hold the store.
+/// ponytail: one lock per store serializes explicit writers with every other
+/// writer for their duration; record-level locks if that ever limits a
+/// workload.
+///
+/// A write-mode transaction's first statement of any kind takes the lock and
+/// opens the storage transaction, so every read it makes is inside it too:
+/// a read before the first write taken outside would let two transactions
+/// each read what the other then changes (write skew, Adya's G2). A
+/// read-only transaction (`mode: r`) takes no lock.
+#[derive(Default)]
+pub(crate) struct ExplicitTransaction {
+    open: StdMutex<ExplicitState>,
+    read_only: bool,
+    /// Statements of it running now (`begin_activity`); idle when zero.
+    active: std::sync::atomic::AtomicUsize,
+    /// When it last finished a statement, for the idle timeout.
+    last_active: StdMutex<Option<std::time::Instant>>,
+    /// What its storage transaction buffers, over all its statements
+    /// (`charge_txn_write`).
+    written: PooledWriteBytes,
+}
+
+#[derive(Default)]
+struct ExplicitState {
+    /// The store's write lock and its `GraphStore::writer_identity`, from the
+    /// transaction's first write: one store per transaction.
+    lock: Option<(usize, OwnedMutexGuard<()>)>,
+    txn: Option<OpenExplicitTransaction>,
+    /// Record claims its MERGEs took (stripe index and guard), held to COMMIT
+    /// or ROLLBACK: a MERGE's uniqueness rests on its claim lasting until its
+    /// create commits (strict two-phase locking).
+    claims: Vec<(usize, OwnedMutexGuard<()>)>,
+    /// Ended by its timeout: nothing more may be written, and COMMIT fails.
+    expired: bool,
+}
+
+#[cfg_attr(not(feature = "bolt-server"), allow(dead_code))]
+struct OpenExplicitTransaction {
+    txn: Arc<slatedb::DbTransaction>,
+    writer: Db,
+    await_durable: bool,
+    /// Whether a write went into it: one that only read commits nothing.
+    wrote: bool,
+}
+
+#[cfg_attr(not(feature = "bolt-server"), allow(dead_code))]
+impl ExplicitTransaction {
+    /// A transaction; `read_only` for BEGIN's `mode: r`.
+    pub(crate) fn new(read_only: bool) -> Self {
+        Self {
+            read_only,
+            ..Self::default()
+        }
+    }
+
+    /// A statement of it starts; the returned guard marks it finished.
+    pub(crate) fn begin_activity(self: &Arc<Self>) -> ExplicitActivity {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        ExplicitActivity(Arc::clone(self))
+    }
+
+    /// Whether it has held its store's lock with no statement running for
+    /// longer than `limit`: an idle client holding every writer of the store
+    /// behind it (PostgreSQL's `idle_in_transaction_session_timeout`).
+    pub(crate) fn idle_with_lock_for(&self, limit: std::time::Duration) -> bool {
+        if self.active.load(Ordering::SeqCst) > 0 || self.state().lock.is_none() {
+            return false;
+        }
+        self.last_active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some_and(|at| at.elapsed() > limit)
+    }
+
+    /// Whether its reads bypass caches of committed data: a write-mode
+    /// transaction reads through its own storage transaction.
+    pub(crate) fn reads_uncommitted(&self) -> bool {
+        !self.read_only
+    }
+
+    fn mark_wrote(&self) {
+        if let Some(open) = self.state().txn.as_mut() {
+            open.wrote = true;
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, ExplicitState> {
+        self.open
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn expired_error() -> GraphError {
+        GraphError::QueryTimeout {
+            operation: "explicit_transaction",
+            elapsed_ms: 0,
+            limit_ms: 0,
+        }
+    }
+
+    /// Whether this transaction holds `store`'s write lock; an error when it
+    /// holds another store's, or has expired.
+    fn holds_lock(&self, store: usize) -> Result<bool> {
+        let state = self.state();
+        if state.expired {
+            return Err(Self::expired_error());
+        }
+        match &state.lock {
+            Some((held, _)) if *held == store => Ok(true),
+            Some(_) => Err(GraphError::UnsupportedQuery {
+                dialect: "OpenCypher",
+                feature: "an explicit transaction spans one graph".to_string(),
+            }),
+            None => Ok(false),
+        }
+    }
+
+    /// Takes `store`'s write lock for the rest of the transaction.
+    async fn lock_store(&self, store: usize, lock: &Arc<Mutex<()>>, wait_ms: u64) -> Result<()> {
+        if self.holds_lock(store)? {
+            return Ok(());
+        }
+        let guard = lock_within(lock, wait_ms).await?;
+        let mut state = self.state();
+        if state.expired {
+            return Err(Self::expired_error());
+        }
+        if state.lock.is_none() {
+            state.lock = Some((store, guard));
+        }
+        Ok(())
+    }
+
+    /// Takes a record claim for the rest of the transaction, without waiting:
+    /// an ordinary writer may hold it while it waits for this transaction's
+    /// store lock, and waiting here would deadlock against it. A busy claim
+    /// fails the statement as contention instead (no-wait deadlock
+    /// prevention), and the client retries the transaction, which has written
+    /// nothing.
+    pub(crate) fn claim(&self, stripe: usize, lock: &Arc<Mutex<()>>) -> Result<()> {
+        let mut state = self.state();
+        if state.claims.iter().any(|(held, _)| *held == stripe) {
+            return Ok(());
+        }
+        let guard =
+            Arc::clone(lock)
+                .try_lock_owned()
+                .map_err(|_| GraphError::StatementReadConflict {
+                    key: format!("statement-record-claim/{stripe}"),
+                    committed_seq: 0,
+                })?;
+        state.claims.push((stripe, guard));
+        Ok(())
+    }
+
+    /// Commits what the transaction wrote, once, releases the store's lock,
+    /// then waits for durability; `None` when it wrote nothing. A commit
+    /// conflict fails it, and nothing it wrote is visible.
+    pub(crate) async fn commit(&self) -> Result<Option<crate::StorageSequence>> {
+        let (open, lock) = {
+            let mut state = self.state();
+            if state.expired {
+                return Err(Self::expired_error());
+            }
+            (state.txn.take(), state.lock.take())
+        };
+        // Claims go after the commit, with the lock (`drop(lock)` below).
+        let claims = std::mem::take(&mut self.state().claims);
+        let Some(open) = open else {
+            return Ok(None);
+        };
+        if !open.wrote {
+            // It only read: nothing to commit. Its snapshot may hold a commit
+            // still on its way to durability (it reads in-flight commits), so
+            // a successful COMMIT waits for it: what a committed transaction
+            // read is durable (Aether's condition, PVLDB 2010 §3.1). Not under
+            // the lock.
+            drop(lock);
+            drop(claims);
+            if open.await_durable {
+                wait_until_durable(&open.writer, open.txn.seqnum()).await?;
+            }
+            return Ok(None);
+        }
+        let store = lock.as_ref().map(|(store, _)| *store);
+        let txn = Arc::try_unwrap(open.txn).map_err(|_| GraphError::CorruptValue {
+            key: "explicit_transaction".to_string(),
+            reason: "an explicit transaction was still in use at COMMIT".to_string(),
+        })?;
+        // Committed under the lock, acknowledged after it is released and the
+        // commit is durable (early lock release, as every write).
+        let committed =
+            crate::codec::commit_txn_strict_with_sequence(GraphTxn::Owned(txn, store), false).await;
+        drop(lock);
+        drop(claims);
+        let sequence = committed?;
+        if let (true, Some(sequence)) = (open.await_durable, sequence) {
+            wait_until_durable(&open.writer, sequence).await?;
+        }
+        Ok(sequence)
+    }
+
+    /// Drops the transaction and its lock: nothing it wrote is ever visible.
+    pub(crate) fn rollback(&self) {
+        let mut state = self.state();
+        state.txn = None;
+        state.lock = None;
+        state.claims.clear();
+    }
+
+    /// Ends the transaction on its timeout: dropped as by ROLLBACK, and every
+    /// later write or COMMIT in it fails.
+    pub(crate) fn expire(&self) {
+        let mut state = self.state();
+        state.expired = true;
+        state.txn = None;
+        state.lock = None;
+        state.claims.clear();
+    }
+}
+
+tokio::task_local! {
+    /// Set to run a statement on the general path only (`fast_paths_enabled`).
+    pub(crate) static GENERAL_PATH_ONLY: bool;
+}
+
+/// The same, for the whole process (`GRAPH_GENERAL_PATH_ONLY`).
+static PROCESS_GENERAL_PATH_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Runs every statement in this process on the general path: each fast path
+/// declines (`fast_paths_enabled`). For differential testing — a node run
+/// so answers what its fast paths must also answer.
+pub fn set_general_path_only(general_only: bool) {
+    PROCESS_GENERAL_PATH_ONLY.store(general_only, Ordering::Relaxed);
+}
+
+/// Whether fast paths may answer. Every fast path is a second implementation
+/// of what the general path computes; switching them off gives an oracle to
+/// check them against, with no external engine (a differential, metamorphic
+/// test: the two must agree on every query).
+#[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
+pub(crate) fn fast_paths_enabled() -> bool {
+    !PROCESS_GENERAL_PATH_ONLY.load(Ordering::Relaxed)
+        && !GENERAL_PATH_ONLY
+            .try_with(|general| *general)
+            .unwrap_or(false)
+}
+
+/// A running statement of an explicit transaction (`begin_activity`).
+#[cfg_attr(not(feature = "bolt-server"), allow(dead_code))]
+pub(crate) struct ExplicitActivity(Arc<ExplicitTransaction>);
+
+impl Drop for ExplicitActivity {
+    fn drop(&mut self) {
+        *self
+            .0
+            .last_active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(std::time::Instant::now());
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Whether this task runs a statement of an explicit transaction. Inside one
+/// nothing may be retried in place: a SlateDB transaction has no savepoints,
+/// so a re-run would apply the failed attempt's writes a second time. The
+/// statement fails instead, and the client retries the whole transaction,
+/// which has written nothing.
+pub(crate) fn in_explicit_transaction() -> bool {
+    EXPLICIT_TRANSACTION.try_with(|_| ()).is_ok()
+}
+
+/// Whether this task's reads see the store's durable state as it is now: no
+/// snapshot scoped (an older one, or a statement's own writes) and no
+/// explicit transaction (its own uncommitted writes).
+#[cfg(feature = "opencypher")]
+pub(crate) fn reads_durable_store() -> bool {
+    ACTIVE_STORAGE_SNAPSHOT.try_with(|_| ()).is_err() && !in_explicit_transaction()
+}
+
+impl GraphStore {
+    /// Whether a scan here reads exactly the state of the sequence
+    /// `snapshot()` reports, so a memo of it keyed by that sequence is its
+    /// answer: committed data only (`reads_committed_only`; a statement's or
+    /// transaction's own writes are not part of any sequence), through a
+    /// scoped snapshot or transaction, whose sequence is fixed, or through
+    /// the writer at durable level (with the early-release guard it reads
+    /// commits not yet durable, past that sequence).
+    #[cfg(feature = "opencypher")]
+    pub(crate) fn memoizable_reads(&self) -> bool {
+        Self::reads_committed_only()
+            && (!reads_durable_store()
+                || (self.readable_writer().is_some()
+                    && matches!(
+                        crate::codec::writer_read_level(self.writer_identity()),
+                        slatedb::config::DurabilityLevel::Remote
+                    )))
+    }
+}
+
+impl GraphStore {
+    /// Whether an entry computed now may be cached under `sequence`, the
+    /// state it was read at: committed data only, not the early-release
+    /// guard's holder reading the writer past its durable state (see
+    /// `memoizable_reads`), and `sequence` durable. A writer that fails before
+    /// a sequence is durable loses it, and its successor numbers new commits
+    /// from the last durable one, so an entry under a lost sequence would
+    /// answer for different data. Plain reads read a durable snapshot, so
+    /// they always qualify; reads inside a write statement may not.
+    pub(crate) fn cacheable_at(&self, sequence: crate::StorageSequence) -> bool {
+        Self::reads_committed_only()
+            && match self.readable_writer() {
+                Some(writer) => {
+                    writer.status().durable_seq >= sequence
+                        && !crate::codec::holds_early_release_guard_for(self.writer_identity())
+                }
+                None => true,
+            }
+    }
+
+    /// The sequence a memo of the current read is kept under, or `None`
+    /// where none may be: `memoizable_reads`, at a durable sequence
+    /// (`cacheable_at`). Only a transaction's snapshot can be ahead of
+    /// durability (the writer's is `durable_snapshot`, a reader's a durable
+    /// manifest), so the others skip the check: memos are read per vertex.
+    #[cfg(feature = "opencypher")]
+    pub(crate) async fn memo_sequence(&self) -> Result<Option<crate::StorageSequence>> {
+        if !self.memoizable_reads() {
+            return Ok(None);
+        }
+        let snapshot = self.snapshot().await?;
+        let sequence = snapshot.seq();
+        let durable =
+            !matches!(*snapshot, GraphStorageSnapshot::Txn(_)) || self.cacheable_at(sequence);
+        Ok(durable.then_some(sequence))
+    }
+}
+
+/// Whether this task runs a statement of a write-mode explicit transaction:
+/// its first statement of any kind opens its storage transaction, so it needs
+/// the cell's writer even when that statement only reads.
+#[cfg_attr(not(feature = "query-transport"), allow(dead_code))]
+pub(crate) fn in_write_mode_explicit_transaction() -> bool {
+    EXPLICIT_TRANSACTION
+        .try_with(|explicit| explicit.reads_uncommitted())
+        .unwrap_or(false)
+}
+
+/// Whether `txn` is the open explicit transaction's.
+pub(crate) fn is_explicit_txn(txn: &Arc<slatedb::DbTransaction>) -> bool {
+    EXPLICIT_TRANSACTION
+        .try_with(|explicit| {
+            explicit
+                .state()
+                .txn
+                .as_ref()
+                .is_some_and(|open| Arc::ptr_eq(&open.txn, txn))
+        })
+        .unwrap_or(false)
+}
+
+/// Bytes the write transactions of this process hold buffered. SlateDB keeps
+/// a transaction's writes in memory until it commits, copies them once more
+/// at commit, and bounds neither: one transaction creating a million nodes
+/// held a gigabyte, three at commit. Bounded here instead, as Neo4j bounds a
+/// transaction (`db.memory.transaction.max`) and all of them together
+/// (`db.memory.transaction.total.max`), and TiDB one (`txn-total-size-limit`).
+static TXN_WRITE_BYTES_IN_USE: AtomicU64 = AtomicU64::new(0);
+
+/// Per-write bookkeeping SlateDB holds besides a key and value (the batch
+/// entry, its map node, sequence and expiry fields).
+const TXN_WRITE_OVERHEAD_BYTES: u64 = 64;
+
+/// Bytes charged to one transaction, returned to the process's pool when
+/// reset or dropped.
+#[derive(Default)]
+struct PooledWriteBytes(AtomicU64);
+
+impl PooledWriteBytes {
+    fn charge(&self, bytes: u64) -> u64 {
+        TXN_WRITE_BYTES_IN_USE.fetch_add(bytes, Ordering::Relaxed);
+        self.0.fetch_add(bytes, Ordering::Relaxed) + bytes
+    }
+
+    fn reset(&self) {
+        let bytes = self.0.swap(0, Ordering::Relaxed);
+        let _ = TXN_WRITE_BYTES_IN_USE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            Some(used.saturating_sub(bytes))
+        });
+    }
+}
+
+impl Drop for PooledWriteBytes {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
+
+/// A client statement's write limits, and what its transaction under way
+/// has buffered (by transaction id: a new transaction, a retry's or the next
+/// segment's, starts from zero).
+struct TxnWriteAccount {
+    limit: u64,
+    pool_limit: u64,
+    txn: StdMutex<u128>,
+    bytes: PooledWriteBytes,
+}
+
+tokio::task_local! {
+    static TXN_WRITES: Arc<TxnWriteAccount>;
+}
+
+/// Runs a client statement under `limits`' transaction write limits. Writes
+/// outside any such statement (the library's own bulk paths) are not
+/// charged.
+pub(crate) async fn with_txn_write_limits<F: std::future::Future>(
+    limits: &crate::GraphLimits,
+    future: F,
+) -> F::Output {
+    if TXN_WRITES.try_with(|_| ()).is_ok() {
+        return future.await;
+    }
+    let account = TxnWriteAccount {
+        limit: limits.max_transaction_write_bytes,
+        pool_limit: limits.max_total_transaction_write_bytes,
+        txn: StdMutex::new(0),
+        bytes: PooledWriteBytes::default(),
+    };
+    TXN_WRITES.scope(Arc::new(account), future).await
+}
+
+/// Charge a write of `key` and `value` bytes to `txn`, before it is made:
+/// to the explicit transaction when `txn` is its (all its statements add
+/// up), else to the statement's transaction. Past the transaction's limit
+/// the transaction is too big (a client error); past the process's pool, too
+/// many big ones are open at once (retryable).
+fn charge_txn_write(txn: &slatedb::DbTransaction, key: usize, value: usize) -> Result<()> {
+    let Ok(account) = TXN_WRITES.try_with(Arc::clone) else {
+        return Ok(());
+    };
+    let bytes = (key + value) as u64 + TXN_WRITE_OVERHEAD_BYTES;
+    let explicit = EXPLICIT_TRANSACTION
+        .try_with(|explicit| {
+            let own = explicit
+                .state()
+                .txn
+                .as_ref()
+                .is_some_and(|open| std::ptr::eq(Arc::as_ptr(&open.txn), txn));
+            own.then(|| explicit.written.charge(bytes))
+        })
+        .ok()
+        .flatten();
+    let used = explicit.unwrap_or_else(|| {
+        let id = txn.id().as_u128();
+        let mut current = account.txn.lock().unwrap_or_else(|p| p.into_inner());
+        if *current != id {
+            // ponytail: one transaction at a time per statement; two
+            // interleaved would each restart the other's count (under-, never
+            // over-counting).
+            *current = id;
+            account.bytes.reset();
+        }
+        account.bytes.charge(bytes)
+    });
+    if used > account.limit {
+        return Err(GraphError::AdmissionRejected {
+            operation: "transaction_write_bytes",
+            actual: used,
+            limit: account.limit,
+        });
+    }
+    let total = TXN_WRITE_BYTES_IN_USE.load(Ordering::Relaxed);
+    if total > account.pool_limit {
+        return Err(GraphError::AdmissionRejected {
+            operation: "transaction_write_pool_bytes",
+            actual: total,
+            limit: account.pool_limit,
+        });
+    }
+    Ok(())
+}
+
+/// What a `PROFILE`d statement did (`QUERY_PROFILE`): its storage reads
+/// (each get and each scan begun; a memoised answer reads nothing), and the
+/// steps the pattern matcher ran, each with the rows it produced and the
+/// reads it made.
+#[derive(Debug, Default)]
+pub struct QueryProfile {
+    reads: AtomicU64,
+    #[cfg(feature = "opencypher")]
+    steps: StdMutex<Vec<QueryProfileStep>>,
+}
+
+/// One step of a profiled statement, the same step's runs over several input
+/// rows added together.
+#[cfg(feature = "opencypher")]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct QueryProfileStep {
+    pub operator: String,
+    pub details: String,
+    pub identifiers: Vec<String>,
+    pub rows: u64,
+    pub db_hits: u64,
+}
+
+#[cfg_attr(not(feature = "client-api"), allow(dead_code))]
+impl QueryProfile {
+    pub fn reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "opencypher")]
+    pub fn steps(&self) -> Vec<QueryProfileStep> {
+        self.steps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+tokio::task_local! {
+    /// Set while a `PROFILE`d statement runs.
+    pub static QUERY_PROFILE: Arc<QueryProfile>;
+}
+
+/// Counts one storage read for the statement being profiled, if any.
+pub(crate) fn count_profile_read() {
+    let _ = QUERY_PROFILE.try_with(|profile| profile.reads.fetch_add(1, Ordering::Relaxed));
+}
+
+/// The reads so far of the statement being profiled; `None` when none is.
+#[cfg(feature = "opencypher")]
+pub(crate) fn profile_reads() -> Option<u64> {
+    QUERY_PROFILE.try_with(|profile| profile.reads()).ok()
+}
+
+/// Records a step that produced `rows` with `db_hits` reads, added to an
+/// earlier run of the same step.
+#[cfg(feature = "opencypher")]
+pub(crate) fn record_profile_step(
+    operator: &str,
+    details: String,
+    identifiers: Vec<String>,
+    rows: u64,
+    db_hits: u64,
+) {
+    let _ = QUERY_PROFILE.try_with(|profile| {
+        let mut steps = profile
+            .steps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match steps.iter_mut().find(|step| {
+            step.operator == operator && step.details == details && step.identifiers == identifiers
+        }) {
+            Some(step) => {
+                step.rows += rows;
+                step.db_hits += db_hits;
+            }
+            None => steps.push(QueryProfileStep {
+                operator: operator.to_string(),
+                details,
+                identifiers,
+                rows,
+                db_hits,
+            }),
+        }
+    });
+}
+
+/// Whether a store this process writes may hold a uniqueness constraint: set
+/// when a writer opens a store with `keys::schema_unique_marker`, or a
+/// constraint is created (before it commits, under the store's write lock,
+/// so no write after it misses it). Until then a vertex write reads no rules.
+/// Never cleared.
+pub(crate) static UNIQUE_RULES_MAY_EXIST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Writes into a transaction, each charged first (`charge_txn_write`).
+pub(crate) trait CountedTxnWrites {
+    fn counted_put(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<()>;
+    fn counted_put_with_options(
+        &self,
+        key: impl AsRef<[u8]>,
+        value: impl AsRef<[u8]>,
+        options: &slatedb::config::PutOptions,
+    ) -> Result<()>;
+    fn counted_delete(&self, key: impl AsRef<[u8]>) -> Result<()>;
+}
+
+/// The lowest feature level among the stores this process opened writers
+/// on (`u32::MAX` before any): escaped names need level 3 there.
+static MIN_WRITER_FEATURE_LEVEL: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Before names could hold other bytes (feature level 3) no key component
+/// held a `%`; a store below that level still takes none, so a binary from
+/// before then can read everything written to it. Conservative across the
+/// process: one writer below level 3 refuses them for all (the operator
+/// raises `GRAPH_FEATURE_LEVEL` for the whole process).
+fn ensure_key_allowed(key: &[u8]) -> Result<()> {
+    key_allowed_at(key, MIN_WRITER_FEATURE_LEVEL.load(Ordering::Acquire))
+}
+
+fn key_allowed_at(key: &[u8], level: u32) -> Result<()> {
+    if key.contains(&b'%') && level < crate::core::feature_level::FEATURE_LEVEL_SCHEMA {
+        return Err(GraphError::UnsupportedQuery {
+            dialect: "Storage",
+            feature: "labels, relationship types and property keys outside [A-Za-z0-9_.-] \
+                      need feature level 3 (set GRAPH_FEATURE_LEVEL=3 once every node runs \
+                      this version)"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn escaped_keys_need_feature_level_3() {
+    use crate::core::feature_level::{FEATURE_LEVEL_SCHEMA, FEATURE_LEVEL_ZSTD};
+    let escaped = b"cell/c/vlabel/My%20Label/00000000000000000001";
+    assert!(key_allowed_at(escaped, FEATURE_LEVEL_ZSTD).is_err());
+    assert!(key_allowed_at(escaped, FEATURE_LEVEL_SCHEMA).is_ok());
+    assert!(key_allowed_at(b"cell/c/vlabel/Plain/00000000000000000001", 1).is_ok());
+}
+
+impl CountedTxnWrites for slatedb::DbTransaction {
+    fn counted_put(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<()> {
+        ensure_key_allowed(key.as_ref())?;
+        charge_txn_write(self, key.as_ref().len(), value.as_ref().len())?;
+        Ok(self.put(key, value)?)
+    }
+
+    fn counted_put_with_options(
+        &self,
+        key: impl AsRef<[u8]>,
+        value: impl AsRef<[u8]>,
+        options: &slatedb::config::PutOptions,
+    ) -> Result<()> {
+        ensure_key_allowed(key.as_ref())?;
+        charge_txn_write(self, key.as_ref().len(), value.as_ref().len())?;
+        Ok(self.put_with_options(key, value, options)?)
+    }
+
+    fn counted_delete(&self, key: impl AsRef<[u8]>) -> Result<()> {
+        charge_txn_write(self, key.as_ref().len(), 0)?;
+        Ok(self.delete(key)?)
+    }
+}
+
+/// `lock`, waiting at most `wait_ms` (zero: as long as it takes).
+async fn lock_within(lock: &Arc<Mutex<()>>, wait_ms: u64) -> Result<OwnedMutexGuard<()>> {
+    if wait_ms == 0 {
+        return Ok(Arc::clone(lock).lock_owned().await);
+    }
+    tokio::time::timeout(
+        Duration::from_millis(wait_ms),
+        Arc::clone(lock).lock_owned(),
+    )
+    .await
+    .map_err(|_| GraphError::AdmissionRejected {
+        operation: "write_lock_wait_ms",
+        actual: wait_ms,
+        limit: wait_ms,
+    })
+}
+
+tokio::task_local! {
+    /// A client statement's `WriteCounters`: what its committed transactions
+    /// changed, and what the transaction under way has changed so far.
+    static WRITE_COUNTERS: std::cell::RefCell<StatementWriteCounters>;
+}
+
+#[derive(Default)]
+struct StatementWriteCounters {
+    committed: crate::WriteCounters,
+    pending: crate::WriteCounters,
+}
+
+/// Runs `future` counting what its writes change (`WriteCounters`).
+#[cfg(feature = "opencypher")]
+pub(crate) async fn counting_writes<F: std::future::Future>(
+    future: F,
+) -> (F::Output, crate::WriteCounters) {
+    WRITE_COUNTERS
+        .scope(Default::default(), async {
+            let output = future.await;
+            let counters = WRITE_COUNTERS.with(|counters| counters.borrow().committed);
+            (output, counters)
+        })
+        .await
+}
+
+/// Records a change into the transaction under way; nothing outside a
+/// `counting_writes` scope.
+pub(crate) fn count_write(change: impl FnOnce(&mut crate::WriteCounters)) {
+    let _ = WRITE_COUNTERS.try_with(|counters| change(&mut counters.borrow_mut().pending));
+}
+
+/// A transaction begins: what an earlier attempt recorded and did not commit
+/// is dropped.
+fn begin_counted_attempt() {
+    let _ = WRITE_COUNTERS.try_with(|counters| counters.borrow_mut().pending = Default::default());
+}
+
+/// A transaction committed: what it recorded counts.
+pub(crate) fn commit_counted_attempt() {
+    let _ = WRITE_COUNTERS.try_with(|counters| {
+        let mut counters = counters.borrow_mut();
+        let pending = std::mem::take(&mut counters.pending);
+        counters.committed.add(&pending);
+    });
 }
 
 impl GraphStorageSnapshot {
@@ -532,12 +1817,21 @@ impl GraphStorageSnapshot {
         match self {
             Self::Writer(snapshot) | Self::Empty(snapshot) => snapshot.seq(),
             Self::Reader(snapshot) => snapshot.seq(),
+            Self::Txn(txn) => txn.seqnum(),
         }
+    }
+
+    /// Whether reads see writes not yet committed (a statement transaction):
+    /// structures built from committed data (compiled topology, cached
+    /// adjacency) do not describe what this snapshot reads.
+    #[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
+    pub(crate) fn has_pending_writes(&self) -> bool {
+        matches!(self, Self::Txn(_))
     }
 
     pub(crate) fn last_wal_id(&self) -> Option<u64> {
         match self {
-            Self::Writer(_) => None,
+            Self::Writer(_) | Self::Txn(_) => None,
             Self::Reader(snapshot) => Some(snapshot.last_wal_id()),
             Self::Empty(_) => Some(0),
         }
@@ -548,11 +1842,19 @@ impl GraphStorageSnapshot {
         key: &[u8],
         options: &ReadOptions,
     ) -> std::result::Result<Option<Bytes>, slatedb::Error> {
+        count_profile_read();
         match self {
             Self::Writer(snapshot) | Self::Empty(snapshot) => {
                 snapshot.get_with_options(key, options).await
             }
             Self::Reader(snapshot) => snapshot.get_with_options(key, options).await,
+            Self::Txn(txn) => {
+                let options = ReadOptions {
+                    durability_filter: slatedb::config::DurabilityLevel::Memory,
+                    ..options.clone()
+                };
+                txn.get_with_options(key, &options).await
+            }
         }
     }
 
@@ -565,6 +1867,7 @@ impl GraphStorageSnapshot {
     where
         T: slatedb::ByteRangeBounds + Send,
     {
+        count_profile_read();
         match self {
             Self::Writer(snapshot) | Self::Empty(snapshot) => {
                 snapshot
@@ -574,6 +1877,13 @@ impl GraphStorageSnapshot {
             Self::Reader(snapshot) => {
                 snapshot
                     .scan_prefix_with_options(prefix, subrange, options)
+                    .await
+            }
+            Self::Txn(txn) => {
+                let options = options
+                    .clone()
+                    .with_durability_filter(slatedb::config::DurabilityLevel::Memory);
+                txn.scan_prefix_with_options(prefix, subrange, &options)
                     .await
             }
         }
@@ -598,24 +1908,29 @@ impl GraphStore {
                 .as_ref()
                 .map(|(node_id, registry)| (*node_id, registry)),
         )?;
-        Ok(Self {
-            inner: Arc::new(GraphStoreInner {
-                path,
-                object_store,
-                cache,
-                storage_memory,
-                durability,
-                runtime_handle,
-                writer_state,
-                writer_owner_active: AtomicBool::new(true),
-                reader: AsyncRwLock::new(None),
-                reader_refresh_generation: AtomicU64::new(0),
-                reader_refreshed_generation: AtomicU64::new(0),
-                reader_open_gate: Mutex::new(()),
-                reader_refresh_gate: Mutex::new(()),
-                retiring: AtomicBool::new(false),
-            }),
-        })
+        let inner = Arc::new(GraphStoreInner {
+            path,
+            object_store,
+            cache,
+            storage_memory,
+            durability,
+            runtime_handle,
+            writer_state,
+            writer_owner_active: AtomicBool::new(true),
+            reader: AsyncRwLock::new(None),
+            reader_refresh_generation: AtomicU64::new(0),
+            reader_refreshed_generation: AtomicU64::new(0),
+            reader_open_gate: Mutex::new(()),
+            reader_refresh_gate: Mutex::new(()),
+            reader_revalidated: StdMutex::new(Instant::now()),
+            retiring: AtomicBool::new(false),
+            write_lock: Arc::new(Mutex::new(())),
+            write_lock_wait_ms: AtomicU64::new(0),
+            feature_level: std::sync::atomic::AtomicU32::new(
+                crate::core::feature_level::MAX_FEATURE_LEVEL,
+            ),
+        });
+        Ok(Self { inner })
     }
 
     fn open_writer(&self) -> Option<Db> {
@@ -705,6 +2020,273 @@ impl GraphStore {
         self.open_writer().ok_or(GraphError::ReadOnlyShardStorage)
     }
 
+    /// Whether this task's reads see only committed data: false inside a
+    /// statement transaction, whose reads include its own writes. Caches of
+    /// rows read at an epoch hold committed data; they are neither read nor
+    /// filled there.
+    #[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
+    pub(crate) fn reads_committed_only() -> bool {
+        !ACTIVE_STORAGE_SNAPSHOT
+            .try_with(|snapshot| snapshot.has_pending_writes())
+            .unwrap_or(false)
+            && !EXPLICIT_TRANSACTION
+                .try_with(|explicit| explicit.reads_uncommitted())
+                .unwrap_or(false)
+    }
+
+    /// The open explicit transaction's storage transaction on this store.
+    fn explicit_txn(&self) -> Result<Option<Arc<slatedb::DbTransaction>>> {
+        let store = self.writer_identity();
+        EXPLICIT_TRANSACTION
+            .try_with(|explicit| {
+                let state = explicit.state();
+                match (&state.lock, &state.txn) {
+                    (Some((held, _)), Some(open)) if *held == store => {
+                        Ok(Some(Arc::clone(&open.txn)))
+                    }
+                    (Some((held, _)), _) if *held != store => Err(GraphError::UnsupportedQuery {
+                        dialect: "OpenCypher",
+                        feature: "an explicit transaction spans one graph".to_string(),
+                    }),
+                    _ => Ok(None),
+                }
+            })
+            .unwrap_or(Ok(None))
+    }
+
+    /// Inside an explicit transaction, before a write statement reads
+    /// anything: takes the store's lock and opens the storage transaction, so
+    /// the statement plans on the state it will commit on (a plan read before
+    /// the lock could be overtaken by the transaction holding it).
+    #[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
+    pub(crate) async fn join_explicit_transaction(&self) -> Result<()> {
+        self.explicit_txn_or_begin(self.inner.durability.await_durable_writes)
+            .await
+            .map(|_| ())
+    }
+
+    /// The storage transaction a read in this task goes through: a
+    /// write-mode explicit transaction's, begun by its first statement of any
+    /// kind (`ExplicitTransaction`); `None` otherwise.
+    async fn explicit_txn_for_read(&self) -> Result<Option<Arc<slatedb::DbTransaction>>> {
+        let write_mode = EXPLICIT_TRANSACTION
+            .try_with(|explicit| explicit.reads_uncommitted())
+            .unwrap_or(false);
+        if !write_mode {
+            return Ok(None);
+        }
+        self.explicit_txn_or_begin(self.inner.durability.await_durable_writes)
+            .await
+    }
+
+    /// Whether this task's explicit transaction holds this store's write lock.
+    /// It then subsumes every finer write lock (permit, writer lane, record
+    /// stripes): nothing else can commit, and taking them after the store lock
+    /// would invert the order every other writer takes them in (permit, lane,
+    /// stripes, then the store lock) and deadlock against a writer waiting
+    /// for it.
+    pub(crate) fn explicit_holds_write_lock(&self) -> bool {
+        let store = self.writer_identity();
+        EXPLICIT_TRANSACTION
+            .try_with(|explicit| matches!(explicit.holds_lock(store), Ok(true)))
+            .unwrap_or(false)
+    }
+
+    /// The store's write lock (`GraphShard::acquire_local_write_guard`).
+    #[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
+    pub(crate) fn write_lock(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.inner.write_lock)
+    }
+
+    /// The lock-wait limit for this task: a client statement's
+    /// (`with_txn_write_limits`); maintenance and the library's own writes
+    /// wait as long as it takes. A cancelled write is waited out
+    /// (`settle_cancelled_query`), so without the limit a client's write
+    /// queued behind an explicit transaction outlived its own deadline.
+    fn write_lock_wait_ms(&self) -> u64 {
+        if TXN_WRITES.try_with(|_| ()).is_err() {
+            return 0;
+        }
+        self.inner.write_lock_wait_ms.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_write_lock_wait(&self, limit_ms: Option<u64>) {
+        self.inner
+            .write_lock_wait_ms
+            .store(limit_ms.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// Takes the store's write lock, failing retryably past
+    /// `GraphLimits::max_write_lock_wait_ms` (Neo4j's
+    /// `LockAcquisitionTimeout`): behind an explicit transaction a writer
+    /// can otherwise wait for as long as it stays open.
+    pub(crate) async fn lock_for_write(&self) -> Result<OwnedMutexGuard<()>> {
+        lock_within(&self.inner.write_lock, self.write_lock_wait_ms()).await
+    }
+
+    /// Inside an explicit transaction: takes this store's write lock for the
+    /// rest of it (re-entrant), and says so; `false` outside one.
+    pub(crate) async fn hold_explicit_write_lock(&self) -> Result<bool> {
+        let Ok(explicit) = EXPLICIT_TRANSACTION.try_with(Arc::clone) else {
+            return Ok(false);
+        };
+        explicit
+            .lock_store(
+                self.writer_identity(),
+                &self.inner.write_lock,
+                self.write_lock_wait_ms(),
+            )
+            .await?;
+        Ok(true)
+    }
+
+    /// The explicit transaction's storage transaction on this store, begun
+    /// here by its first write; `None` outside an explicit transaction.
+    async fn explicit_txn_or_begin(
+        &self,
+        await_durable: bool,
+    ) -> Result<Option<Arc<slatedb::DbTransaction>>> {
+        let Ok(explicit) = EXPLICIT_TRANSACTION.try_with(Arc::clone) else {
+            return Ok(None);
+        };
+        // The lock first: the snapshot is taken with no commit able to land
+        // after it before the transaction's own.
+        explicit
+            .lock_store(
+                self.writer_identity(),
+                &self.inner.write_lock,
+                self.write_lock_wait_ms(),
+            )
+            .await?;
+        if let Some(txn) = self.explicit_txn()? {
+            return Ok(Some(txn));
+        }
+        let writer = self.writer()?;
+        let txn = writer
+            .begin(slatedb::IsolationLevel::SerializableSnapshot)
+            .await?;
+        // No wait for the snapshot to be durable (unlike a statement
+        // transaction's): its reads see the whole snapshot (`txn_read_options`),
+        // and COMMIT acknowledges only once its own commit, and so every one
+        // before it, is durable. A wait here, under the store's lock, would put
+        // one WAL flush between every two transactions of the store.
+        let txn = Arc::new(txn);
+        let mut state = explicit.state();
+        if state.expired || state.lock.is_none() {
+            return Err(ExplicitTransaction::expired_error());
+        }
+        if let Some(open) = &state.txn {
+            return Ok(Some(Arc::clone(&open.txn)));
+        }
+        state.txn = Some(OpenExplicitTransaction {
+            txn: Arc::clone(&txn),
+            writer,
+            await_durable,
+            wrote: false,
+        });
+        Ok(Some(txn))
+    }
+
+    /// Whether this task runs inside a statement's write transaction.
+    #[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
+    pub(crate) fn in_statement_transaction() -> bool {
+        STATEMENT_TRANSACTION.try_with(|_| ()).is_ok()
+    }
+
+    /// A serializable write transaction: the statement's, when one is open
+    /// (its commit is the statement's), else a new one.
+    pub(crate) async fn begin_txn(&self) -> Result<GraphTxn> {
+        if let Ok(txn) = STATEMENT_TRANSACTION.try_with(Arc::clone) {
+            return Ok(GraphTxn::Shared(txn));
+        }
+        if let Some(txn) = self
+            .explicit_txn_or_begin(self.inner.durability.await_durable_writes)
+            .await?
+        {
+            EXPLICIT_TRANSACTION.with(|explicit| explicit.mark_wrote());
+            return Ok(GraphTxn::Shared(txn));
+        }
+        begin_counted_attempt();
+        Ok(GraphTxn::Owned(
+            self.writer()?
+                .begin(slatedb::IsolationLevel::SerializableSnapshot)
+                .await?,
+            Some(self.writer_identity()),
+        ))
+    }
+
+    /// Runs `future` inside one write transaction: every write it makes goes
+    /// into the transaction, every read reads through it (seeing those
+    /// writes), and the transaction commits once, after `future` succeeds.
+    /// A failure anywhere leaves nothing written.
+    #[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
+    pub(crate) async fn with_statement_transaction<F, T>(
+        &self,
+        await_durable: bool,
+        future: F,
+    ) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>>,
+    {
+        if let Some(txn) = self.explicit_txn_or_begin(await_durable).await? {
+            EXPLICIT_TRANSACTION.with(|explicit| explicit.mark_wrote());
+            let snapshot = Arc::new(GraphStorageSnapshot::Txn(Arc::clone(&txn)));
+            let output = STATEMENT_TRANSACTION
+                .scope(
+                    Arc::clone(&txn),
+                    ACTIVE_STORAGE_SNAPSHOT.scope(snapshot, future),
+                )
+                .await?;
+            // The statement's writes are in the transaction: they count now,
+            // and commit with it.
+            commit_counted_attempt();
+            return Ok(output);
+        }
+        let writer = self.writer()?;
+        let txn = writer
+            .begin(slatedb::IsolationLevel::SerializableSnapshot)
+            .await?;
+        // Reads in the transaction are durable-only (`read_txn_remote`), but
+        // its snapshot, and so the sequence it commits at, already include
+        // commits still on their way to durability. Until those land its
+        // reads miss them and its commit is still accepted: two concurrent
+        // statements read the same relationship-id counter and one overwrote
+        // the other's relationship. Wait until the snapshot is durable.
+        wait_until_durable(&writer, txn.seqnum()).await?;
+        begin_counted_attempt();
+        let txn = Arc::new(txn);
+        let snapshot = Arc::new(GraphStorageSnapshot::Txn(Arc::clone(&txn)));
+        let output = STATEMENT_TRANSACTION
+            .scope(
+                Arc::clone(&txn),
+                ACTIVE_STORAGE_SNAPSHOT.scope(snapshot, future),
+            )
+            .await;
+        let output = output?;
+        let txn = Arc::try_unwrap(txn).map_err(|_| GraphError::CorruptValue {
+            key: "statement_transaction".to_string(),
+            reason: "a statement transaction outlived its statement".to_string(),
+        })?;
+        // Every commit to the store holds its write lock: an explicit
+        // transaction (or a statement escalated to one) holds it from its
+        // snapshot to its commit, pinned to that snapshot + 1, and a commit
+        // taken without it landed in between and failed that COMMIT. The
+        // durable wait comes after the lock is released, as every early
+        // release's does: the statement still answers only once durable.
+        let lock = self.lock_for_write().await?;
+        let sequence = crate::codec::commit_txn_strict_with_sequence(
+            GraphTxn::Owned(txn, Some(self.writer_identity())),
+            false,
+        )
+        .await;
+        drop(lock);
+        if let (true, Ok(Some(sequence))) = (await_durable, &sequence) {
+            wait_until_durable(&writer, *sequence).await?;
+        }
+        sequence?;
+        Ok(output)
+    }
+
     /// The SlateDB writer epoch this shard currently holds, or `None` if it
     /// holds no writer.
     ///
@@ -713,9 +2295,40 @@ impl GraphStore {
     /// so it costs no I/O. **This is the authority.** The advisory record under
     /// `_cell_writers/v1/` records what this returned at the moment of a
     /// promotion; if the two ever disagree, this one is right.
+    /// The storage feature level this store's writer writes.
+    pub(crate) fn feature_level(&self) -> u32 {
+        self.inner.feature_level.load(Ordering::Relaxed)
+    }
+
+    /// The CSC artifact checksum this store's level writes: v2 (xxh3) from
+    /// level 2, v1 (FNV) below, which upstream reads.
+    pub(crate) fn csc_checksum(&self) -> crate::engine::CscChecksum {
+        if self.feature_level() >= crate::core::feature_level::FEATURE_LEVEL_ZSTD {
+            crate::engine::CscChecksum::Xxh3
+        } else {
+            crate::engine::CscChecksum::Fnv1a
+        }
+    }
+
     pub(crate) fn writer_epoch(&self) -> Option<u64> {
         self.open_writer()
             .map(|db| db.status().current_manifest.writer_epoch())
+    }
+
+    /// Sorted runs in the writer's manifest, every segment's included: each is
+    /// a file set a read merges, so a count that keeps growing is the
+    /// fragmentation that made one hub read-back take 54 min instead of
+    /// minutes (2026-11-04). The in-memory manifest, so no I/O.
+    pub(crate) fn sorted_run_count(&self) -> Option<u64> {
+        self.open_writer().map(|db| {
+            let manifest = db.status().current_manifest;
+            let segments: usize = manifest
+                .segments()
+                .iter()
+                .map(|segment| segment.compacted().len())
+                .sum();
+            (manifest.compacted().len() + segments) as u64
+        })
     }
 
     /// Refresh the writer's manifest, recording a re-open delay if it is fenced.
@@ -759,6 +2372,46 @@ impl GraphStore {
         self.refresh_writer_fence_traced().instrument(span).await
     }
 
+    /// [`Self::refresh_writer_fence`] for the write path, which never waits
+    /// for it: at most once per [`WRITER_FENCE_REFRESH_INTERVAL`] a write
+    /// starts one in the background, bounded by one heartbeat interval.
+    ///
+    /// It used to run inline under the cell's write lock. With LIST failing
+    /// but PUT working (C12), every write then failed after a heartbeat
+    /// interval for the whole grace period although its WAL PUT would have
+    /// succeeded, and was safe: a fenced writer's WAL PUT is refused
+    /// create-if-absent whether or not it refreshed. A fence the background
+    /// refresh finds still clears the writer (`refresh_writer_fence_traced`),
+    /// so the next write re-promotes or is refused as before.
+    pub(crate) async fn refresh_writer_fence_if_due(&self) -> Result<()> {
+        let state = &self.inner.writer_state;
+        let recent = state
+            .last_fence_refresh
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some_and(|at| at.elapsed() < WRITER_FENCE_REFRESH_INTERVAL);
+        if recent || state.fence_refresh_running.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let store = self.clone();
+        let limit = state.heartbeat_interval;
+        self.inner.runtime_handle.spawn(async move {
+            match tokio::time::timeout(limit, store.refresh_writer_fence()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(%error, "background writer fence refresh failed")
+                }
+                Err(_) => tracing::debug!("background writer fence refresh timed out"),
+            }
+            store
+                .inner
+                .writer_state
+                .fence_refresh_running
+                .store(false, Ordering::Release);
+        });
+        Ok(())
+    }
+
     /// The body of [`Self::refresh_writer_fence`], running inside its span.
     async fn refresh_writer_fence_traced(&self) -> Result<()> {
         let _open_guard = self.inner.writer_state.open_gate.lock().await;
@@ -773,6 +2426,12 @@ impl GraphStore {
         match writer.refresh_manifest().await {
             Ok(()) => {
                 self.reopen_gate().note_success();
+                *self
+                    .inner
+                    .writer_state
+                    .last_fence_refresh
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
                 Ok(())
             }
             Err(err) if matches!(err.kind(), ErrorKind::Closed(slatedb::CloseReason::Fenced)) => {
@@ -981,14 +2640,34 @@ impl GraphStore {
     /// fence funnel through here, so the fence path cannot deadlock against
     /// `promote_writer` taking the same gate a second time.
     async fn install_writer(&self) -> Result<Db> {
+        let (path, object_store) = (&self.inner.path, &self.inner.object_store);
+        let feature_level = crate::core::feature_level::resolve_writer_level(
+            object_store,
+            path,
+            self.inner.storage_memory.feature_level,
+            crate::core::feature_level::manifest_has_zstd(object_store, path),
+        )
+        .await?;
         let writer = open_graph_db(
-            self.inner.path.clone(),
-            Arc::clone(&self.inner.object_store),
+            path.clone(),
+            Arc::clone(object_store),
             &self.inner.cache,
             &self.inner.storage_memory,
             &self.inner.durability,
+            feature_level,
         )
         .await?;
+        self.inner
+            .feature_level
+            .store(feature_level, Ordering::Relaxed);
+        MIN_WRITER_FEATURE_LEVEL.fetch_min(feature_level, Ordering::AcqRel);
+        if writer
+            .get(crate::keys::schema_unique_marker().as_bytes())
+            .await?
+            .is_some()
+        {
+            UNIQUE_RULES_MAY_EXIST.store(true, Ordering::Release);
+        }
         *self
             .inner
             .writer_state
@@ -1047,6 +2726,28 @@ impl GraphStore {
         }
     }
 
+    /// Start one background refresh if the reader is past
+    /// [`READER_FRESHNESS_TARGET`]; at most one per target per store.
+    fn revalidate_reader(&self, reader: &Arc<DbReader>) {
+        {
+            let mut revalidated = self
+                .inner
+                .reader_revalidated
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if revalidated.elapsed() < READER_FRESHNESS_TARGET {
+                return;
+            }
+            *revalidated = Instant::now();
+        }
+        let reader = Arc::clone(reader);
+        self.inner.runtime_handle.spawn(async move {
+            if let Err(error) = reader.refresh().await {
+                tracing::debug!(%error, "background reader refresh failed");
+            }
+        });
+    }
+
     async fn readable_reader(&self) -> Result<Option<Arc<DbReader>>> {
         let Some(reader) = self.open_reader().await? else {
             return Ok(None);
@@ -1057,6 +2758,7 @@ impl GraphStore {
                 .reader_refreshed_generation
                 .load(Ordering::Acquire)
         {
+            self.revalidate_reader(&reader);
             return Ok(Some(reader));
         }
 
@@ -1079,6 +2781,12 @@ impl GraphStore {
         Ok(Some(reader))
     }
 
+    /// One identity per underlying writer (handles on the same store share
+    /// it), keying the early-release guards held on it.
+    pub(crate) fn writer_identity(&self) -> usize {
+        Arc::as_ptr(&self.inner.writer_state) as usize
+    }
+
     pub(crate) async fn get_with_options(
         &self,
         key: &[u8],
@@ -1087,8 +2795,18 @@ impl GraphStore {
         if let Ok(snapshot) = ACTIVE_STORAGE_SNAPSHOT.try_with(Arc::clone) {
             return Ok(snapshot.get_with_options(key, options).await?);
         }
+        if let Some(txn) = self.explicit_txn_for_read().await? {
+            return Ok(GraphStorageSnapshot::Txn(txn)
+                .get_with_options(key, options)
+                .await?);
+        }
+        count_profile_read();
         if let Some(writer) = self.readable_writer() {
-            match writer.get_with_options(key, options).await {
+            let options = ReadOptions {
+                durability_filter: crate::codec::writer_read_level(self.writer_identity()),
+                ..options.clone()
+            };
+            match writer.get_with_options(key, &options).await {
                 Ok(value) => return Ok(value),
                 Err(error) if self.recover_closed_writer_error(&error) => {}
                 Err(error) => return Err(error.into()),
@@ -1109,7 +2827,15 @@ impl GraphStore {
         start_suffix: Option<Vec<u8>>,
         options: &ScanOptions,
     ) -> Result<slatedb::DbIterator> {
-        if let Ok(snapshot) = ACTIVE_STORAGE_SNAPSHOT.try_with(Arc::clone) {
+        let explicit = self
+            .explicit_txn_for_read()
+            .await?
+            .map(|txn| Arc::new(GraphStorageSnapshot::Txn(txn)));
+        if let Some(snapshot) = ACTIVE_STORAGE_SNAPSHOT
+            .try_with(Arc::clone)
+            .ok()
+            .or(explicit)
+        {
             return Ok(match start_suffix {
                 Some(start) => {
                     snapshot
@@ -1123,7 +2849,11 @@ impl GraphStore {
                 }
             });
         }
+        count_profile_read();
         if let Some(writer) = self.readable_writer() {
+            let options = &options
+                .clone()
+                .with_durability_filter(crate::codec::writer_read_level(self.writer_identity()));
             let writer_start_suffix = start_suffix.clone();
             let result = match writer_start_suffix {
                 Some(start) => {
@@ -1201,6 +2931,9 @@ impl GraphStore {
     pub(crate) async fn snapshot(&self) -> Result<Arc<GraphStorageSnapshot>> {
         if let Ok(snapshot) = ACTIVE_STORAGE_SNAPSHOT.try_with(Arc::clone) {
             return Ok(snapshot);
+        }
+        if let Some(txn) = self.explicit_txn_for_read().await? {
+            return Ok(Arc::new(GraphStorageSnapshot::Txn(txn)));
         }
         if let Some(writer) = self.readable_writer() {
             match writer.durable_snapshot().await {
@@ -1282,6 +3015,56 @@ impl GraphStore {
             self.inner.path.clone(),
             Arc::clone(&self.inner.object_store),
         )
+    }
+
+    /// `scope_snapshot` for a read query, with a vertex metadata cache for
+    /// that snapshot (`QueryVertexMetadata`).
+    #[cfg(feature = "opencypher")]
+    pub(crate) async fn scope_read_query<F>(
+        snapshot: Arc<GraphStorageSnapshot>,
+        future: F,
+    ) -> F::Output
+    where
+        F: std::future::Future,
+    {
+        let cache = QueryVertexMetadata {
+            snapshot: Arc::clone(&snapshot),
+            entries: Default::default(),
+            out_neighbors: Default::default(),
+            label_members: Default::default(),
+            present: Default::default(),
+            entries_over_pending_writes: false,
+        };
+        QUERY_VERTEX_METADATA
+            .scope(cache, ACTIVE_STORAGE_SNAPSHOT.scope(snapshot, future))
+            .await
+    }
+
+    /// `scope_snapshot` for a write statement's MATCH, with the vertex cache
+    /// even over the statement's transaction: `UNWIND … MATCH (a {id: row.a}),
+    /// (b {id: row.b}) CREATE …` read each endpoint's record 2.6 times (an
+    /// existence check, then the metadata), half the point reads of a Cypher
+    /// bulk load; sharing them made the load 1.25x faster. The future must
+    /// not write.
+    #[cfg(feature = "opencypher")]
+    pub(crate) async fn scope_write_match<F>(
+        snapshot: Arc<GraphStorageSnapshot>,
+        future: F,
+    ) -> F::Output
+    where
+        F: std::future::Future,
+    {
+        let cache = QueryVertexMetadata {
+            snapshot: Arc::clone(&snapshot),
+            entries: Default::default(),
+            out_neighbors: Default::default(),
+            label_members: Default::default(),
+            present: Default::default(),
+            entries_over_pending_writes: true,
+        };
+        QUERY_VERTEX_METADATA
+            .scope(cache, ACTIVE_STORAGE_SNAPSHOT.scope(snapshot, future))
+            .await
     }
 
     pub(crate) async fn scope_snapshot<F>(
@@ -1389,6 +3172,8 @@ pub(crate) enum GraphWriteAuthority {
 #[derive(Clone, Debug)]
 pub(crate) enum GraphWriteOp {
     Put(Bytes, Bytes),
+    /// An idempotency record: expires after `codec::IDEMPOTENCY_WINDOW`.
+    PutIdempotency(Bytes, Bytes),
     Delete(Bytes),
 }
 
@@ -1396,7 +3181,17 @@ static LOCAL_WRITE_GUARD_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct LocalWriteGuard {
     pub(crate) token: String,
-    _guard: OwnedMutexGuard<()>,
+    /// `None` inside an explicit transaction, which holds the lock itself.
+    _guard: Option<OwnedMutexGuard<()>>,
+    early_release: Option<EarlyRelease>,
+}
+
+/// A guard held by a task whose commits do not wait for durability: the
+/// writer to wait on once the guard is released, and the task registered.
+struct EarlyRelease {
+    writer: Db,
+    store: usize,
+    task: tokio::task::Id,
 }
 
 impl LocalWriteGuard {
@@ -1404,7 +3199,32 @@ impl LocalWriteGuard {
         let counter = LOCAL_WRITE_GUARD_COUNTER.fetch_add(1, Ordering::Relaxed);
         Self {
             token: format!("{}-{}-{counter}", graph_now_millis(), std::process::id()),
-            _guard: guard,
+            _guard: Some(guard),
+            early_release: None,
+        }
+    }
+
+    /// A guard for a write inside an explicit transaction, which holds the
+    /// store's lock until its COMMIT.
+    pub(crate) fn within_explicit_transaction() -> Self {
+        let counter = LOCAL_WRITE_GUARD_COUNTER.fetch_add(1, Ordering::Relaxed);
+        Self {
+            token: format!("{}-{}-{counter}", graph_now_millis(), std::process::id()),
+            _guard: None,
+            early_release: None,
+        }
+    }
+
+    /// Lets this task's commits under the guard skip the durable wait; the
+    /// wait happens in `finish_local_write`, after the guard is released.
+    pub(crate) fn release_early(&mut self, writer: Db, store: usize) {
+        if let Some(task) = tokio::task::try_id() {
+            crate::codec::register_early_release(task, store);
+            self.early_release = Some(EarlyRelease {
+                writer,
+                store,
+                task,
+            });
         }
     }
 
@@ -1417,13 +3237,152 @@ impl LocalWriteGuard {
     }
 }
 
-pub(crate) async fn finish_local_write<T>(guard: LocalWriteGuard, result: Result<T>) -> Result<T> {
-    guard.release().await?;
-    result
+impl Drop for LocalWriteGuard {
+    fn drop(&mut self) {
+        if let Some(early) = self.early_release.take() {
+            crate::codec::unregister_early_release(early.task, early.store);
+        }
+    }
 }
 
+pub(crate) async fn finish_local_write<T>(
+    mut guard: LocalWriteGuard,
+    result: Result<T>,
+) -> Result<T> {
+    let Some(early) = guard.early_release.take() else {
+        guard.release().await?;
+        return result;
+    };
+    // Everything this guard's task committed is at or below the writer's
+    // last committed sequence now (other tasks' commits wait for themselves).
+    let committed = early.writer.snapshot().await.map(|snapshot| snapshot.seq());
+    crate::codec::unregister_early_release(early.task, early.store);
+    guard.release().await?;
+    let committed = committed?;
+    let value = result?;
+    // Inside a durable-ack scope on the same store the wait comes once, after
+    // the caller has released its write permit and writer lane too; elsewhere
+    // (no scope, or one waiting on another store's writer), here.
+    if PENDING_DURABLE
+        .try_with(|(pending, store)| {
+            (*store == early.store).then(|| pending.note(&early.writer, committed))
+        })
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return Ok(value);
+    }
+    wait_until_durable(&early.writer, committed).await?;
+    Ok(value)
+}
+
+/// What a durable-ack scope's writes committed early: per writer, the highest
+/// sequence, waited for on that writer when the scope ends
+/// (`GraphShard::with_durable_ack`). Per writer, not the store's current one:
+/// a writer that fails loses its commits not yet durable and the next one
+/// numbers its own from the last durable sequence, so its durable sequence
+/// passing a lost commit's would acknowledge a write that is gone.
+#[derive(Default)]
+pub(crate) struct PendingDurable(
+    StdMutex<Vec<(Db, tokio::sync::watch::Receiver<slatedb::DbStatus>, u64)>>,
+);
+
+impl PendingDurable {
+    fn note(&self, writer: &Db, sequence: u64) {
+        let status = writer.subscribe();
+        let mut pending = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match pending
+            .iter_mut()
+            .find(|(_, seen, _)| seen.same_channel(&status))
+        {
+            Some(entry) => entry.2 = entry.2.max(sequence),
+            None => pending.push((writer.clone(), status, sequence)),
+        }
+    }
+
+    /// Waits until each writer has made its sequence durable; fails if one
+    /// closed first.
+    #[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
+    pub(crate) async fn wait(&self) -> Result<()> {
+        let pending = std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for (writer, _, sequence) in pending {
+            wait_until_durable(&writer, sequence).await?;
+        }
+        Ok(())
+    }
+}
+
+tokio::task_local! {
+    /// A durable-ack scope's early commits and the store it acknowledges for.
+    pub(crate) static PENDING_DURABLE: (Arc<PendingDurable>, usize);
+}
+
+/// Waits until `writer` has made `sequence` durable, or fails if it closes
+/// first: a commit that never reached object storage is never acknowledged.
+pub(crate) async fn wait_until_durable(writer: &Db, sequence: u64) -> Result<()> {
+    let mut status = writer.subscribe();
+    let status = status
+        .wait_for(|status| status.durable_seq >= sequence || status.close_reason.is_some())
+        .await
+        .map_err(|_| GraphError::WriteNotDurable {
+            sequence,
+            reason: "the writer's status channel closed".to_string(),
+        })?;
+    if status.durable_seq < sequence {
+        return Err(GraphError::WriteNotDurable {
+            sequence,
+            reason: format!("the writer closed: {:?}", status.close_reason),
+        });
+    }
+    Ok(())
+}
+
+/// A write conflict the engine may retry in place: never inside an explicit
+/// transaction (`in_explicit_transaction`), whose client retries it whole.
 pub(crate) fn is_retryable_write_conflict(err: &GraphError) -> bool {
-    matches!(err, GraphError::Slate(err) if matches!(err.kind(), ErrorKind::Transaction | ErrorKind::Invalid))
+    is_write_conflict(err) && !in_explicit_transaction()
+}
+
+/// SlateDB's conflict (`Transaction`), or a commit whose own sequence number
+/// (`codec`'s `seqnum`) lost to a concurrent commit, which the next attempt
+/// numbers again. Every other `Invalid` is permanent (a missing merge
+/// operator, a bad configuration, an out-of-range seek): retried, it failed
+/// the same way each time and reached clients as a deadlock, which drivers
+/// retry without end.
+fn is_write_conflict(err: &GraphError) -> bool {
+    matches!(err, GraphError::Slate(err) if match err.kind() {
+        ErrorKind::Transaction => true,
+        ErrorKind::Invalid => err
+            .to_string()
+            .contains("invalid sequence number, must be greater than the current max"),
+        _ => false,
+    })
+}
+
+/// What a client sees as contention once the engine's own retries are spent:
+/// a write conflict, a statement that read a mark set under it, or retries
+/// exhausted (lost every round to other writers; it reached clients as an
+/// internal error, which drivers do not retry). Nothing was written;
+/// retrying is the fix.
+#[cfg_attr(
+    not(any(feature = "bolt-server", feature = "http-api")),
+    allow(dead_code)
+)]
+pub(crate) fn is_write_contention(err: &GraphError) -> bool {
+    is_write_conflict(err)
+        || matches!(
+            err,
+            GraphError::StatementReadConflict { .. } | GraphError::RetryExhausted { .. }
+        )
 }
 
 #[cfg(test)]
@@ -1446,6 +3405,59 @@ mod tests {
         Instant::now()
     }
 
+    /// Only a conflict or a lost sequence number is retried; a permanent
+    /// `Invalid` (a store whose counters need a merge operator) is not.
+    #[test]
+    fn only_conflicts_and_lost_sequence_numbers_are_write_conflicts() {
+        let slate = |error: slatedb::Error| GraphError::Slate(error);
+        assert!(is_write_conflict(&slate(slatedb::Error::transaction(
+            "transaction conflict".to_string()
+        ))));
+        assert!(is_write_conflict(&slate(slatedb::Error::invalid(
+            "invalid sequence number, must be greater than the current max. provided=`3`, current=`4`"
+                .to_string()
+        ))));
+        assert!(!is_write_conflict(&slate(slatedb::Error::invalid(
+            "merge operator missing. A merge operator is required to read merge operands"
+                .to_string()
+        ))));
+        assert!(!is_write_contention(&slate(slatedb::Error::invalid(
+            "invalid compaction".to_string()
+        ))));
+    }
+
+    /// The fork's own `InvalidSequenceNumber`, raised by a commit numbered at
+    /// or below the current sequence, is classified as a conflict: guards the
+    /// message `is_write_conflict` matches against a fork update.
+    #[tokio::test]
+    async fn the_forks_lost_sequence_number_is_a_write_conflict() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let db = Db::builder("graph/lost-seqnum", store)
+            .build()
+            .await
+            .unwrap();
+        let no_wait = slatedb::config::WriteOptions {
+            await_durable: false,
+            ..Default::default()
+        };
+        db.put_with_options(b"a", b"1", &Default::default(), &no_wait)
+            .await
+            .unwrap();
+        db.put_with_options(b"b", b"2", &Default::default(), &no_wait)
+            .await
+            .unwrap();
+        let stale = slatedb::config::WriteOptions {
+            seqnum: 1,
+            ..no_wait
+        };
+        let err = db
+            .put_with_options(b"c", b"3", &Default::default(), &stale)
+            .await
+            .expect_err("a sequence number below the current one is refused");
+        assert!(is_write_conflict(&GraphError::Slate(err)));
+        db.close().await.unwrap();
+    }
+
     #[test]
     fn releasing_a_non_final_process_owner_never_hides_the_writer() {
         let state = ProcessWriterState {
@@ -1455,6 +3467,8 @@ mod tests {
             closing: AtomicBool::new(false),
             heartbeat_interval: Duration::from_secs(5),
             reopen_gate: StdMutex::new(WriterReopenGate::default()),
+            last_fence_refresh: StdMutex::new(None),
+            fence_refresh_running: AtomicBool::new(false),
         };
 
         assert!(!state.begin_release());

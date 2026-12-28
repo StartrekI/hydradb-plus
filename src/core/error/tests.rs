@@ -154,3 +154,22 @@ fn wrong_node_failures_are_routing_not_fencing() {
     assert_eq!(not_writer.class(), "routing");
     assert_eq!(unavailable.class(), "routing");
 }
+
+#[test]
+fn only_shared_capacity_rejections_are_worth_retrying() {
+    let rejected = |operation| GraphError::AdmissionRejected {
+        operation,
+        actual: 2,
+        limit: 1,
+    };
+    assert!(rejected("client_server_cursors").admission_is_shared());
+    assert!(rejected("client_cursor_buffer_bytes").admission_is_shared());
+    assert!(!rejected("cypher_precomputed_cross_join_rows").admission_is_shared());
+    assert!(!rejected("cypher_edge_alternative_rows").admission_is_shared());
+    assert!(!GraphError::QueryTimeout {
+        operation: "client_query_runtime",
+        elapsed_ms: 2,
+        limit_ms: 1,
+    }
+    .admission_is_shared());
+}

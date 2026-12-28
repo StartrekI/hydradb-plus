@@ -59,6 +59,12 @@ data:
   GRAPH_READER_WAL_REPLAY_CONCURRENCY: {{ include "hydradb.decimalInteger" .Values.runtime.readerWalReplayConcurrency | quote }}
   GRAPH_MAX_CONCURRENT_QUERIES: {{ include "hydradb.decimalInteger" .Values.runtime.maxConcurrentQueries | quote }}
   GRAPH_MAX_QUERY_SCAN_EDGES: {{ include "hydradb.decimalInteger" .Values.runtime.maxQueryScanEdges | quote }}
+  GRAPH_MAX_TRAVERSAL_HOPS: {{ .Values.runtime.maxTraversalHops | quote }}
+  GRAPH_EARLY_LOCK_RELEASE: {{ .Values.runtime.earlyLockRelease | quote }}
+  GRAPH_MAX_QUERY_INTERMEDIATE_ROWS: {{ include "hydradb.decimalInteger" .Values.runtime.maxQueryIntermediateRows | quote }}
+  GRAPH_MAX_QUERY_INDEX_CANDIDATES: {{ include "hydradb.decimalInteger" .Values.runtime.maxQueryIndexCandidates | quote }}
+  GRAPH_BLOCK_CACHE_BYTES: {{ include "hydradb.decimalInteger" .Values.runtime.blockCacheBytes | quote }}
+  GRAPH_META_CACHE_BYTES: {{ include "hydradb.decimalInteger" .Values.runtime.metaCacheBytes | quote }}
   GRAPH_MAX_QUERY_RUNTIME_MS: {{ include "hydradb.decimalInteger" .Values.runtime.maxQueryRuntimeMs | quote }}
   GRAPH_MAX_SERVER_CURSORS: {{ include "hydradb.decimalInteger" .Values.runtime.maxServerCursors | quote }}
   GRAPH_MAX_CURSOR_BUFFER_BYTES: {{ include "hydradb.decimalInteger" .Values.runtime.maxCursorBufferBytes | quote }}

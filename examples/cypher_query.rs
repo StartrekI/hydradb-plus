@@ -151,6 +151,19 @@ fn format_query_value(value: &QueryValue) -> String {
                 .collect::<Vec<_>>()
                 .join(" -> ")
         ),
+        QueryValue::Node(node) => format!("node({})", node.id),
+        QueryValue::Relationship(relationship) => format!(
+            "{}({} -> {})",
+            relationship.edge_type, relationship.src, relationship.dst
+        ),
+        QueryValue::Map(values) => format!(
+            "{{{}}}",
+            values
+                .iter()
+                .map(|(key, value)| format!("{key}: {}", format_query_value(value)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
 }
 
@@ -161,6 +174,7 @@ fn format_property_value(value: &VertexPropertyValue) -> String {
         VertexPropertyValue::Bool(value) => value.to_string(),
         VertexPropertyValue::Float(value) => format_float(value.0),
         VertexPropertyValue::String(value) => value.clone(),
+        temporal => slatedb_graph_kernel::cypher_temporal_string(temporal).unwrap_or_default(),
     }
 }
 

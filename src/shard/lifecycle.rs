@@ -2,6 +2,12 @@ use super::*;
 
 use tracing::Instrument as _;
 
+/// How long one lost commit marks the store contended (`GraphShard::write_contended`).
+/// Long enough to cover the next writes of a burst; short enough that a store
+/// gone quiet returns to optimistic writes at once.
+#[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
+const CONTENDED_FOR: std::time::Duration = std::time::Duration::from_millis(100);
+
 impl GraphShard {
     pub async fn open(path: impl Into<Path>, object_store: Arc<dyn ObjectStore>) -> Result<Self> {
         Self::open_with_options(path, object_store, GraphOpenOptions::default()).await
@@ -180,12 +186,14 @@ impl GraphShard {
         let gc_gate = Arc::new(Semaphore::new(
             backpressure_policy.max_concurrent_gc_jobs.max(1),
         ));
+        db.set_write_lock_wait(options.limits.max_write_lock_wait_ms);
         Ok(Self {
             db,
             limits: options.limits,
             cache_policy: cache_policy.clone(),
             cache_metrics,
             operation_metrics,
+            last_write_conflict_ms: std::sync::atomic::AtomicU64::new(0),
             hydration_gate,
             matrix_compilation_gate,
             graph_write_gate,
@@ -193,8 +201,8 @@ impl GraphShard {
             gc_gate,
             index_policy: options.index_policy,
             await_durable_writes: options.durability.await_durable_writes,
+            early_lock_release: options.durability.early_lock_release,
             write_authority,
-            local_write_guard: Arc::new(Mutex::new(())),
             local_artifact_guard: Arc::new(Mutex::new(())),
             writer_lanes: (0..GRAPH_WRITE_LANES).map(|_| Mutex::new(())).collect(),
             matrix_artifact_cache: Mutex::new(BoundedGraphCache::new(
@@ -212,38 +220,72 @@ impl GraphShard {
                 tenant_quota,
                 memory.max_graphblas_bytes,
             )),
+            matrix_artifact_absent: Mutex::new(std::collections::BTreeMap::new()),
+            graph_index_absent: Mutex::new(std::collections::BTreeMap::new()),
             #[cfg(feature = "opencypher")]
-            parsed_row_query_cache: Mutex::new(BoundedGraphCache::new(
+            edge_type_catalog: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            topology_self: std::sync::OnceLock::new(),
+            topology_demand: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            out_segment_types: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(feature = "opencypher")]
+            vertex_record_memo: std::sync::Mutex::new(Default::default()),
+            #[cfg(feature = "opencypher")]
+            label_scan_memo: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(feature = "opencypher")]
+            degree_scan_memo: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(feature = "opencypher")]
+            edge_index_memo: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(feature = "opencypher")]
+            seek_memo: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(feature = "opencypher")]
+            seek_size_hints: std::sync::Mutex::new(std::collections::HashMap::new()),
+            #[cfg(feature = "opencypher")]
+            relationship_record_types: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(feature = "opencypher")]
+            shared_integer_id_cells: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+            #[cfg(feature = "opencypher")]
+            shared_integer_ids_read: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "opencypher")]
+            unshared_integer_ids_at: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(feature = "opencypher")]
+            simple_relationship_types: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(feature = "opencypher")]
+            parsed_row_query_cache: std::sync::Mutex::new(BoundedGraphCache::new(
                 cache_policy.max_parsed_row_queries,
                 tenant_quota,
             )),
             #[cfg(feature = "opencypher")]
-            relationship_rows_cache: Mutex::new(BoundedGraphCache::new_with_byte_limit(
+            relationship_rows_cache: std::sync::Mutex::new(BoundedGraphCache::new_with_byte_limit(
                 cache_policy.max_relationship_row_sets,
                 tenant_quota,
                 memory.max_relationship_rows_bytes,
             )),
             #[cfg(feature = "opencypher")]
-            source_relationship_rows_cache: Mutex::new(BoundedGraphCache::new_with_byte_limit(
-                cache_policy.max_relationship_row_sets,
-                tenant_quota,
-                memory.max_source_relationship_rows_bytes,
-            )),
+            source_relationship_rows_cache: std::sync::Mutex::new(
+                BoundedGraphCache::new_with_byte_limit(
+                    cache_policy.max_relationship_row_sets,
+                    tenant_quota,
+                    memory.max_source_relationship_rows_bytes,
+                ),
+            ),
             #[cfg(feature = "opencypher")]
-            relationship_property_rows_cache: Mutex::new(BoundedGraphCache::new_with_byte_limit(
-                cache_policy.max_relationship_property_row_sets,
-                tenant_quota,
-                memory.max_relationship_property_rows_bytes,
-            )),
+            relationship_property_rows_cache: std::sync::Mutex::new(
+                BoundedGraphCache::new_with_byte_limit(
+                    cache_policy.max_relationship_property_row_sets,
+                    tenant_quota,
+                    memory.max_relationship_property_rows_bytes,
+                ),
+            ),
             #[cfg(feature = "opencypher")]
             native_path_result_cache: Mutex::new(BoundedGraphCache::new_with_byte_limit(
                 cache_policy.max_relationship_row_sets,
                 tenant_quota,
-                memory.max_relationship_rows_bytes,
+                memory.max_native_path_result_bytes,
             )),
             #[cfg(feature = "opencypher")]
             native_path_page_cursors: Mutex::new(Default::default()),
             wal_tail_file_cache: Mutex::new(Default::default()),
+            wal_tail_overlay_cache: Mutex::new(Default::default()),
             xlog_floor_ensured: std::sync::RwLock::new(std::collections::HashSet::new()),
         })
     }
@@ -269,8 +311,66 @@ impl GraphShard {
         self.index_policy.write_reverse_index()
     }
 
+    /// A statement lost a commit to another writer (`write_contended`).
+    #[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
+    pub(crate) fn note_write_conflict(&self) {
+        self.last_write_conflict_ms
+            .store(crate::codec::graph_now_millis().max(1), Ordering::Relaxed);
+    }
+
+    /// Whether a statement lost a commit here within the last
+    /// `CONTENDED_FOR`: then a write starts under the store's lock instead of
+    /// trying optimistically first (MOCC's temperature, Wang & Kimura, PVLDB
+    /// 10(2) 2016, per store: every commit is pinned to its snapshot + 1, so
+    /// any concurrent commit is a conflict). Optimistic first on a contended
+    /// store was work thrown away and the loser of every race: plain writes
+    /// beside explicit transactions on one node retried until they escalated.
+    /// Cold, writes stay optimistic and never wait for the lock while they
+    /// read. Both paths are atomic; this only picks the cheaper one.
+    #[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
+    pub(crate) fn write_contended(&self) -> bool {
+        let last = self.last_write_conflict_ms.load(Ordering::Relaxed);
+        last != 0
+            && crate::codec::graph_now_millis().saturating_sub(last)
+                < CONTENDED_FOR.as_millis() as u64
+    }
+
     pub(crate) fn writer_lane(&self, cell_id: &str) -> &Mutex<()> {
         &self.writer_lanes[writer_lane_index(cell_id)]
+    }
+
+    /// The cell's writer lane, held until the guard drops; `None` under this
+    /// task's explicit transaction, whose store lock subsumes it
+    /// (`GraphStore::explicit_holds_write_lock`).
+    pub(crate) async fn lock_writer_lane(
+        &self,
+        cell_id: &str,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        if self.db.explicit_holds_write_lock() {
+            return None;
+        }
+        Some(self.writer_lane(cell_id).lock().await)
+    }
+
+    /// Runs a write whose early-released commits are acknowledged together:
+    /// once `body` has finished — its write permits and writer lanes
+    /// released, so the next writer is already at work — wait for the last
+    /// sequence it committed to become durable. A no-op unless the shard
+    /// releases its write guard early.
+    #[cfg(feature = "opencypher")]
+    pub(crate) async fn with_durable_ack<T>(
+        &self,
+        body: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        if !self.early_lock_release {
+            return body.await;
+        }
+        let pending = Arc::new(crate::core::state::PendingDurable::default());
+        let value = crate::core::state::PENDING_DURABLE
+            .scope((Arc::clone(&pending), self.db.writer_identity()), body)
+            .await?;
+        pending.wait().await?;
+        Ok(value)
     }
 
     pub(crate) async fn acquire_local_write_guard(
@@ -280,8 +380,17 @@ impl GraphShard {
     ) -> Result<LocalWriteGuard> {
         validate_component("cell_id", cell_id)?;
         validate_component("operation", operation)?;
-        let guard = LocalWriteGuard::new(Arc::clone(&self.local_write_guard).lock_owned().await);
-        self.db.refresh_writer_fence().await?;
+        // Inside an explicit transaction the transaction holds the lock, from
+        // its first write to its COMMIT.
+        if self.db.hold_explicit_write_lock().await? {
+            self.db.refresh_writer_fence_if_due().await?;
+            return Ok(LocalWriteGuard::within_explicit_transaction());
+        }
+        let mut guard = LocalWriteGuard::new(self.db.lock_for_write().await?);
+        self.db.refresh_writer_fence_if_due().await?;
+        if self.early_lock_release {
+            guard.release_early(self.db.writer()?, self.db.writer_identity());
+        }
         Ok(guard)
     }
 
@@ -313,16 +422,31 @@ impl GraphShard {
         let matrix_adjacencies = self.matrix_cache.lock().await.len();
         let graphblas_matrices = self.graphblas_cache.lock().await.len();
         #[cfg(feature = "opencypher")]
-        let parsed_row_queries = self.parsed_row_query_cache.lock().await.len();
+        let parsed_row_queries = self
+            .parsed_row_query_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
         #[cfg(feature = "opencypher")]
         let relationship_row_sets = {
-            let relationship_rows = self.relationship_rows_cache.lock().await.len();
-            let source_relationship_rows = self.source_relationship_rows_cache.lock().await.len();
+            let relationship_rows = self
+                .relationship_rows_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len();
+            let source_relationship_rows = self
+                .source_relationship_rows_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len();
             relationship_rows + source_relationship_rows
         };
         #[cfg(feature = "opencypher")]
-        let relationship_property_row_sets =
-            self.relationship_property_rows_cache.lock().await.len();
+        let relationship_property_row_sets = self
+            .relationship_property_rows_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
         GraphCacheEntryCounts {
             matrix_artifacts,
             matrix_adjacencies,
@@ -342,18 +466,22 @@ impl GraphShard {
         let matrix_adjacencies = self.matrix_cache.lock().await.resident_bytes();
         let graphblas_matrices = self.graphblas_cache.lock().await.resident_bytes();
         #[cfg(feature = "opencypher")]
-        let relationship_rows = self.relationship_rows_cache.lock().await.resident_bytes();
+        let relationship_rows = self
+            .relationship_rows_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .resident_bytes();
         #[cfg(feature = "opencypher")]
         let source_relationship_rows = self
             .source_relationship_rows_cache
             .lock()
-            .await
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .resident_bytes();
         #[cfg(feature = "opencypher")]
         let relationship_property_rows = self
             .relationship_property_rows_cache
             .lock()
-            .await
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .resident_bytes();
         GraphCacheResidentBytes {
             matrix_adjacencies,
@@ -402,6 +530,15 @@ impl GraphShard {
         self.operation_metrics
             .write_attempts
             .fetch_add(1, Ordering::Relaxed);
+        if self.db.explicit_holds_write_lock() {
+            // Under the explicit transaction's store lock: a permit of its own,
+            // never one a writer waiting for that lock holds
+            // (`GraphStore::explicit_holds_write_lock`).
+            return Ok(Arc::new(Semaphore::new(1))
+                .acquire_owned()
+                .await
+                .expect("a fresh semaphore is open"));
+        }
         self.acquire_operation_permit(operation, &self.graph_write_gate)
             .await
     }

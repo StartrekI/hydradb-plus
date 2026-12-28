@@ -48,10 +48,10 @@ use super::*;
 use std::sync::{Mutex, PoisonError, RwLock};
 
 use chrono::Utc;
-use slatedb::object_store::path::Path;
 use hydradb_placement::hash as rendezvous;
 use hydradb_placement::heartbeat::{self, HeartbeatEntry, PlacementError};
 use hydradb_placement::liveness::{HeartbeatAction, LiveNodeSet, LiveView, NodeView, ViewState};
+use slatedb::object_store::path::Path;
 
 /// The two durations placement runs on: decision 5's 5s / 15s.
 ///
@@ -207,6 +207,8 @@ struct Shared {
     /// The snapshot readers see. Separate from `refresh` so a reader on the
     /// write path never queues behind a refresh in progress.
     published: RwLock<Arc<LiveView>>,
+    /// Set once at shutdown by [`PlacementView::begin_drain`]; never cleared.
+    draining: std::sync::atomic::AtomicBool,
 }
 
 /// The monotonic half of this seam's clock, plus the set it feeds.
@@ -303,6 +305,7 @@ impl PlacementView {
                     skew: Duration::ZERO,
                 }),
                 published: RwLock::new(initial),
+                draining: std::sync::atomic::AtomicBool::new(false),
             }),
         })
     }
@@ -400,16 +403,48 @@ impl PlacementView {
     /// first into the second.
     #[must_use]
     pub fn ownership_in(&self, view: &LiveView, scope: &str, cell_id: &str) -> CellOwnership {
-        match view.candidates() {
+        match self.candidates(view) {
             None => CellOwnership::Unknown,
             Some(live) => match rendezvous::owner(scope, cell_id, &live) {
                 Some(node_id) if node_id == self.shared.local_node_id => CellOwnership::Local,
                 Some(node_id) => CellOwnership::Remote {
                     node_id: node_id.to_string(),
                 },
+                // A draining node that is alone has no peer to hand to, but
+                // `Unowned` would license promoting itself — the opposite of
+                // draining. `Unknown` refuses without a hint.
+                None if self.is_draining() => CellOwnership::Unknown,
                 None => CellOwnership::Unowned,
             },
         }
+    }
+
+    /// Stop owning anything: every later ownership answer, here and in the
+    /// Bolt routing table, is computed as if this node had already left the
+    /// fleet. Peers reach the same answer once the withdrawn heartbeat is
+    /// gone, so the two sides agree without waiting for a lease to expire —
+    /// Raft's leadership transfer before shutdown (Ongaro, §3.10), with the
+    /// object-store lease standing in for the term.
+    pub fn begin_drain(&self) {
+        self.shared
+            .draining
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn is_draining(&self) -> bool {
+        self.shared
+            .draining
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// `LiveView::candidates`, minus this node once it is draining.
+    fn candidates<'a>(&self, view: &'a LiveView) -> Option<Vec<&'a str>> {
+        let mut live = view.candidates()?;
+        if self.is_draining() {
+            live.retain(|node_id| *node_id != self.shared.local_node_id);
+        }
+        Some(live)
     }
 
     /// The rendezvous owner's node id, whoever it is — including this node.
@@ -427,7 +462,7 @@ impl PlacementView {
     /// [`PlacementView::owner`] against a caller-held snapshot.
     #[must_use]
     pub fn owner_in(&self, view: &LiveView, scope: &str, cell_id: &str) -> Option<String> {
-        let live = view.candidates()?;
+        let live = self.candidates(view)?;
         rendezvous::owner(scope, cell_id, &live).map(str::to_string)
     }
 
@@ -594,12 +629,12 @@ mod tests {
     use async_trait::async_trait;
     use futures::stream::BoxStream;
     use futures::StreamExt;
+    use hydradb_placement::heartbeat::Heartbeat;
     use slatedb::object_store::memory::InMemory;
     use slatedb::object_store::{
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
         PutMultipartOptions, PutOptions, PutPayload, PutResult,
     };
-    use hydradb_placement::heartbeat::Heartbeat;
 
     const SCOPE: &str = "acme/graphs/social";
     const CELL: &str = "cell-a";

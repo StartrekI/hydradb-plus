@@ -48,9 +48,25 @@ pub struct QueryPath {
 )]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QueryParameterValue {
+    /// A `null` parameter: a value in expressions, a property left unset in
+    /// a written map (`CREATE (n {x: $p})`). Not a scalar parameter, which
+    /// is a storable value; it travels with the lists and maps.
+    Null,
     Scalar(VertexPropertyValue),
     List(Vec<QueryParameterValue>),
     Map(BTreeMap<String, QueryParameterValue>),
+}
+
+/// An integer parameter in the one form the engine stores and compares:
+/// `SignedInteger(5)` and `Integer(5)` are the same Cypher integer, and a
+/// non-negative one is kept as `Integer` (`VertexPropertyValue::from_i64`, as
+/// Bolt converts). Only an `Integer` `id` names a vertex, so a signed `5`
+/// would otherwise make `CREATE (n $props)` and `MERGE (n {id: 5})` disagree.
+pub(crate) fn canonical_parameter_value(value: VertexPropertyValue) -> VertexPropertyValue {
+    match value {
+        VertexPropertyValue::SignedInteger(value) => VertexPropertyValue::from_i64(value),
+        value => value,
+    }
 }
 
 impl From<VertexPropertyValue> for QueryParameterValue {
@@ -290,10 +306,20 @@ pub struct QueryContext {
     pub read_epoch: Option<StorageSequence>,
     pub result_window: QueryWindow,
     pub parameters: BTreeMap<String, VertexPropertyValue>,
+    /// List and map parameters (`$ids`, `$rows`, `$m`), which lowering turns
+    /// into list and map expressions; scalars stay in `parameters`.
+    #[cfg_attr(feature = "query-transport", serde(default))]
+    pub composite_parameters: BTreeMap<String, QueryParameterValue>,
     pub max_runtime_ms: Option<u64>,
     pub max_result_bytes: Option<u64>,
     #[cfg_attr(feature = "query-transport", serde(default))]
     refreshed_reader: bool,
+    /// A batch's vertex ids are Cypher integer `id`s (a client `UNWIND`
+    /// lowered as a batch), which name vertices only while the cell's ids are
+    /// pinned: `execute_batch` refuses it once the cell is marked
+    /// (`keys::shared_integer_ids`), and the client runs the statement instead.
+    #[cfg_attr(feature = "query-transport", serde(default))]
+    batch_ids_are_integer_ids: bool,
     #[cfg_attr(feature = "query-transport", serde(skip, default))]
     pub cancellation_token: Option<QueryCancellationToken>,
     #[cfg(feature = "opencypher")]
@@ -310,9 +336,11 @@ impl QueryContext {
             read_epoch: None,
             result_window: QueryWindow::default(),
             parameters: BTreeMap::new(),
+            composite_parameters: BTreeMap::new(),
             max_runtime_ms: None,
             max_result_bytes: None,
             refreshed_reader: false,
+            batch_ids_are_integer_ids: false,
             cancellation_token: None,
             #[cfg(feature = "opencypher")]
             validated_read: None,
@@ -334,8 +362,18 @@ impl QueryContext {
         self
     }
 
+    /// Adds list and map parameters; scalars belong in `with_parameters`.
+    pub fn with_composite_parameters(
+        mut self,
+        parameters: impl IntoIterator<Item = (String, QueryParameterValue)>,
+    ) -> Self {
+        self.composite_parameters.extend(parameters);
+        self
+    }
+
     pub fn with_parameter(mut self, name: impl Into<String>, value: VertexPropertyValue) -> Self {
-        self.parameters.insert(name.into(), value);
+        self.parameters
+            .insert(name.into(), canonical_parameter_value(value));
         self
     }
 
@@ -343,7 +381,11 @@ impl QueryContext {
         mut self,
         parameters: impl IntoIterator<Item = (String, VertexPropertyValue)>,
     ) -> Self {
-        self.parameters.extend(parameters);
+        self.parameters.extend(
+            parameters
+                .into_iter()
+                .map(|(name, value)| (name, canonical_parameter_value(value))),
+        );
         self
     }
 
@@ -367,6 +409,19 @@ impl QueryContext {
     #[cfg(feature = "opencypher")]
     pub(crate) fn uses_refreshed_reader(&self) -> bool {
         self.refreshed_reader
+    }
+
+    /// See `batch_ids_are_integer_ids`.
+    #[cfg(feature = "client-api")]
+    #[cfg(feature = "opencypher")]
+    pub(crate) fn with_batch_ids_as_integer_ids(mut self) -> Self {
+        self.batch_ids_are_integer_ids = true;
+        self
+    }
+
+    #[cfg(feature = "opencypher")]
+    pub(crate) fn batch_ids_are_integer_ids(&self) -> bool {
+        self.batch_ids_are_integer_ids
     }
 
     pub fn with_cancellation_token(mut self, token: QueryCancellationToken) -> Self {
@@ -675,6 +730,12 @@ pub enum QueryValue {
     Property(VertexPropertyValue),
     List(Vec<QueryValue>),
     Path(Box<QueryPath>),
+    /// A whole node, from `RETURN n` or `collect(n)`.
+    Node(Box<QueryPathNode>),
+    /// A whole relationship, from `RETURN r` or `collect(r)`.
+    Relationship(Box<QueryPathRelationship>),
+    /// A map, from `properties(n)`.
+    Map(BTreeMap<String, QueryValue>),
 }
 
 #[cfg_attr(
@@ -702,6 +763,45 @@ impl QueryRow {
 }
 
 impl QueryValue {
+    /// A stored property as a query value: a stored list is a list of values,
+    /// so `size(n.tags)`, `x IN n.tags` and `n.tags[0]` see a list.
+    pub fn from_property(value: VertexPropertyValue) -> Self {
+        match value {
+            VertexPropertyValue::List(values) => {
+                Self::List(values.into_iter().map(Self::from_property).collect())
+            }
+            value => Self::Property(value),
+        }
+    }
+
+    /// The value as a storable property: a scalar, or a homogeneous list of
+    /// scalars without nulls (Neo4j's rule). `None` for what cannot be stored
+    /// (null, a node, a map, a mixed list).
+    pub fn to_property(&self) -> Option<VertexPropertyValue> {
+        match self {
+            Self::VertexId(value) | Self::Count(value) => {
+                Some(VertexPropertyValue::Integer(*value))
+            }
+            Self::Float(value) => Some(VertexPropertyValue::Float(*value)),
+            Self::Bool(value) => Some(VertexPropertyValue::Bool(*value)),
+            Self::Property(VertexPropertyValue::List(values)) => {
+                VertexPropertyValue::list(values.clone())
+            }
+            Self::Property(value) => Some(value.clone()),
+            Self::List(values) => VertexPropertyValue::list(
+                values
+                    .iter()
+                    .map(|value| match value {
+                        Self::List(_) => None,
+                        value => value.to_property(),
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+            Self::Null | Self::Path(_) | Self::Node(_) | Self::Relationship(_) | Self::Map(_) => {
+                None
+            }
+        }
+    }
     #[cfg(feature = "opencypher")]
     pub(crate) fn estimated_resident_bytes(&self) -> u64 {
         let inline = std::mem::size_of::<Self>() as u64;
@@ -713,6 +813,21 @@ impl QueryValue {
                 total.saturating_add(value.estimated_resident_bytes())
             }),
             Self::Path(path) => path.estimated_resident_bytes(),
+            Self::Node(node) => QueryPath {
+                nodes: vec![node.as_ref().clone()],
+                relationships: Vec::new(),
+            }
+            .estimated_resident_bytes(),
+            Self::Relationship(relationship) => QueryPath {
+                nodes: Vec::new(),
+                relationships: vec![relationship.as_ref().clone()],
+            }
+            .estimated_resident_bytes(),
+            Self::Map(values) => values.iter().fold(inline, |total, (key, value)| {
+                total
+                    .saturating_add(key.len() as u64)
+                    .saturating_add(value.estimated_resident_bytes())
+            }),
             Self::Null
             | Self::VertexId(_)
             | Self::Count(_)
@@ -755,6 +870,68 @@ fn property_map_resident_bytes(properties: &BTreeMap<String, VertexPropertyValue
     })
 }
 
+/// What a write statement changed, as Bolt reports it to drivers
+/// (`SummaryCounters`): nodes and relationships created and deleted, and net
+/// label and property changes. A property set to the value it had is not a
+/// change here, where Neo4j counts the assignment.
+#[cfg_attr(
+    feature = "query-transport",
+    derive(serde::Deserialize, serde::Serialize)
+)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WriteCounters {
+    pub nodes_created: u64,
+    pub nodes_deleted: u64,
+    pub relationships_created: u64,
+    pub relationships_deleted: u64,
+    pub properties_set: u64,
+    pub labels_added: u64,
+    pub labels_removed: u64,
+    #[cfg_attr(feature = "query-transport", serde(default))]
+    pub indexes_added: u64,
+    #[cfg_attr(feature = "query-transport", serde(default))]
+    pub indexes_removed: u64,
+    #[cfg_attr(feature = "query-transport", serde(default))]
+    pub constraints_added: u64,
+    #[cfg_attr(feature = "query-transport", serde(default))]
+    pub constraints_removed: u64,
+}
+
+impl WriteCounters {
+    pub fn add(&mut self, other: &Self) {
+        self.nodes_created += other.nodes_created;
+        self.nodes_deleted += other.nodes_deleted;
+        self.relationships_created += other.relationships_created;
+        self.relationships_deleted += other.relationships_deleted;
+        self.properties_set += other.properties_set;
+        self.labels_added += other.labels_added;
+        self.labels_removed += other.labels_removed;
+        self.indexes_added += other.indexes_added;
+        self.indexes_removed += other.indexes_removed;
+        self.constraints_added += other.constraints_added;
+        self.constraints_removed += other.constraints_removed;
+    }
+
+    /// Bolt's stats keys with their nonzero counts, as Neo4j sends them.
+    pub fn bolt_stats(&self) -> impl Iterator<Item = (&'static str, u64)> {
+        [
+            ("nodes-created", self.nodes_created),
+            ("nodes-deleted", self.nodes_deleted),
+            ("relationships-created", self.relationships_created),
+            ("relationships-deleted", self.relationships_deleted),
+            ("properties-set", self.properties_set),
+            ("labels-added", self.labels_added),
+            ("labels-removed", self.labels_removed),
+            ("indexes-added", self.indexes_added),
+            ("indexes-removed", self.indexes_removed),
+            ("constraints-added", self.constraints_added),
+            ("constraints-removed", self.constraints_removed),
+        ]
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+    }
+}
+
 #[cfg_attr(
     feature = "query-transport",
     derive(serde::Deserialize, serde::Serialize)
@@ -765,6 +942,13 @@ pub struct QueryResultSet {
     pub rows: Vec<QueryRow>,
     pub read_epoch: Option<StorageSequence>,
     pub storage_sequence: Option<crate::StorageSequence>,
+    /// Whether a write statement changed anything: `Some` only for writes,
+    /// reported to drivers as Bolt's `contains-updates`.
+    #[cfg_attr(feature = "query-transport", serde(default))]
+    pub contains_updates: Option<bool>,
+    /// A write statement's `WriteCounters`.
+    #[cfg_attr(feature = "query-transport", serde(default))]
+    pub write_counters: WriteCounters,
 }
 
 impl PartialEq for QueryResultSet {
@@ -783,7 +967,19 @@ impl QueryResultSet {
             rows,
             read_epoch: None,
             storage_sequence: None,
+            contains_updates: None,
+            write_counters: WriteCounters::default(),
         }
+    }
+
+    pub fn with_contains_updates(mut self, contains_updates: bool) -> Self {
+        self.contains_updates = Some(contains_updates);
+        self
+    }
+
+    pub fn with_write_counters(mut self, write_counters: WriteCounters) -> Self {
+        self.write_counters = write_counters;
+        self
     }
 
     pub fn with_read_epoch(mut self, read_epoch: StorageSequence) -> Self {
@@ -835,6 +1031,13 @@ pub struct QueryResultPage {
     pub columns: Vec<QueryColumn>,
     pub rows: Vec<QueryRow>,
     pub next_cursor: Option<QueryCursorToken>,
+    /// Whether a write statement changed anything: `Some` only for writes,
+    /// reported to drivers as Bolt's `contains-updates`.
+    #[cfg_attr(feature = "query-transport", serde(default))]
+    pub contains_updates: Option<bool>,
+    /// A write statement's `WriteCounters`.
+    #[cfg_attr(feature = "query-transport", serde(default))]
+    pub write_counters: WriteCounters,
 }
 
 impl QueryResultPage {
@@ -847,7 +1050,19 @@ impl QueryResultPage {
             columns,
             rows,
             next_cursor,
+            contains_updates: None,
+            write_counters: WriteCounters::default(),
         }
+    }
+
+    pub fn with_contains_updates(mut self, contains_updates: bool) -> Self {
+        self.contains_updates = Some(contains_updates);
+        self
+    }
+
+    pub fn with_write_counters(mut self, write_counters: WriteCounters) -> Self {
+        self.write_counters = write_counters;
+        self
     }
 }
 
@@ -860,6 +1075,25 @@ pub struct QueryMutationResult {
     pub updated_vertices: u64,
     pub updated_relationships: u64,
     pub noops: u64,
+}
+
+impl QueryMutationResult {
+    /// Both results' counts together: one statement's parts.
+    pub fn merged(self, other: Self) -> Self {
+        Self {
+            matched_rows: self.matched_rows.saturating_add(other.matched_rows),
+            created_edges: self.created_edges.saturating_add(other.created_edges),
+            created_relationships: self
+                .created_relationships
+                .saturating_add(other.created_relationships),
+            deleted_edges: self.deleted_edges.saturating_add(other.deleted_edges),
+            updated_vertices: self.updated_vertices.saturating_add(other.updated_vertices),
+            updated_relationships: self
+                .updated_relationships
+                .saturating_add(other.updated_relationships),
+            noops: self.noops.saturating_add(other.noops),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

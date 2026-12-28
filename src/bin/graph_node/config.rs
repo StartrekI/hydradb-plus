@@ -22,22 +22,33 @@ pub struct RuntimeConfig {
     pub data_path: String,
     pub data_cache_dir: PathBuf,
     pub data_cache_bytes: usize,
+    pub data_cache_part_bytes: usize,
+    /// In-memory data-block cache shared by every scope.
+    pub block_cache_bytes: u64,
+    /// In-memory metadata (SST index and filter) cache shared by every scope.
+    pub meta_cache_bytes: u64,
     pub reader_wal_replay_concurrency: usize,
     pub l0_sst_size_bytes: usize,
     pub max_unflushed_bytes: usize,
     pub max_wal_flushes_before_l0_flush: u64,
     pub l0_flush_parallelism: usize,
+    /// `GRAPH_FEATURE_LEVEL`: raise each store to this storage feature level
+    /// (`1` upstream-readable, `2` zstd); unset keeps what each store records.
+    pub feature_level: Option<u32>,
     pub max_matrix_adjacencies: usize,
     pub max_matrix_adjacency_bytes: usize,
     pub max_graphblas_matrices: usize,
     pub max_graphblas_bytes: usize,
     pub sparse_kernel: SparseKernelBackend,
     pub max_relationship_rows_bytes: usize,
+    pub max_native_path_result_bytes: usize,
     pub max_source_relationship_rows_bytes: usize,
     pub max_relationship_property_rows_bytes: usize,
     pub max_concurrent_hydrations: usize,
     pub max_concurrent_matrix_compilations: usize,
     pub max_open_scopes: usize,
+    /// Close a scope nobody has used for this long; zero disables.
+    pub scope_idle_timeout: Duration,
     pub index_discovery_interval: Duration,
     pub heartbeat_interval: Duration,
     pub heartbeat_timeout: Duration,
@@ -52,6 +63,20 @@ pub struct RuntimeConfig {
     pub allow_plaintext: bool,
     pub max_concurrent_queries: usize,
     pub max_query_scan_edges: u64,
+    /// Deepest explicit variable-length range (`*1..20`) and path procedure
+    /// `maxLen`; 1–254 (255 is the unbounded `*` sentinel).
+    pub max_traversal_hops: u8,
+    pub early_lock_release: bool,
+    /// `GRAPH_GENERAL_PATH_ONLY`: every statement on the general path, each
+    /// fast path declining — for differential testing, never production.
+    pub general_path_only: bool,
+    pub max_query_intermediate_rows: usize,
+    pub max_query_memory_bytes: u64,
+    pub max_total_query_memory_bytes: u64,
+    pub max_transaction_write_bytes: u64,
+    pub max_total_transaction_write_bytes: u64,
+    pub max_write_lock_wait_ms: u64,
+    pub max_query_index_candidates: usize,
     pub max_query_runtime_ms: u64,
     pub max_server_cursors: usize,
     pub max_cursor_buffer_bytes: u64,
@@ -59,6 +84,10 @@ pub struct RuntimeConfig {
     pub max_bolt_connections: usize,
     pub bolt_authentication_timeout: Duration,
     pub bolt_idle_timeout: Duration,
+    pub bolt_transaction_timeout: Duration,
+    pub bolt_max_transaction_timeout: Duration,
+    /// Zero: an explicit transaction is never ended for idling.
+    pub bolt_idle_in_transaction_timeout: Duration,
     pub bolt_max_connection_age: Duration,
     pub default_page_size: usize,
     pub graceful_shutdown_timeout: Duration,
@@ -156,6 +185,25 @@ impl RuntimeConfig {
                 "GRAPH_DATA_CACHE_BYTES",
                 8 * 1024 * 1024 * 1024,
             )?,
+            data_cache_part_bytes: {
+                let part = parse_usize(&values, "GRAPH_DATA_CACHE_PART_BYTES", 4 * 1024 * 1024)?;
+                if part % 1024 != 0 {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "GRAPH_DATA_CACHE_PART_BYTES must be a multiple of 1024, got {part}"
+                        ),
+                    )
+                    .into());
+                }
+                part
+            },
+            block_cache_bytes: parse_u64(&values, "GRAPH_BLOCK_CACHE_BYTES", 512 * 1024 * 1024)?,
+            meta_cache_bytes: parse_u64(
+                &values,
+                "GRAPH_META_CACHE_BYTES",
+                slatedb_graph_kernel::DEFAULT_META_CACHE_BYTES,
+            )?,
             reader_wal_replay_concurrency: parse_usize(
                 &values,
                 "GRAPH_READER_WAL_REPLAY_CONCURRENCY",
@@ -173,6 +221,13 @@ impl RuntimeConfig {
                 GraphStorageMemoryConfig::DEFAULT_MAX_WAL_FLUSHES_BEFORE_L0_FLUSH,
             )?,
             l0_flush_parallelism: parse_usize(&values, "GRAPH_L0_FLUSH_PARALLELISM", 1)?,
+            // Out of range reads as a level no binary knows, which opening refuses.
+            feature_level: if values.contains_key("GRAPH_FEATURE_LEVEL") {
+                let level = parse_u64(&values, "GRAPH_FEATURE_LEVEL", 0)?;
+                Some(u32::try_from(level).unwrap_or(u32::MAX))
+            } else {
+                None
+            },
             max_matrix_adjacencies: parse_usize_allow_zero(
                 &values,
                 "GRAPH_MAX_MATRIX_ADJACENCIES",
@@ -199,6 +254,11 @@ impl RuntimeConfig {
                 "GRAPH_MAX_RELATIONSHIP_ROWS_BYTES",
                 8 * 1024 * 1024,
             )?,
+            max_native_path_result_bytes: parse_usize_allow_zero(
+                &values,
+                "GRAPH_MAX_NATIVE_PATH_RESULT_BYTES",
+                8 * 1024 * 1024,
+            )?,
             max_source_relationship_rows_bytes: parse_usize_allow_zero(
                 &values,
                 "GRAPH_MAX_SOURCE_RELATIONSHIP_ROWS_BYTES",
@@ -215,7 +275,19 @@ impl RuntimeConfig {
                 "GRAPH_MAX_CONCURRENT_MATRIX_COMPILATIONS",
                 1,
             )?,
-            max_open_scopes: parse_usize(&values, "GRAPH_MAX_OPEN_SCOPES", 8)?,
+            // 8 refused most requests once 9+ tenants were busy (K7: 72-98%
+            // errors). An idle open scope measured under 1 MiB; the bound is
+            // each scope's memtable (`max_unflushed_bytes`, 64 MiB), so 32 caps
+            // that at 2 GiB in the worst case of 32 tenants all writing.
+            max_open_scopes: parse_usize(&values, "GRAPH_MAX_OPEN_SCOPES", 32)?,
+            // An open scope polls S3 (~200 requests a minute) used or not; a
+            // reopen costs ~450 requests, so closing pays off after ~2-3
+            // idle minutes. Five is Neon's default suspend-on-idle.
+            scope_idle_timeout: Duration::from_millis(parse_u64(
+                &values,
+                "GRAPH_SCOPE_IDLE_TIMEOUT_MS",
+                300_000,
+            )?),
             index_discovery_interval: parse_duration(
                 &values,
                 "GRAPH_INDEX_DISCOVERY_INTERVAL_MS",
@@ -238,6 +310,48 @@ impl RuntimeConfig {
             allow_plaintext,
             max_concurrent_queries: parse_usize(&values, "GRAPH_MAX_CONCURRENT_QUERIES", 256)?,
             max_query_scan_edges: parse_u64(&values, "GRAPH_MAX_QUERY_SCAN_EDGES", 1_000_000)?,
+            max_traversal_hops: parse_traversal_hops(&values)?,
+            // On by default since 2026-10-06: Docker write suite at 32 clients
+            // set_property 325 -> 2,362 and merge_vertex 234 -> 922 writes/s;
+            // B1 0 torn reads; C8/C9 0 acknowledged writes lost with it on.
+            early_lock_release: parse_bool(&values, "GRAPH_EARLY_LOCK_RELEASE", true)?,
+            general_path_only: parse_bool(&values, "GRAPH_GENERAL_PATH_ONLY", false)?,
+            max_query_intermediate_rows: parse_usize(
+                &values,
+                "GRAPH_MAX_QUERY_INTERMEDIATE_ROWS",
+                GraphLimits::default().max_query_intermediate_rows,
+            )?,
+            max_query_memory_bytes: parse_u64(
+                &values,
+                "GRAPH_MAX_QUERY_MEMORY_BYTES",
+                GraphLimits::default().max_query_memory_bytes,
+            )?,
+            max_total_query_memory_bytes: parse_u64(
+                &values,
+                "GRAPH_MAX_TOTAL_QUERY_MEMORY_BYTES",
+                GraphLimits::default().max_total_query_memory_bytes,
+            )?,
+            max_transaction_write_bytes: parse_u64(
+                &values,
+                "GRAPH_MAX_TRANSACTION_WRITE_BYTES",
+                GraphLimits::default().max_transaction_write_bytes,
+            )?,
+            max_total_transaction_write_bytes: parse_u64(
+                &values,
+                "GRAPH_MAX_TOTAL_TRANSACTION_WRITE_BYTES",
+                GraphLimits::default().max_total_transaction_write_bytes,
+            )?,
+            // 0: wait (bounded by the holder's transaction timeouts).
+            max_write_lock_wait_ms: parse_u64_or_zero(
+                &values,
+                "GRAPH_MAX_WRITE_LOCK_WAIT_MS",
+                GraphLimits::default().max_write_lock_wait_ms.unwrap_or(0),
+            )?,
+            max_query_index_candidates: parse_usize(
+                &values,
+                "GRAPH_MAX_QUERY_INDEX_CANDIDATES",
+                GraphLimits::default().max_query_index_candidates,
+            )?,
             max_query_runtime_ms: parse_u64(&values, "GRAPH_MAX_QUERY_RUNTIME_MS", 30_000)?,
             max_server_cursors: parse_usize(&values, "GRAPH_MAX_SERVER_CURSORS", 1_024)?,
             max_cursor_buffer_bytes: parse_u64(
@@ -257,6 +371,21 @@ impl RuntimeConfig {
                 "GRAPH_BOLT_IDLE_TIMEOUT_MS",
                 15 * 60 * 1_000,
             )?,
+            bolt_transaction_timeout: parse_duration(
+                &values,
+                "GRAPH_BOLT_TRANSACTION_TIMEOUT_MS",
+                60_000,
+            )?,
+            bolt_max_transaction_timeout: parse_duration(
+                &values,
+                "GRAPH_BOLT_MAX_TRANSACTION_TIMEOUT_MS",
+                600_000,
+            )?,
+            bolt_idle_in_transaction_timeout: Duration::from_millis(parse_u64_or_zero(
+                &values,
+                "GRAPH_BOLT_IDLE_IN_TRANSACTION_TIMEOUT_MS",
+                5_000,
+            )?),
             bolt_max_connection_age: parse_duration(
                 &values,
                 "GRAPH_BOLT_MAX_CONNECTION_AGE_MS",
@@ -277,6 +406,15 @@ impl RuntimeConfig {
         let mut options = GraphOpenOptions::default();
         options.limits = GraphLimits {
             max_query_scan_edges: self.max_query_scan_edges,
+            max_traversal_hops: self.max_traversal_hops,
+            max_query_intermediate_rows: self.max_query_intermediate_rows,
+            max_query_memory_bytes: self.max_query_memory_bytes,
+            max_total_query_memory_bytes: self.max_total_query_memory_bytes,
+            max_transaction_write_bytes: self.max_transaction_write_bytes,
+            max_total_transaction_write_bytes: self.max_total_transaction_write_bytes,
+            max_write_lock_wait_ms: (self.max_write_lock_wait_ms > 0)
+                .then_some(self.max_write_lock_wait_ms),
+            max_query_index_candidates: self.max_query_index_candidates,
             max_query_runtime_ms: Some(self.max_query_runtime_ms),
             ..GraphLimits::default()
         };
@@ -285,7 +423,11 @@ impl RuntimeConfig {
             self.data_cache_bytes,
         );
         options.cache.reader_wal_replay_concurrency = self.reader_wal_replay_concurrency;
-        options.durability = GraphDurabilityConfig::default();
+        options.cache.object_store_cache_part_bytes = Some(self.data_cache_part_bytes);
+        options.cache.block_cache_bytes = Some(self.block_cache_bytes);
+        options.cache.meta_cache_bytes = Some(self.meta_cache_bytes);
+        options.durability =
+            GraphDurabilityConfig::default().with_early_lock_release(self.early_lock_release);
         options.cache_policy = {
             let mut cache_policy = GraphCachePolicy::default();
             cache_policy.max_matrix_adjacencies = self.max_matrix_adjacencies;
@@ -306,22 +448,36 @@ impl RuntimeConfig {
                 max_unflushed_bytes: self.max_unflushed_bytes,
                 max_wal_flushes_before_l0_flush: self.max_wal_flushes_before_l0_flush,
                 l0_flush_parallelism: self.l0_flush_parallelism,
+                feature_level: self.feature_level,
             },
             max_matrix_adjacency_bytes: self.max_matrix_adjacency_bytes,
             max_graphblas_bytes: self.max_graphblas_bytes,
             max_relationship_rows_bytes: self.max_relationship_rows_bytes,
             max_source_relationship_rows_bytes: self.max_source_relationship_rows_bytes,
             max_relationship_property_rows_bytes: self.max_relationship_property_rows_bytes,
+            max_native_path_result_bytes: self.max_native_path_result_bytes,
             max_concurrent_matrix_compilations: self.max_concurrent_matrix_compilations,
         }
     }
 
     pub fn read_auth_token(&self) -> ConfigResult<String> {
-        let token = std::fs::read_to_string(&self.auth_token_file)?
+        // Named, like every other setting: a bare io error reached operators as
+        // `Os { code: 21, kind: IsADirectory }` with no path. The kind is kept,
+        // since NotFound (unmounted secret) and IsADirectory are different mistakes.
+        let path = self.auth_token_file.display();
+        let token = std::fs::read_to_string(&self.auth_token_file)
+            .map_err(|err| {
+                Error::new(
+                    err.kind(),
+                    format!("cannot read GRAPH_AUTH_TOKEN_FILE at {path}: {err}"),
+                )
+            })?
             .trim()
             .to_string();
         if token.len() < 32 || token.eq_ignore_ascii_case("change-me") {
-            return invalid("graph auth token must contain at least 32 non-placeholder characters");
+            return invalid(format!(
+                "graph auth token at {path} (GRAPH_AUTH_TOKEN_FILE) must contain at least 32 non-placeholder characters"
+            ));
         }
         Ok(token)
     }
@@ -366,6 +522,17 @@ fn parse_duration(
     Ok(Duration::from_millis(millis))
 }
 
+/// `parse_u64` for a setting where zero means off.
+fn parse_u64_or_zero(
+    values: &BTreeMap<String, String>,
+    name: &str,
+    default: u64,
+) -> ConfigResult<u64> {
+    Ok(value(values, name, &default.to_string())
+        .parse::<u64>()
+        .map_err(|err| Error::new(ErrorKind::InvalidInput, format!("invalid {name}: {err}")))?)
+}
+
 fn parse_u64(values: &BTreeMap<String, String>, name: &str, default: u64) -> ConfigResult<u64> {
     let raw = value(values, name, &default.to_string());
     let parsed = raw
@@ -375,6 +542,20 @@ fn parse_u64(values: &BTreeMap<String, String>, name: &str, default: u64) -> Con
         return invalid(format!("{name} must be greater than zero"));
     }
     Ok(parsed)
+}
+
+fn parse_traversal_hops(values: &BTreeMap<String, String>) -> ConfigResult<u8> {
+    let name = "GRAPH_MAX_TRAVERSAL_HOPS";
+    let hops = parse_u64(
+        values,
+        name,
+        u64::from(GraphLimits::default().max_traversal_hops),
+    )?;
+    // `u8::MAX` is the unbounded `*` range's sentinel (`UNBOUNDED_HOPS`).
+    match u8::try_from(hops) {
+        Ok(hops) if hops < u8::MAX => Ok(hops),
+        _ => invalid(format!("{name} must be at most {}", u8::MAX - 1)),
+    }
 }
 
 fn parse_usize(
@@ -463,6 +644,14 @@ fn parse_node_addresses(
         })?;
         let node_id = node_id.trim();
         let address = address.trim();
+        // Every consumer connects to these addresses: a missing or
+        // non-numeric port is a startup error, not a peer that silently
+        // drops out of routing later (upstream a2c59a6).
+        if !address.is_empty() && !is_host_port(address) {
+            return invalid(format!(
+                "GRAPH_BOLT_NODE_ADDRESSES address `{address}` must be host:port with a numeric port"
+            ));
+        }
         if node_id.is_empty()
             || address.is_empty()
             || addresses
@@ -480,6 +669,16 @@ fn parse_node_addresses(
     Ok(addresses)
 }
 
+/// `host:port` with a numeric port; an IPv6 host must be bracketed, or its
+/// last segment would read as the port.
+fn is_host_port(address: &str) -> bool {
+    let Some((host, port)) = address.rsplit_once(':') else {
+        return false;
+    };
+    let bare_ipv6 = host.contains(':') && !(host.starts_with('[') && host.ends_with(']'));
+    !host.is_empty() && !bare_ipv6 && port.parse::<u16>().is_ok()
+}
+
 fn invalid<T>(message: impl Into<String>) -> ConfigResult<T> {
     Err(Error::new(ErrorKind::InvalidInput, message.into()).into())
 }
@@ -487,6 +686,29 @@ fn invalid<T>(message: impl Into<String>) -> ConfigResult<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A token file that cannot be read names its path and setting, and keeps
+    /// the io error's kind.
+    #[test]
+    fn an_unreadable_auth_token_file_is_named() {
+        let dir = std::env::temp_dir().join(format!("graph-token-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let values = BTreeMap::from([
+            ("GRAPH_ALLOW_PLAINTEXT".to_string(), "true".to_string()),
+            (
+                "GRAPH_AUTH_TOKEN_FILE".to_string(),
+                dir.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let error = RuntimeConfig::from_values(values)
+            .unwrap()
+            .read_auth_token()
+            .unwrap_err()
+            .to_string();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(error.contains("GRAPH_AUTH_TOKEN_FILE"), "{error}");
+        assert!(error.contains(&*dir.to_string_lossy()), "{error}");
+    }
 
     #[test]
     fn production_runtime_requires_tls() {
@@ -500,15 +722,20 @@ mod tests {
         let values = BTreeMap::from([("GRAPH_ALLOW_PLAINTEXT".to_string(), "true".to_string())]);
         let config = RuntimeConfig::from_values(values).unwrap();
         assert_eq!(config.max_query_scan_edges, 1_000_000);
+        assert_eq!(config.max_query_intermediate_rows, 250_000);
+        assert!(config.early_lock_release);
+        assert!(config.graph_open_options().durability.early_lock_release);
+        assert_eq!(config.max_query_index_candidates, 250_000);
         assert_eq!(config.max_query_runtime_ms, 30_000);
         assert_eq!(config.max_server_cursors, 1_024);
         assert_eq!(config.max_cursor_buffer_bytes, 64 * 1024 * 1024);
         assert_eq!(config.cursor_ttl, Duration::from_secs(60));
         assert_eq!(config.l0_sst_size_bytes, 16 * 1024 * 1024);
         assert_eq!(config.max_unflushed_bytes, 64 * 1024 * 1024);
-        assert_eq!(config.max_wal_flushes_before_l0_flush, 128);
+        assert_eq!(config.max_wal_flushes_before_l0_flush, 1_024);
         assert_eq!(config.max_concurrent_hydrations, 2);
-        assert_eq!(config.max_open_scopes, 8);
+        assert_eq!(config.max_open_scopes, 32);
+        assert_eq!(config.scope_idle_timeout, Duration::from_secs(300));
         assert_eq!(config.reader_wal_replay_concurrency, 16);
         assert_eq!(config.index_discovery_interval, Duration::from_secs(5));
         assert_eq!(config.heartbeat_interval, Duration::from_secs(5));
@@ -517,6 +744,23 @@ mod tests {
         assert_eq!(config.bolt_authentication_timeout, Duration::from_secs(30));
         assert_eq!(config.bolt_idle_timeout, Duration::from_secs(15 * 60));
         assert_eq!(config.bolt_max_connection_age, Duration::from_secs(60 * 60));
+        assert_eq!(config.bolt_transaction_timeout, Duration::from_secs(60));
+        assert_eq!(
+            config.bolt_max_transaction_timeout,
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            config.bolt_idle_in_transaction_timeout,
+            Duration::from_secs(5)
+        );
+        assert_eq!(config.max_write_lock_wait_ms, 30_000);
+        assert_eq!(config.max_transaction_write_bytes, 256 << 20);
+        assert_eq!(config.max_total_transaction_write_bytes, 1 << 30);
+        assert_eq!(config.max_native_path_result_bytes, 8 * 1024 * 1024);
+        assert_eq!(
+            config.graph_memory_config().max_native_path_result_bytes,
+            8 * 1024 * 1024
+        );
         let memory = config.graph_memory_config();
         assert_eq!(memory.max_graphblas_bytes, 128 * 1024 * 1024);
         assert_eq!(memory.max_matrix_adjacency_bytes, 0);
@@ -551,6 +795,38 @@ mod tests {
         let config = RuntimeConfig::from_values(values).unwrap();
         assert_eq!(config.max_query_scan_edges, 64);
         assert_eq!(config.graph_open_options().limits.max_query_scan_edges, 64);
+    }
+
+    #[test]
+    fn graph_node_config_applies_query_row_and_candidate_limits() {
+        let values = BTreeMap::from([
+            ("GRAPH_ALLOW_PLAINTEXT".to_string(), "true".to_string()),
+            (
+                "GRAPH_MAX_QUERY_INTERMEDIATE_ROWS".to_string(),
+                "5000000".to_string(),
+            ),
+            (
+                "GRAPH_MAX_QUERY_INDEX_CANDIDATES".to_string(),
+                "1000000".to_string(),
+            ),
+        ]);
+        let limits = RuntimeConfig::from_values(values)
+            .unwrap()
+            .graph_open_options()
+            .limits;
+        assert_eq!(limits.max_query_intermediate_rows, 5_000_000);
+        assert_eq!(limits.max_query_index_candidates, 1_000_000);
+        assert_eq!(limits.max_traversal_hops, 16);
+        let hops = |value: &str| {
+            RuntimeConfig::from_values(BTreeMap::from([
+                ("GRAPH_ALLOW_PLAINTEXT".to_string(), "true".to_string()),
+                ("GRAPH_MAX_TRAVERSAL_HOPS".to_string(), value.to_string()),
+            ]))
+            .map(|config| config.graph_open_options().limits.max_traversal_hops)
+        };
+        assert_eq!(hops("20").unwrap(), 20);
+        assert!(hops("255").is_err());
+        assert!(hops("0").is_err());
     }
 
     #[test]
@@ -613,16 +889,16 @@ mod tests {
     fn graph_node_config_selects_the_sparse_kernel() {
         let base = || BTreeMap::from([("GRAPH_ALLOW_PLAINTEXT".to_string(), "true".to_string())]);
         let config = RuntimeConfig::from_values(base()).unwrap();
-        assert_eq!(config.sparse_kernel, SparseKernelBackend::SuiteSparse);
+        assert_eq!(config.sparse_kernel, SparseKernelBackend::CompactCsc);
         assert_eq!(
             config.graph_open_options().cache_policy.sparse_kernel,
-            SparseKernelBackend::SuiteSparse
+            SparseKernelBackend::CompactCsc
         );
 
         let mut values = base();
-        values.insert("GRAPH_SPARSE_KERNEL".to_string(), "Compact".to_string());
+        values.insert("GRAPH_SPARSE_KERNEL".to_string(), "SuiteSparse".to_string());
         let config = RuntimeConfig::from_values(values).unwrap();
-        assert_eq!(config.sparse_kernel, SparseKernelBackend::CompactCsc);
+        assert_eq!(config.sparse_kernel, SparseKernelBackend::SuiteSparse);
 
         let mut values = base();
         values.insert("GRAPH_SPARSE_KERNEL".to_string(), "ADJACENCY".to_string());
@@ -723,5 +999,22 @@ mod tests {
         assert_eq!(memory.max_relationship_rows_bytes, 0);
         assert_eq!(memory.max_source_relationship_rows_bytes, 0);
         assert_eq!(memory.max_relationship_property_rows_bytes, 0);
+    }
+
+    /// Node addresses must be host:port with a numeric port; a bracketed
+    /// IPv6 host is accepted (upstream a2c59a6).
+    #[test]
+    fn node_addresses_need_a_numeric_port() {
+        let parse = |raw: &str| parse_node_addresses(&BTreeMap::new(), raw);
+        assert!(parse("node-0=127.0.0.1:7687, node-1=[::1]:7688").is_ok());
+        for bad in [
+            "node-0=127.0.0.1",
+            "node-0=host:bolt",
+            "node-0=:7687",
+            "node-0=2001:db8::1",
+            "node-0=host:99999",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 }

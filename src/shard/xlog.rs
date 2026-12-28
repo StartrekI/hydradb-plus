@@ -163,7 +163,7 @@ impl GraphShard {
         let edge_type = generation.edge_type.as_str();
         self.ensure_write_authority(cell_id, "gc_topology_changelog")?;
         let _permit = self.acquire_gc_permit("gc_topology_changelog").await?;
-        let _writer = self.writer_lane(cell_id).lock().await;
+        let _writer = self.lock_writer_lane(cell_id).await;
 
         let low_key = keys::xlog_low_water(cell_id, edge_type);
         let low_water = match self.read_remote(&low_key).await? {

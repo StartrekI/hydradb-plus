@@ -15,6 +15,8 @@ exclude = ["docs"]
 # use site, and features listed here are a floor a member can add to but never
 # subtract from — so what is recorded below is the union across all use sites.
 [workspace.dependencies]
+arc-swap = "1.9"
+twox-hash = { version = "2.1", default-features = false, features = ["alloc", "xxhash3_64"] }
 async-trait = "0.1"
 axum = "0.8.9"
 axum-server = { version = "0.8.0", default-features = false, features = ["tls-rustls-no-provider"] }
@@ -27,6 +29,14 @@ bytes = "1"
 # compiles only because something else happens to turn a feature on breaks the
 # day that something else stops.
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+# IANA zones for Cypher datetimes like `…[Europe/Stockholm]`.
+chrono-tz = { version = "0.10", default-features = false }
+# Cypher `=~`, already locked through bindgen's build dependency.
+regex = "1.13"
+# Already in the tree (through `url` and `idna`), with the same baked
+# Unicode data: Cypher's `normalize()`.
+icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
+foyer = "0.22.3"
 futures = "0.3"
 libcypher-parser-sys = "0.6.1-1"
 # The OpenTelemetry set is used only by `crates/telemetry`, behind its
@@ -61,7 +71,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 sha2 = "0.10"
-slatedb = { git = "https://github.com/usecortex/slatedb.git", rev = "c501471ea070498931f30611bfd1ad2773c3c367", default-features = false, features = ["aws", "foyer"] }
+slatedb = { git = "https://github.com/usecortex/slatedb.git", rev = "c501471ea070498931f30611bfd1ad2773c3c367", default-features = false, features = ["aws", "foyer", "zstd"] }
+slatedb-common = { git = "https://github.com/usecortex/slatedb.git", rev = "c501471ea070498931f30611bfd1ad2773c3c367" }
 subtle = "2"
 tempfile = "3"
 thiserror = "2"
@@ -84,7 +95,7 @@ publish = false
 
 [features]
 default = []
-opencypher = ["dep:libcypher-parser-sys"]
+opencypher = ["dep:libcypher-parser-sys", "dep:regex", "dep:icu_normalizer"]
 chaos-harness = []
 json-properties = ["dep:serde_json"]
 query-transport = ["opencypher", "dep:base64", "dep:serde", "dep:subtle", "json-properties", "tokio/io-util", "tokio/net"]
@@ -178,6 +189,8 @@ path = "examples/s3_bolt_benchmark_server.rs"
 required-features = ["server-runtime"]
 
 [dependencies]
+arc-swap = { workspace = true }
+twox-hash = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true, optional = true }
 axum-server = { workspace = true, optional = true }
@@ -191,13 +204,21 @@ base64 = { workspace = true, optional = true }
 # `SystemTime::now().into()` and leaning on inference to pick the conversion,
 # which is the same instant by the same clock but says so nowhere.
 chrono = { workspace = true }
+chrono-tz = { workspace = true }
+# Direct, at SlateDB's own version: HydraDB builds SlateDB's in-memory block and
+# metadata caches itself (`core/config.rs`) so it can choose their eviction
+# policy, which SlateDB's `FoyerCache` fixes at foyer's default LRU.
+foyer = { workspace = true }
 futures = { workspace = true }
 libcypher-parser-sys = { workspace = true, optional = true }
+regex = { workspace = true, optional = true }
+icu_normalizer = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rustls-pemfile = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 slatedb = { workspace = true }
+slatedb-common = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true, optional = true }

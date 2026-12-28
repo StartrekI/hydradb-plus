@@ -9,8 +9,7 @@ use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::os::raw::c_int;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
+use std::sync::{Mutex, OnceLock};
 
 #[cfg(feature = "opencypher")]
 use super::SparseTraversalCount;
@@ -48,6 +47,12 @@ const GRB_INDEX_MAX: u64 = (1_u64 << 60) - 1;
 // settable globally (or per GxB_Context), which is what `init` does below.
 const GXB_NTHREADS: c_int = 7086;
 const GXB_NTHREADS_LEGACY: c_int = 5;
+/// `GxB_JIT_C_CONTROL` and its `GxB_JIT_OFF` / `GxB_JIT_LOAD` / `GxB_JIT_ON`
+/// values (GraphBLAS v8+; older libraries have no JIT and reject the option).
+const GXB_JIT_C_CONTROL: c_int = 7029;
+const GXB_JIT_OFF: i32 = 0;
+const GXB_JIT_LOAD: i32 = 3;
+const GXB_JIT_ON: i32 = 4;
 
 #[link(name = "graphblas")]
 unsafe extern "C" {
@@ -87,6 +92,10 @@ unsafe extern "C" {
     fn GrB_Vector_free(vector: *mut GrBVector) -> GrBInfo;
     fn GrB_Descriptor_new(descriptor: *mut GrBDescriptor) -> GrBInfo;
     fn GrB_Descriptor_free(descriptor: *mut GrBDescriptor) -> GrBInfo;
+    fn GrB_Descriptor_set(descriptor: GrBDescriptor, field: c_int, value: c_int) -> GrBInfo;
+    // v7 and v8 accept GxB_NTHREADS here; v9 and later reject it, which is how
+    // `init` tells whether descriptors can carry a lease.
+    fn GxB_Desc_set_INT32(descriptor: GrBDescriptor, field: c_int, value: i32) -> GrBInfo;
     // The v9 spelling of this is GrB_Global_set_INT32 against the GrB_GLOBAL
     // handle, but neither symbol exists before v9, so naming them here fails to
     // *link* on v7 whether or not the call is reached. GxB_Global_Option_set_INT32
@@ -166,8 +175,14 @@ pub(crate) struct CompiledGraphBlasMatrix {
     canonical_in: OnceLock<CompiledCompactCscMatrix>,
     // Resolved once by the constructor and never re-read from configuration.
     kernel: SparseKernelBackend,
-    replicas: Vec<Mutex<CompiledGraphBlasMatrixInner>>,
-    next_replica: AtomicUsize,
+    /// The SuiteSparse form, one copy shared by every traversal at once
+    /// (`None` for the compact kernel). See the `Sync` impl for why that is
+    /// safe and the replicas it replaced were not needed.
+    shared: Option<CompiledGraphBlasMatrixInner>,
+    /// Scratch for the exact-hop count, one per concurrent count: taken,
+    /// used, returned. A count never waits for another traversal.
+    #[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
+    count_scratch: Mutex<Vec<GraphBlasCountScratch>>,
     #[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
     edge_count: usize,
     estimated_resident_bytes: usize,
@@ -188,8 +203,6 @@ struct CompiledGraphBlasMatrixInner {
     matrix: Option<Matrix>,
     ordinal_map: OrdinalMap,
     degree_vector: Option<Vector>,
-    #[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
-    count_scratch: Option<GraphBlasCountScratch>,
 }
 
 // Scratch buffers for the opencypher-gated inline-count path.
@@ -198,10 +211,20 @@ struct GraphBlasCountScratch {
     frontier: Vector,
     next: Vector,
     degree: Vector,
-    descriptor: Descriptor,
 }
 
+// SAFETY: the matrix and degree vector are built once and materialised
+// (`GrB_wait(…, GrB_MATERIALIZE)` in `build_transposed_matrix` and
+// `build_degree_vector`; GraphBLAS also runs in blocking mode). GraphBLAS.h on
+// GrB_MATERIALIZE: "The object can be safely be used as an input to a
+// GraphBLAS method by multiple user threads at the same time … but their
+// output matrices C must be different." Every kernel passes these only as
+// inputs; outputs are per-call vectors or a pooled `GraphBlasCountScratch`
+// that one call holds exclusively. Nothing mutates them after construction.
 unsafe impl Send for CompiledGraphBlasMatrixInner {}
+unsafe impl Sync for CompiledGraphBlasMatrixInner {}
+// SAFETY: a scratch is owned by one call at a time (popped from the pool).
+unsafe impl Send for GraphBlasCountScratch {}
 
 impl CompactOrdinalVec {
     fn from_u64(values: Vec<u64>) -> Self {
@@ -369,16 +392,14 @@ impl CompiledCompactCscMatrix {
 
         let dimension = self.dimension();
         let mut seen = vec![false; dimension];
-        let mut start_seen = vec![false; dimension];
-        let mut frontier = Vec::with_capacity(start_ordinals.len());
-        for ordinal in start_ordinals {
-            start_seen[ordinal] = true;
-            seen[ordinal] = true;
-            frontier.push(ordinal);
+        for ordinal in &start_ordinals {
+            seen[*ordinal] = true;
         }
+        let mut frontier = start_ordinals.clone();
 
         let mut next_seen = vec![0_u8; dimension];
         let mut edge_visits = 0_u64;
+        let mut reached = Vec::new();
         for depth in 1..=hops {
             let marker = depth;
             let mut next = Vec::new();
@@ -399,15 +420,17 @@ impl CompiledCompactCscMatrix {
             for dst in &next {
                 seen[*dst] = true;
             }
+            // Never a start: starts are `seen` before the first hop.
+            reached.extend_from_slice(&next);
             frontier = next;
         }
 
-        let vertices = seen
+        for ordinal in start_ordinals {
+            seen[ordinal] = false;
+        }
+        let vertices = ascending_ordinals(seen, reached)
             .into_iter()
-            .enumerate()
-            .filter_map(|(ordinal, reached)| {
-                (reached && !start_seen[ordinal]).then_some(self.vertices[ordinal])
-            })
+            .map(|ordinal| self.vertices[ordinal])
             .collect();
         Ok(SparseTraversal {
             vertices,
@@ -440,9 +463,9 @@ impl CompiledCompactCscMatrix {
         min_hops: u8,
         max_hops: u8,
     ) -> Result<SparseTraversalCount> {
-        let (result_seen, edge_visits) = self.expand_range_bitmap(starts, min_hops, max_hops)?;
+        let (_, reached, edge_visits) = self.expand_range_reached(starts, min_hops, max_hops)?;
         Ok(SparseTraversalCount {
-            vertices: result_seen.into_iter().filter(|seen| *seen).count() as u64,
+            vertices: reached.len() as u64,
             edge_visits,
             backend: SparseKernelBackend::CompactCsc,
         })
@@ -454,36 +477,35 @@ impl CompiledCompactCscMatrix {
         min_hops: u8,
         max_hops: u8,
     ) -> Result<(Vec<usize>, u64)> {
-        let (result_seen, edge_visits) = self.expand_range_bitmap(starts, min_hops, max_hops)?;
-        Ok((
-            result_seen
-                .into_iter()
-                .enumerate()
-                .filter_map(|(ordinal, reached)| reached.then_some(ordinal))
-                .collect(),
-            edge_visits,
-        ))
+        let (result_seen, reached, edge_visits) =
+            self.expand_range_reached(starts, min_hops, max_hops)?;
+        Ok((ascending_ordinals(result_seen, reached), edge_visits))
     }
 
-    fn expand_range_bitmap(
+    /// The bitmap of reached ordinals and the same ordinals in the order
+    /// first reached, so a caller pays for what the walk reached rather than
+    /// for every vertex in the matrix.
+    fn expand_range_reached(
         &self,
         starts: &[VertexId],
         min_hops: u8,
         max_hops: u8,
-    ) -> Result<(Vec<bool>, u64)> {
+    ) -> Result<(Vec<bool>, Vec<usize>, u64)> {
         if min_hops > max_hops || self.vertices.is_empty() || starts.is_empty() {
-            return Ok((Vec::new(), 0));
+            return Ok((Vec::new(), Vec::new(), 0));
         }
         let mut frontier = self.start_ordinals(starts);
         if frontier.is_empty() {
-            return Ok((Vec::new(), 0));
+            return Ok((Vec::new(), Vec::new(), 0));
         }
 
         let dimension = self.dimension();
         let mut result_seen = vec![false; dimension];
+        let mut reached = Vec::new();
         if min_hops == 0 {
             for ordinal in &frontier {
                 result_seen[*ordinal] = true;
+                reached.push(*ordinal);
             }
         }
         let mut next_seen = vec![0_u8; dimension];
@@ -505,7 +527,10 @@ impl CompiledCompactCscMatrix {
             }
             if depth >= min_hops {
                 for dst in &next {
-                    result_seen[*dst] = true;
+                    if !result_seen[*dst] {
+                        result_seen[*dst] = true;
+                        reached.push(*dst);
+                    }
                 }
             }
             if next.is_empty() {
@@ -514,8 +539,22 @@ impl CompiledCompactCscMatrix {
             frontier = next;
         }
 
-        Ok((result_seen, edge_visits))
+        Ok((result_seen, reached, edge_visits))
     }
+}
+
+/// `reached` in ascending order. Sorting costs k log k for k reached, scanning
+/// the bitmap costs the matrix dimension; take whichever is less (a sort is
+/// ~16 comparisons an element at the sizes where they cross).
+fn ascending_ordinals(seen: Vec<bool>, mut reached: Vec<usize>) -> Vec<usize> {
+    if reached.len().saturating_mul(16) < seen.len() {
+        reached.sort_unstable();
+        return reached;
+    }
+    seen.into_iter()
+        .enumerate()
+        .filter_map(|(ordinal, reached)| reached.then_some(ordinal))
+        .collect()
 }
 
 fn compact_empty_traversal() -> SparseTraversal {
@@ -591,8 +630,8 @@ impl CompiledGraphBlasMatrix {
                 #[cfg(feature = "opencypher")]
                 canonical_in: OnceLock::new(),
                 kernel,
-                replicas: Vec::new(),
-                next_replica: AtomicUsize::new(0),
+                shared: None,
+                count_scratch: Mutex::new(Vec::new()),
                 edge_count: csc.indices.len(),
                 // Reserve both orientations in cache accounting. The reverse
                 // CSC is allocated lazily, but allowing it to appear outside
@@ -602,24 +641,15 @@ impl CompiledGraphBlasMatrix {
             });
         }
         init()?;
-        let replica_count = if csc.vertices.is_empty() {
-            1
-        } else {
-            graphblas_replica_count(csc)
-        };
-        let mut replicas = Vec::with_capacity(replica_count);
-        for _ in 0..replica_count {
-            replicas.push(Mutex::new(build_compiled_inner(csc)?));
-        }
         Ok(Self {
             canonical_out,
             #[cfg(feature = "opencypher")]
             canonical_in: OnceLock::new(),
             kernel,
-            replicas,
-            next_replica: AtomicUsize::new(0),
+            shared: Some(build_compiled_inner(csc)?),
+            count_scratch: Mutex::new(Vec::new()),
             edge_count: csc.indices.len(),
-            estimated_resident_bytes: native_graphblas_resident_bytes(csc, replica_count)
+            estimated_resident_bytes: native_graphblas_resident_bytes(csc)
                 .saturating_add(compact_csc_query_bytes(compact_csc_resident_bytes(csc))),
         })
     }
@@ -639,8 +669,8 @@ impl CompiledGraphBlasMatrix {
                 #[cfg(feature = "opencypher")]
                 canonical_in: OnceLock::new(),
                 kernel,
-                replicas: Vec::new(),
-                next_replica: AtomicUsize::new(0),
+                shared: None,
+                count_scratch: Mutex::new(Vec::new()),
                 edge_count,
                 estimated_resident_bytes: compact_csc_query_bytes(compact_bytes),
             });
@@ -678,8 +708,8 @@ impl CompiledGraphBlasMatrix {
                 #[cfg(feature = "opencypher")]
                 canonical_in: OnceLock::new(),
                 kernel,
-                replicas: Vec::new(),
-                next_replica: AtomicUsize::new(0),
+                shared: None,
+                count_scratch: Mutex::new(Vec::new()),
                 edge_count,
                 estimated_resident_bytes: compact_csc_query_bytes(one_orientation_bytes),
             });
@@ -707,8 +737,7 @@ impl CompiledGraphBlasMatrix {
         if self.kernel == SparseKernelBackend::CompactCsc {
             return self.canonical_out.expand(starts, hops);
         }
-        let inner = self.lock_available_replica()?;
-        expand_with_compiled(adjacency, starts, hops, &inner)
+        expand_with_compiled(adjacency, starts, hops, self.shared()?)
     }
 
     pub(crate) fn estimated_resident_bytes(&self) -> usize {
@@ -729,6 +758,16 @@ impl CompiledGraphBlasMatrix {
     #[cfg(feature = "opencypher")]
     pub(crate) fn out_neighbors(&self, vertex: VertexId) -> Vec<VertexId> {
         self.canonical_out.neighbors(vertex)
+    }
+
+    /// Every edge, as `(src, dst)` in source order.
+    #[cfg(feature = "opencypher")]
+    pub(crate) fn out_edges(&self) -> impl Iterator<Item = (VertexId, VertexId)> + '_ {
+        let csc = &self.canonical_out;
+        (0..csc.vertices.len()).flat_map(move |ordinal| {
+            csc.neighbor_range(ordinal)
+                .map(move |index| (csc.vertices[ordinal], csc.vertices[csc.neighbor(index)]))
+        })
     }
 
     #[cfg(feature = "opencypher")]
@@ -763,7 +802,26 @@ impl CompiledGraphBlasMatrix {
         self.canonical_out.neighbors_intersecting(vertex, allowed)
     }
 
+    /// `*0..` reaches every start at zero hops, edges of the type or not: a
+    /// start outside the matrix (no edge of the type) has no ordinal, so the
+    /// kernels, which walk ordinals, dropped it.
     pub(crate) fn expand_range(
+        &self,
+        adjacency: &Adjacency,
+        starts: &[VertexId],
+        min_hops: u8,
+        max_hops: u8,
+    ) -> Result<SparseTraversal> {
+        let mut traversal = self.expand_range_in_matrix(adjacency, starts, min_hops, max_hops)?;
+        if min_hops == 0 {
+            traversal.vertices.extend_from_slice(starts);
+            traversal.vertices.sort_unstable();
+            traversal.vertices.dedup();
+        }
+        Ok(traversal)
+    }
+
+    fn expand_range_in_matrix(
         &self,
         adjacency: &Adjacency,
         starts: &[VertexId],
@@ -773,14 +831,35 @@ impl CompiledGraphBlasMatrix {
         if self.kernel == SparseKernelBackend::CompactCsc {
             return self.canonical_out.expand_range(starts, min_hops, max_hops);
         }
-        let inner = self.lock_available_replica()?;
-        expand_range_with_compiled(adjacency, starts, min_hops, max_hops, &inner)
+        expand_range_with_compiled(adjacency, starts, min_hops, max_hops, self.shared()?)
     }
 
+    /// `expand_range`'s count: zero hops count the starts outside the matrix.
     #[cfg(feature = "opencypher")]
     pub(crate) fn expand_range_count(
         &self,
         adjacency: &Adjacency,
+        starts: &[VertexId],
+        min_hops: u8,
+        max_hops: u8,
+    ) -> Result<SparseTraversalCount> {
+        let mut counted =
+            self.expand_range_count_in_matrix(adjacency, starts, min_hops, max_hops)?;
+        if min_hops == 0 {
+            let outside: BTreeSet<VertexId> = starts
+                .iter()
+                .copied()
+                .filter(|start| self.canonical_out.ordinal(*start).is_none())
+                .collect();
+            counted.vertices += outside.len() as u64;
+        }
+        Ok(counted)
+    }
+
+    #[cfg(feature = "opencypher")]
+    fn expand_range_count_in_matrix(
+        &self,
+        _adjacency: &Adjacency,
         starts: &[VertexId],
         min_hops: u8,
         max_hops: u8,
@@ -790,8 +869,27 @@ impl CompiledGraphBlasMatrix {
                 .canonical_out
                 .expand_range_count(starts, min_hops, max_hops);
         }
-        let mut inner = self.lock_available_replica()?;
-        expand_range_count_with_compiled(adjacency, starts, min_hops, max_hops, &mut inner)
+        let shared = self.shared()?;
+        if min_hops != max_hops {
+            return range_count_with_compiled(starts, min_hops, max_hops, shared);
+        }
+        // A pooled scratch, or a new one when every pooled one is in use.
+        let pooled = self
+            .count_scratch
+            .lock()
+            .map_err(|_| graphblas_scratch_lock_error())?
+            .pop();
+        let mut scratch = match pooled {
+            Some(scratch) => scratch,
+            None => new_count_scratch(shared.ordinal_map.len())?,
+        };
+        let counted = exact_hop_count_with_compiled(starts, max_hops, shared, &mut scratch);
+        // Returned even after an error: every count resets it before use.
+        self.count_scratch
+            .lock()
+            .map_err(|_| graphblas_scratch_lock_error())?
+            .push(scratch);
+        counted
     }
 
     #[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
@@ -806,32 +904,21 @@ impl CompiledGraphBlasMatrix {
         self.edge_count.saturating_mul(usize::from(max_hops)) <= threshold
     }
 
-    #[cfg(test)]
-    #[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
-    pub(crate) fn replica_count(&self) -> usize {
-        self.replicas.len()
-    }
-
-    fn lock_available_replica(&self) -> Result<MutexGuard<'_, CompiledGraphBlasMatrixInner>> {
-        let start = self.next_replica.fetch_add(1, Ordering::Relaxed) % self.replicas.len();
-        for offset in 0..self.replicas.len() {
-            let index = (start + offset) % self.replicas.len();
-            match self.replicas[index].try_lock() {
-                Ok(inner) => return Ok(inner),
-                Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Poisoned(_)) => return Err(graphblas_replica_lock_error()),
-            }
-        }
-        self.replicas[start]
-            .lock()
-            .map_err(|_| graphblas_replica_lock_error())
+    fn shared(&self) -> Result<&CompiledGraphBlasMatrixInner> {
+        self.shared
+            .as_ref()
+            .ok_or_else(|| GraphError::SparseKernel {
+                backend: "SuiteSparseGraphBlas",
+                reason: "compiled matrix has no SuiteSparse form".to_string(),
+            })
     }
 }
 
-fn graphblas_replica_lock_error() -> GraphError {
+#[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
+fn graphblas_scratch_lock_error() -> GraphError {
     GraphError::SparseKernel {
         backend: "SuiteSparseGraphBlas",
-        reason: "compiled matrix cache lock was poisoned".to_string(),
+        reason: "compiled matrix scratch pool lock was poisoned".to_string(),
     }
 }
 
@@ -861,8 +948,8 @@ fn compact_csc_resident_bytes(csc: &GraphBlasCsc) -> usize {
         .saturating_add(csc.indices.len().saturating_mul(index_bytes))
 }
 
-fn native_graphblas_resident_bytes(csc: &GraphBlasCsc, replicas: usize) -> usize {
-    let per_replica = csc
+fn native_graphblas_resident_bytes(csc: &GraphBlasCsc) -> usize {
+    let one_copy = csc
         .vertices
         .len()
         .saturating_mul(std::mem::size_of::<VertexId>().saturating_mul(2))
@@ -876,7 +963,7 @@ fn native_graphblas_resident_bytes(csc: &GraphBlasCsc, replicas: usize) -> usize
                 .len()
                 .saturating_mul(std::mem::size_of::<u64>() + std::mem::size_of::<bool>()),
         );
-    per_replica.saturating_mul(replicas).saturating_mul(2)
+    one_copy.saturating_mul(2)
 }
 
 pub(super) fn expand(
@@ -906,6 +993,7 @@ pub(super) fn expand_range(
 }
 
 fn build_compiled_inner(csc: &GraphBlasCsc) -> Result<CompiledGraphBlasMatrixInner> {
+    let _lease = ThreadLease::new(u64::MAX)?;
     let ordinal_map = OrdinalMap::from_vertices(&csc.vertices)?;
     let matrix = if ordinal_map.is_empty() {
         None
@@ -917,22 +1005,19 @@ fn build_compiled_inner(csc: &GraphBlasCsc) -> Result<CompiledGraphBlasMatrixInn
     } else {
         Some(build_degree_vector(csc)?)
     };
-    let count_scratch = if ordinal_map.is_empty() {
-        None
-    } else {
-        let dimension = ordinal_map.len();
-        Some(GraphBlasCountScratch {
-            frontier: vector_from_ordinals(dimension, &[])?,
-            next: vector_from_ordinals(dimension, &[])?,
-            degree: uint64_vector(dimension)?,
-            descriptor: exact_count_descriptor()?,
-        })
-    };
     Ok(CompiledGraphBlasMatrixInner {
         matrix,
         degree_vector,
         ordinal_map,
-        count_scratch,
+    })
+}
+
+#[cfg_attr(not(feature = "opencypher"), allow(dead_code))]
+fn new_count_scratch(dimension: GrBIndex) -> Result<GraphBlasCountScratch> {
+    Ok(GraphBlasCountScratch {
+        frontier: vector_from_ordinals(dimension, &[])?,
+        next: vector_from_ordinals(dimension, &[])?,
+        degree: uint64_vector(dimension)?,
     })
 }
 
@@ -973,23 +1058,28 @@ fn expand_with_compiled(
     let mut degree_scratch = uint64_vector(compiled.ordinal_map.len())?;
     let mut edge_visits = 0_u64;
 
-    for _ in 0..hops {
-        edge_visits += frontier_edge_visits_graphblas(
-            degree_vector,
+    for hop in 0..hops {
+        let (lease, visits) = hop_lease(hop == 0, degree_vector, &frontier, &mut degree_scratch)?;
+        edge_visits += visits;
+        let next = masked_multiply(
+            matrix,
             &frontier,
-            &mut degree_scratch,
-            unsafe { GrB_DESC_S },
+            &seen,
+            compiled.ordinal_map.len(),
+            lease.descriptor(Mask::StructureComplement),
         )?;
-        let next = masked_multiply(matrix, &frontier, &seen, compiled.ordinal_map.len())?;
         let next_count = vector_nvals(&next)?;
         if next_count == 0 {
             break;
         }
-        union_into(&mut seen, &next)?;
+        union_into(&mut seen, &next, lease.descriptor(Mask::None))?;
         frontier = next;
     }
 
-    let seen_ordinals = extract_ordinals(&seen)?;
+    let seen_ordinals = {
+        let _lease = ThreadLease::new(vector_nvals(&seen)?)?;
+        extract_ordinals(&seen)?
+    };
     let mut vertices = Vec::with_capacity(seen_ordinals.len().saturating_sub(starts.len()));
     for ordinal in seen_ordinals {
         let idx = ordinal as usize;
@@ -1016,7 +1106,10 @@ fn expand_range_with_compiled(
     let Some(result) = range.result.as_ref() else {
         return Ok(empty_traversal());
     };
-    let ordinals = extract_ordinals(result)?;
+    let ordinals = {
+        let _lease = ThreadLease::new(vector_nvals(result)?)?;
+        extract_ordinals(result)?
+    };
     let mut vertices = Vec::with_capacity(ordinals.len());
     for ordinal in ordinals {
         vertices.push(compiled.ordinal_map.vertex(ordinal)?);
@@ -1030,16 +1123,12 @@ fn expand_range_with_compiled(
 }
 
 #[cfg(feature = "opencypher")]
-fn expand_range_count_with_compiled(
-    _adjacency: &Adjacency,
+fn range_count_with_compiled(
     starts: &[VertexId],
     min_hops: u8,
     max_hops: u8,
-    compiled: &mut CompiledGraphBlasMatrixInner,
+    compiled: &CompiledGraphBlasMatrixInner,
 ) -> Result<SparseTraversalCount> {
-    if min_hops == max_hops {
-        return exact_hop_count_with_compiled(starts, max_hops, compiled);
-    }
     let range = range_result_vector(starts, min_hops, max_hops, compiled)?;
     let Some(result) = range.result.as_ref() else {
         return Ok(SparseTraversalCount {
@@ -1059,7 +1148,8 @@ fn expand_range_count_with_compiled(
 fn exact_hop_count_with_compiled(
     starts: &[VertexId],
     hops: u8,
-    compiled: &mut CompiledGraphBlasMatrixInner,
+    compiled: &CompiledGraphBlasMatrixInner,
+    scratch: &mut GraphBlasCountScratch,
 ) -> Result<SparseTraversalCount> {
     let Some(matrix) = compiled.matrix.as_ref() else {
         return Ok(SparseTraversalCount {
@@ -1099,13 +1189,6 @@ fn exact_hop_count_with_compiled(
         });
     }
 
-    let scratch = compiled
-        .count_scratch
-        .as_mut()
-        .ok_or_else(|| GraphError::SparseKernel {
-            backend: "SuiteSparseGraphBlas",
-            reason: "compiled count scratch is missing".to_string(),
-        })?;
     reset_bool_vector(&mut scratch.frontier, &start_ordinals)?;
     clear_vector(&mut scratch.next)?;
     if hops == 0 {
@@ -1117,18 +1200,19 @@ fn exact_hop_count_with_compiled(
     }
 
     let mut edge_visits = 0_u64;
-    for _ in 0..hops {
-        edge_visits = edge_visits.saturating_add(frontier_edge_visits_graphblas(
+    for hop in 0..hops {
+        let (lease, visits) = hop_lease(
+            hop == 0,
             degree_vector,
             &scratch.frontier,
             &mut scratch.degree,
-            scratch.descriptor.0,
-        )?);
+        )?;
+        edge_visits = edge_visits.saturating_add(visits);
         multiply_into(
             matrix,
             &scratch.frontier,
             &mut scratch.next,
-            scratch.descriptor.0,
+            lease.descriptor(Mask::None),
         )?;
         let next_count = vector_nvals(&scratch.next)?;
         std::mem::swap(&mut scratch.frontier, &mut scratch.next);
@@ -1195,16 +1279,12 @@ fn range_result_vector(
     let mut edge_visits = 0_u64;
 
     for depth in 1..=max_hops {
-        edge_visits = edge_visits.saturating_add(frontier_edge_visits_graphblas(
-            degree_vector,
-            &frontier,
-            &mut degree_scratch,
-            unsafe { GrB_DESC_S },
-        )?);
-        let next = multiply(matrix, &frontier, dimension)?;
+        let (lease, visits) = hop_lease(depth == 1, degree_vector, &frontier, &mut degree_scratch)?;
+        edge_visits = edge_visits.saturating_add(visits);
+        let next = multiply(matrix, &frontier, dimension, lease.descriptor(Mask::None))?;
         let next_count = vector_nvals(&next)?;
         if depth >= min_hops {
-            union_into(&mut result, &next)?;
+            union_into(&mut result, &next, lease.descriptor(Mask::None))?;
         }
         if next_count == 0 {
             break;
@@ -1233,32 +1313,421 @@ fn empty_traversal() -> SparseTraversal {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Thread budget
+// ---------------------------------------------------------------------------
+//
+// GraphBLAS runs one call on an OpenMP team of up to `nthreads` threads, and by
+// default `nthreads` is the core count. HydraDB calls it from many user threads
+// at once, one per concurrent traversal, so N traversals started N full teams:
+// 32 traversals on 10 cores ran ~115 threads spinning in OpenMP barriers. A
+// fixed split (threads per call × calls at once = cores) cures that but trades
+// one case for the other: with 1 thread per call a lone 20-hop query took 21.7
+// ms instead of 14.2, with 10 per call 32 workers got 205 q/s instead of 307.
+// No fixed value won both (docs/plans/2026-10-05-graphblas-thread-budget.md).
+//
+// So threads are leased per GraphBLAS step, one hop of a traversal, from a
+// process-wide budget of one per core. A step takes its fair share of the
+// budget (total ÷ steps running), capped by what is free and by a per-call
+// ceiling, and never less than one, so it never waits. Alone, a query gets the
+// whole budget; under load every step falls to one thread, which is the
+// calling thread itself, and no team is started at all. Leasing per hop rather
+// than per query lets the split follow load as queries come and go: the
+// elasticity argument of morsel-driven parallelism (Leis et al., SIGMOD 2014).
+//
+// A lease is applied through whichever per-call control the linked library
+// has: a `GxB_Context` engaged on the calling thread (v8 and later; Homebrew
+// ships v10), or a descriptor's thread count (v7; Ubuntu 24.04 ships 7.4),
+// which v9 stopped accepting. v7 has no context API, so it is looked up at run
+// time instead of being linked.
+
+const GRB_MASK_FIELD: c_int = 1;
+const GRB_STRUCTURE: c_int = 4;
+const GRB_COMP_STRUCTURE: c_int = 6;
+
+unsafe extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
+}
+
+#[cfg(target_vendor = "apple")]
+const RTLD_DEFAULT: *mut c_void = (usize::MAX - 1) as *mut c_void;
+#[cfg(not(target_vendor = "apple"))]
+const RTLD_DEFAULT: *mut c_void = null_mut();
+
+fn symbol(name: &std::ffi::CStr) -> Option<*mut c_void> {
+    let address = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) };
+    (!address.is_null()).then_some(address)
+}
+
+type ContextNewFn = unsafe extern "C" fn(*mut *mut c_void) -> GrBInfo;
+type ContextSetInt32Fn = unsafe extern "C" fn(*mut c_void, c_int, i32) -> GrBInfo;
+type ContextFn = unsafe extern "C" fn(*mut c_void) -> GrBInfo;
+type SetBlocktimeFn = unsafe extern "C" fn(c_int);
+
+/// The mask shapes the kernels pass to GraphBLAS.
+#[derive(Clone, Copy)]
+enum Mask {
+    None = 0,
+    Structure = 1,
+    StructureComplement = 2,
+}
+
+/// How a lease's thread count reaches GraphBLAS.
+enum Threading {
+    /// `contexts[t - 1]` has `nthreads = t`; a lease engages it on its thread.
+    Context {
+        contexts: Vec<*mut c_void>,
+        engage: ContextFn,
+        disengage: ContextFn,
+    },
+    /// `descriptors[t - 1][mask]` carries `nthreads = t`. The global count is
+    /// one, so any call made without a descriptor stays on its own thread.
+    Descriptor { descriptors: Vec<[Descriptor; 3]> },
+    /// Neither control exists: the global count is one and every call runs on
+    /// its calling thread.
+    SingleThreaded,
+}
+
+// SAFETY: built once in `init`, never mutated afterwards. Contexts and
+// descriptors are only read by GraphBLAS calls; engaging a context stores its
+// pointer in the calling thread's private slot and does not modify it.
+unsafe impl Send for Threading {}
+unsafe impl Sync for Threading {}
+
+struct ThreadBudget {
+    /// `steps << 32 | threads`: steps holding a lease, and threads leased.
+    /// `threads` may exceed `total` by the one-thread leases handed out while
+    /// the budget is spent; those run on their calling thread, which exists
+    /// whether or not the step does.
+    state: std::sync::atomic::AtomicU64,
+    total: usize,
+    per_call: usize,
+    /// The smallest team worth starting. A share below it runs on one thread:
+    /// a 2-thread team cost about what it saved (a lone 20-hop query took 19.5
+    /// ms on 2 threads, 21.7 on 1, 14.3 on 4), and under load several small
+    /// teams lost to one thread per hop by up to 1.8×.
+    min_team: usize,
+    /// Work (edges visited, entries read) worth one more thread from a cold
+    /// start; see `hop_lease`.
+    work_per_thread: u64,
+}
+
+impl ThreadBudget {
+    fn new(total: usize, per_call: usize, min_team: usize, work_per_thread: u64) -> Self {
+        let per_call = per_call.max(1);
+        Self {
+            state: std::sync::atomic::AtomicU64::new(0),
+            total: total.max(1),
+            per_call,
+            min_team: min_team.clamp(1, per_call),
+            work_per_thread: work_per_thread.max(1),
+        }
+    }
+
+    /// Threads for one step of `work`: its fair share, within what is free,
+    /// the per-call ceiling and what the work can use, or one when that share
+    /// is below the smallest team.
+    fn reserve(&self, work: u64) -> usize {
+        let useful = usize::try_from(work.div_ceil(self.work_per_thread)).unwrap_or(usize::MAX);
+        use std::sync::atomic::Ordering;
+        let mut state = self.state.load(Ordering::Relaxed);
+        loop {
+            let steps = (state >> 32) as usize;
+            let threads = (state & 0xffff_ffff) as usize;
+            let free = self.total.saturating_sub(threads);
+            let fair = self.total.div_ceil(steps + 1);
+            let share = free.min(fair).min(self.per_call).min(useful);
+            let grant = if share >= self.min_team { share } else { 1 };
+            let next = state + (1 << 32) + grant as u64;
+            match self
+                .state
+                .compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return grant,
+                Err(current) => state = current,
+            }
+        }
+    }
+
+    fn release(&self, grant: usize) {
+        self.state.fetch_sub(
+            (1 << 32) + grant as u64,
+            std::sync::atomic::Ordering::AcqRel,
+        );
+    }
+
+    #[cfg(test)]
+    fn leased(&self) -> (usize, usize) {
+        let state = self.state.load(std::sync::atomic::Ordering::Relaxed);
+        ((state >> 32) as usize, (state & 0xffff_ffff) as usize)
+    }
+}
+
+struct ThreadControl {
+    budget: ThreadBudget,
+    threading: Threading,
+    /// LLVM libomp's `kmp_set_blocktime`, absent from GNU libgomp. libomp
+    /// keeps a finished team spinning for 200 ms by default; across many
+    /// calling threads those spinners took the cores the budget had just freed.
+    set_blocktime: Option<(SetBlocktimeFn, c_int)>,
+}
+
+static THREAD_CONTROL: OnceLock<ThreadControl> = OnceLock::new();
+
+thread_local! {
+    /// Threads of the lease this thread holds, zero when it holds none.
+    static LEASED_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BLOCKTIME_SET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Threads one GraphBLAS step of `work` may use, held until dropped. A lease
+/// taken while this thread already holds one reuses it rather than leasing again.
+struct ThreadLease {
+    threads: usize,
+    owned: bool,
+}
+
+impl ThreadLease {
+    fn new(work: u64) -> Result<Self> {
+        init()?;
+        let control = thread_control()?;
+        let outer = LEASED_HERE.with(std::cell::Cell::get);
+        if outer > 0 {
+            return Ok(Self {
+                threads: outer,
+                owned: false,
+            });
+        }
+        let threads = control.budget.reserve(work);
+        if let Threading::Context {
+            contexts, engage, ..
+        } = &control.threading
+        {
+            let info = unsafe { engage(contexts[threads - 1]) };
+            if info != GRB_SUCCESS {
+                control.budget.release(threads);
+                return Err(graphblas_error(info, "GxB_Context_engage"));
+            }
+        }
+        if threads > 1 {
+            if let Some((set_blocktime, milliseconds)) = control.set_blocktime {
+                if !BLOCKTIME_SET.with(std::cell::Cell::get) {
+                    unsafe { set_blocktime(milliseconds) };
+                    BLOCKTIME_SET.with(|set| set.set(true));
+                }
+            }
+        }
+        LEASED_HERE.with(|leased| leased.set(threads));
+        Ok(Self {
+            threads,
+            owned: true,
+        })
+    }
+
+    /// The descriptor for `mask` that carries this lease's thread count.
+    fn descriptor(&self, mask: Mask) -> GrBDescriptor {
+        match thread_control().map(|control| &control.threading) {
+            Ok(Threading::Descriptor { descriptors }) => {
+                descriptors[self.threads - 1][mask as usize].0
+            }
+            _ => match mask {
+                Mask::None => null_mut(),
+                Mask::Structure => unsafe { GrB_DESC_S },
+                Mask::StructureComplement => unsafe { GrB_DESC_SC },
+            },
+        }
+    }
+}
+
+impl Drop for ThreadLease {
+    fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
+        LEASED_HERE.with(|leased| leased.set(0));
+        if let Ok(control) = thread_control() {
+            if let Threading::Context {
+                disengage,
+                contexts,
+                ..
+            } = &control.threading
+            {
+                unsafe {
+                    let _ = disengage(contexts[self.threads - 1]);
+                }
+            }
+            control.budget.release(self.threads);
+        }
+    }
+}
+
+fn thread_control() -> Result<&'static ThreadControl> {
+    THREAD_CONTROL
+        .get()
+        .ok_or_else(|| GraphError::SparseKernel {
+            backend: "SuiteSparseGraphBlas",
+            reason: "GraphBLAS thread control used before init".to_string(),
+        })
+}
+
+fn graphblas_error(info: GrBInfo, operation: &str) -> GraphError {
+    GraphError::SparseKernel {
+        backend: "SuiteSparseGraphBlas",
+        reason: format!("{operation} returned GraphBLAS status {info}"),
+    }
+}
+
+fn env_threads(names: &[&str]) -> Option<usize> {
+    names
+        .iter()
+        .find_map(|name| std::env::var(name).ok())
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|threads| *threads > 0)
+}
+
+/// Sets a thread-count field, trying the v9+ number and then the older one:
+/// each library rejects the other's with GrB_INVALID_VALUE.
+unsafe fn set_nthreads(set: impl Fn(c_int) -> GrBInfo) -> GrBInfo {
+    let info = set(GXB_NTHREADS);
+    if info == GRB_INVALID_VALUE {
+        set(GXB_NTHREADS_LEGACY)
+    } else {
+        info
+    }
+}
+
+unsafe fn context_threading(per_call: usize) -> Option<Threading> {
+    let new: ContextNewFn = std::mem::transmute(symbol(c"GxB_Context_new")?);
+    let set: ContextSetInt32Fn = std::mem::transmute(symbol(c"GxB_Context_set_INT32")?);
+    let engage: ContextFn = std::mem::transmute(symbol(c"GxB_Context_engage")?);
+    let disengage: ContextFn = std::mem::transmute(symbol(c"GxB_Context_disengage")?);
+    let mut contexts = Vec::with_capacity(per_call);
+    for threads in 1..=per_call {
+        let mut context = null_mut();
+        if new(&mut context) != GRB_SUCCESS {
+            return None;
+        }
+        if set_nthreads(|field| set(context, field, threads as i32)) != GRB_SUCCESS {
+            return None;
+        }
+        contexts.push(context);
+    }
+    Some(Threading::Context {
+        contexts,
+        engage,
+        disengage,
+    })
+}
+
+unsafe fn descriptor_threading(per_call: usize) -> Option<Threading> {
+    let mut descriptors = Vec::with_capacity(per_call);
+    for threads in 1..=per_call {
+        let mut shapes: [Option<Descriptor>; 3] = [None, None, None];
+        for (slot, mask) in [(0, 0), (1, GRB_STRUCTURE), (2, GRB_COMP_STRUCTURE)] {
+            let mut raw = null_mut();
+            if GrB_Descriptor_new(&mut raw) != GRB_SUCCESS {
+                return None;
+            }
+            let descriptor = Descriptor(raw);
+            if mask != 0 && GrB_Descriptor_set(descriptor.0, GRB_MASK_FIELD, mask) != GRB_SUCCESS {
+                return None;
+            }
+            if set_nthreads(|field| GxB_Desc_set_INT32(descriptor.0, field, threads as i32))
+                != GRB_SUCCESS
+            {
+                return None;
+            }
+            shapes[slot] = Some(descriptor);
+        }
+        let [plain, structure, complement] = shapes;
+        descriptors.push([plain?, structure?, complement?]);
+    }
+    Some(Threading::Descriptor { descriptors })
+}
+
 fn init() -> Result<()> {
     match INIT.get_or_init(|| unsafe {
         let info = GrB_init(GRB_BLOCKING);
         if info != GRB_SUCCESS {
             return Err(format!("GrB_init returned GraphBLAS status {info}"));
         }
-        // Only applied when explicitly requested; otherwise GraphBLAS keeps its
-        // own default (one thread per core). This used to be a descriptor field
-        // scoped to the exact-count path, which v9 no longer accepts.
-        if let Some(threads) = std::env::var("GRAPHBLAS_NTHREADS")
-            .or_else(|_| std::env::var("GRAPHBLAS_EXACT_COUNT_THREADS"))
-            .ok()
-            .and_then(|value| value.parse::<i32>().ok())
-            .filter(|value| *value > 0)
-        {
-            let mut info = GxB_Global_Option_set_INT32(GXB_NTHREADS, threads);
-            if info == GRB_INVALID_VALUE {
-                // Pre-v9 library: the field is the same one under its old number.
-                info = GxB_Global_Option_set_INT32(GXB_NTHREADS_LEGACY, threads);
+        // Never compile a kernel inside a query. A runtime JIT compile charges
+        // the first call of each new kernel with the compiler's latency, and
+        // where the compiler is missing (runtime images, or a toolchain path
+        // baked into the library that this host lacks) that call fails with
+        // GxB_JIT_ERROR (-7001) before GraphBLAS falls back to its generic
+        // kernel. LOAD still runs kernels already compiled into the cache.
+        // GRAPHBLAS_JIT=on restores compiling, =off stops loading too. A
+        // library without the JIT rejects the option, which is the same thing.
+        let jit = match std::env::var("GRAPHBLAS_JIT").as_deref() {
+            Ok("on") => GXB_JIT_ON,
+            Ok("off") => GXB_JIT_OFF,
+            _ => GXB_JIT_LOAD,
+        };
+        let _ = GxB_Global_Option_set_INT32(GXB_JIT_C_CONTROL, jit);
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let total = env_threads(&["GRAPHBLAS_THREAD_BUDGET"]).unwrap_or(cores);
+        // The ceiling for one call. `GRAPHBLAS_NTHREADS` used to set the
+        // global count, which with concurrent callers meant the same thing.
+        let per_call = env_threads(&["GRAPHBLAS_NTHREADS", "GRAPHBLAS_EXACT_COUNT_THREADS"])
+            .unwrap_or(total)
+            .min(total)
+            .max(1);
+        let min_team = env_threads(&["GRAPHBLAS_MIN_TEAM"]).unwrap_or(4);
+        // 4k a thread puts a 1-hop's ~10k edges below the smallest team.
+        let work_per_thread = env_threads(&["GRAPHBLAS_WORK_PER_THREAD"]).unwrap_or(4_096) as u64;
+        let threading = match context_threading(per_call) {
+            Some(threading) => threading,
+            None => {
+                // Calls without a descriptor run single-threaded in both of
+                // the remaining modes; descriptors carry the lease otherwise.
+                let info = set_nthreads(|field| GxB_Global_Option_set_INT32(field, 1));
+                if info != GRB_SUCCESS {
+                    return Err(format!(
+                        "GxB_Global_Option_set_INT32(GxB_NTHREADS) returned GraphBLAS status {info}"
+                    ));
+                }
+                descriptor_threading(per_call).unwrap_or(Threading::SingleThreaded)
             }
-            if info != GRB_SUCCESS {
-                return Err(format!(
-                    "GxB_Global_Option_set_INT32(GxB_NTHREADS) returned GraphBLAS status {info}"
-                ));
-            }
-        }
+        };
+        let per_call = match threading {
+            Threading::SingleThreaded => 1,
+            _ => per_call,
+        };
+        // An explicit KMP_BLOCKTIME is the operator's choice and is left alone.
+        let set_blocktime = if std::env::var_os("KMP_BLOCKTIME").is_some() {
+            None
+        } else {
+            symbol(c"kmp_set_blocktime").map(|address| {
+                // Zero is valid here: sleep as soon as a team finishes.
+                let milliseconds = std::env::var("GRAPHBLAS_OMP_BLOCKTIME_MS")
+                    .ok()
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(1);
+                (
+                    std::mem::transmute::<*mut c_void, SetBlocktimeFn>(address),
+                    milliseconds.min(c_int::MAX as usize) as c_int,
+                )
+            })
+        };
+        tracing::info!(
+            threading = match threading {
+                Threading::Context { .. } => "context",
+                Threading::Descriptor { .. } => "descriptor",
+                Threading::SingleThreaded => "single-threaded",
+            },
+            budget = total,
+            per_call,
+            min_team,
+            work_per_thread,
+            blocktime_ms = set_blocktime.map(|(_, milliseconds)| milliseconds),
+            "GraphBLAS thread budget"
+        );
+        let _ = THREAD_CONTROL.set(ThreadControl {
+            budget: ThreadBudget::new(total, per_call, min_team, work_per_thread),
+            threading,
+            set_blocktime,
+        });
         Ok(())
     }) {
         Ok(()) => Ok(()),
@@ -1272,36 +1741,16 @@ fn init() -> Result<()> {
 /// The legacy `GRAPH_COMPILED_KERNEL` switch, retained as a fallback default.
 ///
 /// Compilation no longer consults it — constructors take the kernel explicitly.
-/// It is read once, by `super::default_matrix_kernel`, and only when the policy
+/// It is read once, by `super::env_default_kernel`, and only when the policy
 /// has been left at its default, so benchmark scripts keep working.
-pub(crate) fn use_compact_csc_kernel() -> bool {
-    std::env::var("GRAPH_COMPILED_KERNEL").is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "compact" | "csc" | "compact-csc" | "rust-csc"
-        )
-    })
-}
-
-fn graphblas_replica_count(csc: &GraphBlasCsc) -> usize {
-    const DEFAULT_MAX_REPLICAS: usize = 4;
-    const HARD_MAX_REPLICAS: usize = 64;
-    const DEFAULT_REPLICA_MEMORY_BUDGET_BYTES: usize = 16 * 1024 * 1024;
-    if let Ok(value) = std::env::var("GRAPHBLAS_REPLICAS") {
-        if let Ok(parsed) = value.parse::<usize>() {
-            return parsed.clamp(1, HARD_MAX_REPLICAS);
-        }
+pub(crate) fn legacy_compiled_kernel() -> SparseKernelBackend {
+    match std::env::var("GRAPH_COMPILED_KERNEL")
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Ok("suitesparse" | "graphblas") => SparseKernelBackend::SuiteSparse,
+        _ => SparseKernelBackend::CompactCsc,
     }
-    let cpu_limit = std::thread::available_parallelism()
-        .map(|parallelism| parallelism.get().clamp(1, DEFAULT_MAX_REPLICAS))
-        .unwrap_or(1);
-    let memory_budget = std::env::var("GRAPHBLAS_REPLICA_MEMORY_BUDGET_BYTES")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_REPLICA_MEMORY_BUDGET_BYTES);
-    let one_replica_bytes = native_graphblas_resident_bytes(csc, 1).max(1);
-    let memory_limit = (memory_budget / one_replica_bytes).max(1);
-    cpu_limit.min(memory_limit)
 }
 
 fn build_transposed_matrix(csc: &GraphBlasCsc) -> Result<Matrix> {
@@ -1454,52 +1903,64 @@ fn uint64_vector(dimension: GrBIndex) -> Result<Vector> {
     Ok(Vector(raw))
 }
 
+/// `seen`-masked product; `descriptor` must use the mask's structural
+/// complement. The output is owned before `GrB_mxv` runs, so a failed multiply
+/// frees it instead of leaking it.
 fn masked_multiply(
     matrix: &Matrix,
     input: &Vector,
     seen: &Vector,
     dimension: GrBIndex,
+    descriptor: GrBDescriptor,
 ) -> Result<Vector> {
-    let mut raw = null_mut();
+    let output = uninitialised_bool_vector(dimension)?;
     unsafe {
         check(
-            GrB_Vector_new(&mut raw, GrB_BOOL, dimension),
-            "GrB_Vector_new",
-        )?;
-        check(
             GrB_mxv(
-                raw,
+                output.0,
                 seen.0,
                 null_mut(),
                 GrB_LOR_LAND_SEMIRING_BOOL,
                 matrix.0,
                 input.0,
-                GrB_DESC_SC,
+                descriptor,
             ),
             "GrB_mxv",
         )?;
     }
-    Ok(Vector(raw))
+    Ok(output)
 }
 
-fn multiply(matrix: &Matrix, input: &Vector, dimension: GrBIndex) -> Result<Vector> {
-    let mut raw = null_mut();
+fn multiply(
+    matrix: &Matrix,
+    input: &Vector,
+    dimension: GrBIndex,
+    descriptor: GrBDescriptor,
+) -> Result<Vector> {
+    let output = uninitialised_bool_vector(dimension)?;
     unsafe {
         check(
-            GrB_Vector_new(&mut raw, GrB_BOOL, dimension),
-            "GrB_Vector_new",
-        )?;
-        check(
             GrB_mxv(
-                raw,
+                output.0,
                 null_mut(),
                 null_mut(),
                 GrB_LOR_LAND_SEMIRING_BOOL,
                 matrix.0,
                 input.0,
-                null_mut(),
+                descriptor,
             ),
             "GrB_mxv",
+        )?;
+    }
+    Ok(output)
+}
+
+fn uninitialised_bool_vector(dimension: GrBIndex) -> Result<Vector> {
+    let mut raw = null_mut();
+    unsafe {
+        check(
+            GrB_Vector_new(&mut raw, GrB_BOOL, dimension),
+            "GrB_Vector_new",
         )?;
     }
     Ok(Vector(raw))
@@ -1530,7 +1991,7 @@ fn multiply_into(
     Ok(())
 }
 
-fn union_into(seen: &mut Vector, next: &Vector) -> Result<()> {
+fn union_into(seen: &mut Vector, next: &Vector, descriptor: GrBDescriptor) -> Result<()> {
     unsafe {
         check(
             GrB_Vector_eWiseAdd_BinaryOp(
@@ -1540,12 +2001,42 @@ fn union_into(seen: &mut Vector, next: &Vector) -> Result<()> {
                 GrB_LOR,
                 seen.0,
                 next.0,
-                null_mut(),
+                descriptor,
             ),
             "GrB_Vector_eWiseAdd_BinaryOp",
         )?;
     }
     Ok(())
+}
+
+/// The lease for one hop and the edges it visits. Only a traversal's first hop
+/// is sized by its edges: it wakes a sleeping team, which costs more than a
+/// small hop saves (a 1-hop query, ~10k edges, ran 10-27% faster at 4-8
+/// workers on one thread). Later hops find the team still spinning from the
+/// hop before and gain from it even at a few thousand edges: sizing them too
+/// (4k edges a thread) took a lone 10-hop count from 4.5 to 8.2 ms.
+fn hop_lease(
+    first: bool,
+    degree_vector: &Vector,
+    frontier: &Vector,
+    scratch: &mut Vector,
+) -> Result<(ThreadLease, u64)> {
+    let lease = ThreadLease::new(if first {
+        vector_nvals(frontier)?
+    } else {
+        u64::MAX
+    })?;
+    let visits = frontier_edge_visits_graphblas(
+        degree_vector,
+        frontier,
+        scratch,
+        lease.descriptor(Mask::Structure),
+    )?;
+    if !first {
+        return Ok((lease, visits));
+    }
+    drop(lease);
+    Ok((ThreadLease::new(visits)?, visits))
 }
 
 fn frontier_edge_visits_graphblas(
@@ -1581,14 +2072,6 @@ fn frontier_edge_visits_graphblas(
         )?;
         Ok(edge_visits)
     }
-}
-
-fn exact_count_descriptor() -> Result<Descriptor> {
-    let mut descriptor = null_mut();
-    unsafe {
-        check(GrB_Descriptor_new(&mut descriptor), "GrB_Descriptor_new")?;
-    }
-    Ok(Descriptor(descriptor))
 }
 
 fn vector_nvals(vector: &Vector) -> Result<u64> {
@@ -1808,5 +2291,152 @@ impl OrdinalMap {
                 backend: "SuiteSparseGraphBlas",
                 reason: format!("GraphBLAS returned invalid local ordinal {ordinal}"),
             })
+    }
+}
+
+#[cfg(test)]
+mod thread_budget_tests {
+    use super::*;
+
+    #[test]
+    fn a_lone_step_gets_the_per_call_ceiling_and_release_returns_it() {
+        let budget = ThreadBudget::new(10, 10, 4, 1);
+        assert_eq!(budget.reserve(u64::MAX), 10);
+        assert_eq!(budget.leased(), (1, 10));
+        budget.release(10);
+        assert_eq!(budget.leased(), (0, 0));
+        let capped = ThreadBudget::new(10, 4, 4, 1);
+        assert_eq!(
+            capped.reserve(u64::MAX),
+            4,
+            "the per-call ceiling bounds a lone step"
+        );
+    }
+
+    #[test]
+    fn a_step_leases_no_more_threads_than_its_work_can_use() {
+        let budget = ThreadBudget::new(10, 10, 4, 65_536);
+        assert_eq!(
+            budget.reserve(10_000),
+            1,
+            "a 1-hop's edges run on one thread"
+        );
+        assert_eq!(budget.reserve(0), 1, "an empty step still runs");
+        budget.release(1);
+        budget.release(1);
+        assert_eq!(budget.reserve(6 * 65_536), 6);
+        budget.release(6);
+        assert_eq!(
+            budget.reserve(2 * 65_536),
+            1,
+            "two threads' work is below a team"
+        );
+        budget.release(1);
+        assert_eq!(budget.leased(), (0, 0));
+    }
+
+    #[test]
+    fn concurrent_steps_split_the_budget_and_never_get_zero() {
+        let budget = ThreadBudget::new(10, 10, 4, 1);
+        let first = budget.reserve(u64::MAX);
+        let second = budget.reserve(u64::MAX);
+        // The first took everything; the second still runs, on its own thread.
+        assert_eq!((first, second), (10, 1));
+        budget.release(first);
+        // Re-leasing beside a running step takes the fair half, not the rest.
+        let third = budget.reserve(u64::MAX);
+        assert_eq!(third, 5);
+        let grants: Vec<usize> = (0..20).map(|_| budget.reserve(u64::MAX)).collect();
+        assert!(grants.iter().all(|grant| *grant >= 1));
+        let (steps, _) = budget.leased();
+        assert_eq!(steps, 22);
+        for grant in grants.into_iter().chain([second, third]) {
+            budget.release(grant);
+        }
+        assert_eq!(budget.leased(), (0, 0));
+    }
+
+    #[test]
+    fn a_share_below_the_smallest_team_runs_on_one_thread() {
+        let budget = ThreadBudget::new(10, 10, 4, 1);
+        // Two at once each get a team of five; a third's share (four) is
+        // still a team; a fourth's would be two, so it runs on one thread.
+        let grants: Vec<usize> = (0..4).map(|_| budget.reserve(u64::MAX)).collect();
+        assert_eq!(
+            grants,
+            vec![10, 1, 1, 1],
+            "a lone step took the whole budget first"
+        );
+        for grant in grants {
+            budget.release(grant);
+        }
+        let a = budget.reserve(u64::MAX);
+        budget.release(a);
+        let (b, c) = (budget.reserve(u64::MAX), budget.reserve(u64::MAX));
+        assert_eq!((b, c), (10, 1));
+        budget.release(b);
+        let d = budget.reserve(u64::MAX);
+        assert_eq!(d, 5, "beside one running step the fair share is half");
+        let e = budget.reserve(u64::MAX);
+        assert_eq!(e, 4, "share four is still a team");
+        let f = budget.reserve(u64::MAX);
+        assert_eq!(f, 1, "a share of one or two runs single-threaded");
+        for grant in [c, d, e, f] {
+            budget.release(grant);
+        }
+        assert_eq!(budget.leased(), (0, 0));
+        let small = ThreadBudget::new(10, 2, 4, 1);
+        assert_eq!(
+            small.reserve(u64::MAX),
+            2,
+            "a ceiling below four is its own smallest team"
+        );
+    }
+
+    #[test]
+    fn leased_threads_stay_within_the_budget_plus_one_per_extra_step() {
+        let budget = std::sync::Arc::new(ThreadBudget::new(8, 8, 4, 1));
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                let budget = std::sync::Arc::clone(&budget);
+                scope.spawn(move || {
+                    for _ in 0..2_000 {
+                        let grant = budget.reserve(u64::MAX);
+                        let (steps, threads) = budget.leased();
+                        // Over budget only by one-thread steps, each on its own caller.
+                        assert!(threads <= 8 + steps, "{threads} threads for {steps} steps");
+                        assert!((1..=8).contains(&grant));
+                        budget.release(grant);
+                    }
+                });
+            }
+        });
+        assert_eq!(budget.leased(), (0, 0));
+    }
+
+    /// v7 (Ubuntu) must land on descriptors and v8+ (Homebrew) on contexts:
+    /// either way a lease reaches GraphBLAS, never the single-threaded floor.
+    #[test]
+    fn the_linked_library_gets_a_per_call_thread_control() {
+        init().expect("GraphBLAS init");
+        let mode = match &thread_control().expect("thread control").threading {
+            Threading::Context { .. } => "context",
+            Threading::Descriptor { .. } => "descriptor",
+            Threading::SingleThreaded => "single-threaded",
+        };
+        eprintln!("GraphBLAS thread control: {mode}");
+        assert_ne!(mode, "single-threaded");
+    }
+
+    #[test]
+    fn a_nested_lease_on_one_thread_reuses_the_outer_one() {
+        let outer = ThreadLease::new(u64::MAX).expect("lease");
+        let inner = ThreadLease::new(u64::MAX).expect("nested lease");
+        assert!(!inner.owned);
+        assert_eq!(inner.threads, outer.threads);
+        drop(inner);
+        assert_eq!(LEASED_HERE.with(std::cell::Cell::get), outer.threads);
+        drop(outer);
+        assert_eq!(LEASED_HERE.with(std::cell::Cell::get), 0);
     }
 }

@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  ci:
+    # `just ci` is the definition local runs use (`scripts/ci_local.sh`), so
+    # this job adds only the machine: remote and local CI cannot drift apart.
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          components: rustfmt, clippy
+
+      # Pull requests would otherwise write branch-scoped entries that evict
+      # the one main needs from the repository's 10 GiB cache budget.
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@63fed3e2fecf6f7b51dc6f043341b79ef82a9ae7 # v2.9.2
+        with:
+          shared-key: linux-ci
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # The justfile uses `shell()`, newer than Ubuntu's packaged just.
+      - name: Install just
+        uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2.87.22
+        with:
+          tool: just
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang libclang-dev cmake pkg-config \
+            libcypher-parser-dev libgraphblas-dev
+
+      - name: Run CI recipe
+        run: just ci
+
+      # Neo4j as the reference answer for every query cypher-compat.md claims
+      # to support; the runner's Docker hosts it.
+      - name: Install the Python driver
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet 'neo4j>=5,<7'
+
+      - name: Differential test against Neo4j
+        run: just differential
+        env:
+          PYTHON: ${{ runner.temp }}/venv/bin/python

@@ -24,8 +24,9 @@ use super::service::{
 };
 use crate::{
     GraphError, GraphId, GraphScope, NamespaceId, NamespacePath, QueryCursorToken, QueryFloat,
-    QueryParameterValue, QueryPath, QueryTransportConnectionIdentity,
-    QueryTransportTlsServerConfigProvider, QueryValue, Result, VertexPropertyValue,
+    QueryParameterValue, QueryPath, QueryPathNode, QueryPathRelationship,
+    QueryTransportConnectionIdentity, QueryTransportTlsServerConfigProvider, QueryValue, Result,
+    VertexPropertyValue,
 };
 
 const GRAPH_NAMESPACE_HEADER: &str = "x-graph-namespace";
@@ -323,6 +324,9 @@ enum HttpQueryValue {
     String(String),
     List(Vec<HttpQueryValue>),
     Path(QueryPath),
+    Node(QueryPathNode),
+    Relationship(QueryPathRelationship),
+    Map(BTreeMap<String, HttpQueryValue>),
 }
 
 #[derive(Serialize)]
@@ -373,9 +377,17 @@ impl HttpApiError {
                 owner: None,
                 authenticate: false,
             },
-            GraphError::AdmissionRejected { .. } => Self {
+            GraphError::AdmissionRejected { .. } if error.admission_is_shared() => Self {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 code: "resource_exhausted",
+                message: error.to_string(),
+                owner: None,
+                authenticate: false,
+            },
+            // This request's own size, which a retry meets again.
+            GraphError::AdmissionRejected { .. } => Self {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code: "query_too_large",
                 message: error.to_string(),
                 owner: None,
                 authenticate: false,
@@ -406,6 +418,43 @@ impl HttpApiError {
                 owner: None,
                 authenticate: false,
             },
+            // Refused before anything commits and gone on a retry (no writer
+            // on this node right now, a read snapshot replaced): 503, not the
+            // catch-all 500.
+            // Freshness (upstream 2cf6f9b): a bookmark this node has not
+            // caught up to, or a snapshot replaced or expired under the
+            // query. Retryable, each with its own code; a bookmark wait was a
+            // 400, so clients took a lagging node for a bad request.
+            GraphError::SnapshotAhead { .. } => Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "bookmark_timeout",
+                message: error.to_string(),
+                owner: None,
+                authenticate: false,
+            },
+            GraphError::SnapshotChanged { .. } | GraphError::QueryStatsSnapshotChanged { .. } => {
+                Self {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    code: "transaction_outdated",
+                    message: error.to_string(),
+                    owner: None,
+                    authenticate: false,
+                }
+            }
+            GraphError::SnapshotExpired { .. } => Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "transaction_lease_expired",
+                message: error.to_string(),
+                owner: None,
+                authenticate: false,
+            },
+            GraphError::WriteRequiresWriter { .. } | GraphError::ReadOnlyShardStorage => Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "unavailable",
+                message: error.to_string(),
+                owner: None,
+                authenticate: false,
+            },
             GraphError::NotCellWriter { owner, .. } => Self {
                 status: StatusCode::MISDIRECTED_REQUEST,
                 code: "not_cell_writer",
@@ -417,10 +466,19 @@ impl HttpApiError {
             | GraphError::GraphScopeMismatch { .. }
             | GraphError::MissingQueryParameter { .. }
             | GraphError::QueryParse { .. }
-            | GraphError::SnapshotAhead { .. }
+            | GraphError::DeletedEntityAccess { .. }
             | GraphError::UnsupportedQuery { .. } => Self {
                 status: StatusCode::BAD_REQUEST,
                 code: "invalid_request",
+                message: error.to_string(),
+                owner: None,
+                authenticate: false,
+            },
+            // Lost to concurrent writers on every retry: nothing was written;
+            // 409 says retry, where the catch-all 500 says the server broke.
+            error if crate::core::state::is_write_contention(error) => Self {
+                status: StatusCode::CONFLICT,
+                code: "write_conflict",
                 message: error.to_string(),
                 owner: None,
                 authenticate: false,
@@ -694,6 +752,7 @@ fn http_parameter_to_query_value_at_depth(
             })
             .collect::<std::result::Result<BTreeMap<_, _>, HttpApiError>>()
             .map(QueryParameterValue::Map),
+        serde_json::Value::Null => Ok(QueryParameterValue::Null),
         _ => http_parameter_to_property(name, value).map(QueryParameterValue::Scalar),
     }
 }
@@ -753,6 +812,10 @@ fn http_query_value(value: &QueryValue) -> Result<HttpQueryValue> {
             }
             VertexPropertyValue::Float(_) => Err(non_finite_json_error()),
             VertexPropertyValue::String(value) => Ok(HttpQueryValue::String(value.clone())),
+            // JSON has no temporal type: Cypher's own string form.
+            temporal => Ok(HttpQueryValue::String(
+                crate::core::temporal::to_cypher_string(temporal).unwrap_or_default(),
+            )),
         },
         QueryValue::List(values) => values
             .iter()
@@ -760,6 +823,15 @@ fn http_query_value(value: &QueryValue) -> Result<HttpQueryValue> {
             .collect::<Result<Vec<_>>>()
             .map(HttpQueryValue::List),
         QueryValue::Path(path) => Ok(HttpQueryValue::Path(path.as_ref().clone())),
+        QueryValue::Node(node) => Ok(HttpQueryValue::Node(node.as_ref().clone())),
+        QueryValue::Relationship(relationship) => {
+            Ok(HttpQueryValue::Relationship(relationship.as_ref().clone()))
+        }
+        QueryValue::Map(values) => values
+            .iter()
+            .map(|(key, value)| Ok((key.clone(), http_query_value(value)?)))
+            .collect::<Result<BTreeMap<_, _>>>()
+            .map(HttpQueryValue::Map),
     }
 }
 

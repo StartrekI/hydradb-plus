@@ -18,11 +18,20 @@ pub enum GraphError {
         operation: &'static str,
         key: String,
     },
+    /// A store recorded at a storage feature level this binary cannot read or
+    /// write (`core::feature_level`), or a request to lower one.
+    #[error("graph store {path} is at feature level {level}; this binary supports up to {max}")]
+    UnsupportedFeatureLevel { path: String, level: u32, max: u32 },
     #[error("{operation} requires await_durable_writes=true: {reason}")]
     UnsafeDurabilityConfig {
         operation: &'static str,
         reason: String,
     },
+    /// A write committed after its write guard was released early, but the
+    /// writer closed before the commit reached object storage: not durable,
+    /// so not acknowledged.
+    #[error("write at sequence {sequence} did not become durable: {reason}")]
+    WriteNotDurable { sequence: u64, reason: String },
     #[error(
         "routed writer configuration mismatch for {path} on node {node_id}: existing fence backoff {existing:?}, requested {requested:?}"
     )]
@@ -71,6 +80,15 @@ pub enum GraphError {
         operation: &'static str,
         attempts: usize,
     },
+    /// A record a statement read changed before the statement committed. The
+    /// statement re-runs once `committed_seq` (which holds the change) is
+    /// durable, so it reads what beat it: see `StatementReadSet`.
+    #[error("{key} changed after the statement read it")]
+    StatementReadConflict { key: String, committed_seq: u64 },
+    /// A property or the labels of a node or relationship the statement
+    /// deleted were read after the DELETE (Neo4j's `EntityNotFound`).
+    #[error("{entity} has been deleted in this transaction")]
+    DeletedEntityAccess { entity: String },
     #[error(
         "control watermark regression for {field} on cell {cell_id}: requested {requested_epoch}, current {current_epoch}"
     )]
@@ -203,6 +221,34 @@ pub enum GraphError {
 }
 
 impl GraphError {
+    /// Whether an admission rejection is about capacity shared with other
+    /// requests (open cursors and their buffers, open scopes), which can free
+    /// up, rather than this request's own size (rows, candidates, edges,
+    /// windows), which a retry meets again. Clients should retry only the
+    /// first: Neo4j likewise separates the transient
+    /// `MemoryPoolOutOfMemoryError` from the client `TransactionOutOfMemoryError`.
+    pub fn admission_is_shared(&self) -> bool {
+        matches!(
+            self,
+            Self::AdmissionRejected {
+                operation: "client_cursor_buffer_bytes"
+                    | "client_cursor_id_space"
+                    | "client_server_cursors"
+                    | "native_path_cursors"
+                    | "native_path_cursor_bytes"
+                    | "native_path_cursor_ids"
+                    | "open_graph_scopes"
+                    | "max_open_scopes"
+                    | "indexer_open_scopes"
+                    | "query_queue_delay"
+                    | "query_memory_pool_bytes"
+                    | "transaction_write_pool_bytes"
+                    | "write_lock_wait_ms",
+                ..
+            }
+        )
+    }
+
     /// Every value [`Self::class`] can return, in [`Self::class_index`] order.
     ///
     /// The array *is* the vocabulary. [`Self::class_index`] returns a position
@@ -290,7 +336,8 @@ impl GraphError {
             Self::ConditionalWriteConflict { .. }
             | Self::IdempotencyConflict { .. }
             | Self::ControlMetadataConflict { .. }
-            | Self::RetryExhausted { .. } => Self::CLASS_CONTENTION,
+            | Self::RetryExhausted { .. }
+            | Self::StatementReadConflict { .. } => Self::CLASS_CONTENTION,
 
             Self::WriteRequiresWriter { .. } | Self::CellDropped { .. } => Self::CLASS_FENCING,
 
@@ -312,6 +359,7 @@ impl GraphError {
             Self::QueryTimeout { .. } => Self::CLASS_TIMEOUT,
 
             Self::QueryParse { .. }
+            | Self::DeletedEntityAccess { .. }
             | Self::UnsupportedQuery { .. }
             | Self::MissingQueryParameter { .. } => Self::CLASS_QUERY,
 
@@ -326,6 +374,7 @@ impl GraphError {
             // durability setting, the other a write to a shard opened read-only.
             Self::UnsafeDurabilityConfig { .. }
             | Self::RoutedWriterConfigMismatch { .. }
+            | Self::UnsupportedFeatureLevel { .. }
             | Self::ReadOnlyShardStorage => Self::CLASS_CONFIG,
 
             Self::Slate(error)
@@ -337,7 +386,9 @@ impl GraphError {
                 Self::CLASS_FENCING
             }
 
-            Self::Slate(_) | Self::ObjectStore(_) => Self::CLASS_STORAGE,
+            Self::Slate(_) | Self::ObjectStore(_) | Self::WriteNotDurable { .. } => {
+                Self::CLASS_STORAGE
+            }
 
             Self::SparseKernel { .. } => Self::CLASS_KERNEL,
         }

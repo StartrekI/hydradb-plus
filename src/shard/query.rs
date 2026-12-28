@@ -1,17 +1,74 @@
+#[cfg(feature = "opencypher")]
+use super::query_optimizer::row_pattern_bindings;
 use super::topology_tail::{expand_range_with_overlay, GraphTopologyOverlay, GraphTopologyTail};
 use super::*;
 #[cfg(feature = "opencypher")]
+use crate::query::opencypher::{
+    row_projection_matches_sort_expression, RowFunction, RowSubquery, SubqueryValue, UNBOUNDED_HOPS,
+};
 use futures::{stream, StreamExt as _, TryStreamExt as _};
 #[cfg(feature = "opencypher")]
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "opencypher")]
 use std::time::Duration;
 use tracing::Instrument as _;
 
 #[cfg(feature = "opencypher")]
 const QUERY_METADATA_HYDRATION_CONCURRENCY: usize = 16;
+/// Up to this many ids, a vertex existence check reads each key on its own
+/// (`existing_vertex_ids`); more share one cursor.
+#[cfg(feature = "opencypher")]
+const POINT_READ_IDS: usize = 16;
+/// Cursor runs (`cursor_runs`) read at once by a batched storage read, such
+/// as a traversal level. Each cold read is a round trip (~30 ms on S3,
+/// Durner et al., PVLDB 2023); the edge budget still bounds the total.
+const STORAGE_FRONTIER_READ_CONCURRENCY: usize = 16;
+/// Seed candidates matched per chunk by the streaming aggregate path.
+#[cfg(feature = "opencypher")]
+const AGGREGATE_STREAM_CHUNK: usize = 4_096;
+/// Pairs in one trail level from which their relationships are read together
+/// (`read_level_relationships`); at or below it, one edge at a time.
+#[cfg(feature = "opencypher")]
+const TRAIL_LEVEL_BATCH_MIN_PAIRS: usize = 4;
+/// Destinations in one batch from which a label-only node is checked against
+/// its labels' member sets rather than per vertex: below it, the few records
+/// cost less than reading a whole label.
+#[cfg(feature = "opencypher")]
+const LABEL_SEMI_JOIN_MIN_VERTICES: usize = 4_096;
+/// `ordered_pair_top_k` runs only when its `e`s have more edges than this
+/// many per row kept.
+#[cfg(feature = "opencypher")]
+const ORDERED_PAIR_TOP_K_EDGES_PER_ROW: u64 = 4;
+/// Rows whose pattern lookups run at once in the row engine's join loop.
+#[cfg(feature = "opencypher")]
+const ROW_MATCH_CONCURRENCY: usize = 16;
+/// From this many sources an expansion reads them through one cursor per key
+/// family (`out_neighbors_for_sources`) instead of opening scans per source.
+#[cfg(feature = "opencypher")]
+const BATCHED_SOURCES: usize = 64;
+/// The scalar an OPTIONAL MATCH batch tags each input row with (a name no
+/// query can bind), to find the rows that matched nothing.
+#[cfg(feature = "opencypher")]
+const OPTIONAL_ROW_TAG: &str = "\0optional-row";
+/// The scalar a counted row carries through one pattern: which input row,
+/// and so which weight, it came from.
+#[cfg(feature = "opencypher")]
+const WEIGHT_ROW_TAG: &str = "\0weight-row";
+/// The scalar a counted row carries out of a counting intersection: how many
+/// relationship combinations its candidate stands for.
+#[cfg(feature = "opencypher")]
+const MULTIPLICITY_TAG: &str = "\0multiplicity";
+/// The hidden name a counted query gives a relationship pattern it must keep
+/// apart from another of its clause until both are matched.
+#[cfg(feature = "opencypher")]
+const COUNTED_RELATIONSHIP_PREFIX: &str = "\0counted-relationship:";
+/// The scalar a pattern predicate's seed rows carry: which check they answer.
+#[cfg(feature = "opencypher")]
+const PATTERN_CHECK_TAG: &str = "\0pattern-check";
+/// The fewest ids one cursor reads; see `cursor_runs`.
+const CURSOR_RUN_MIN: usize = 16;
 
-async fn run_graph_compute<T, F>(
+pub(super) async fn run_graph_compute<T, F>(
     metrics: Arc<GraphOperationalMetrics>,
     operation: &'static str,
     compute: F,
@@ -143,18 +200,14 @@ impl GraphShard {
         validate_component("cell_id", cell_id)?;
         validate_component("edge_type", edge_type)?;
         let mut neighbors = BTreeSet::new();
-        let scan_options = remote_scan_options_for_expected_items(
-            self.degree_for_cache_admission(snapshot, &keys::degree_out(cell_id, edge_type, src))
-                .await?,
-        );
+        let scan_options = remote_scan_options();
 
         let prefix = keys::out_prefix(cell_id, edge_type, src);
         let mut iter = snapshot
             .scan_prefix_with_options(prefix.as_bytes(), .., &scan_options)
             .await?;
         while let Some(kv) = iter.next().await? {
-            let key = String::from_utf8_lossy(&kv.key).into_owned();
-            neighbors.insert(decode_edge_record(&key, &kv.value)?.dst);
+            neighbors.insert(edge_key_last_id(&kv.key, &kv.value)?);
         }
 
         let tombstone_prefix = keys::out_segment_tombstone_src_prefix(cell_id, edge_type, src);
@@ -197,6 +250,689 @@ impl GraphShard {
         Ok(neighbors.into_iter().collect())
     }
 
+    /// `out_neighbors_in_storage_snapshot` for many ascending sources: one
+    /// cursor per key family instead of three scans and a degree read per
+    /// source. Opening a scan merges every memtable and SST and probes each
+    /// filter, which costs far more than reading a few keys; a cursor pays it
+    /// once and seeks.
+    pub(crate) async fn out_neighbors_for_sources(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        edge_type: &str,
+        sources: &[VertexId],
+        topology_sequence: StorageSequence,
+    ) -> Result<Vec<Vec<VertexId>>> {
+        // Lists an earlier chunk of this read query already read (see
+        // `QueryAdjacency`); only the rest go to storage. The cache belongs
+        // to the query's own snapshot, so `topology_sequence` is that
+        // snapshot's.
+        #[cfg(feature = "opencypher")]
+        let cached: Vec<Option<Arc<[VertexId]>>> =
+            QueryVertexMetadata::with_out_neighbors(snapshot, |adjacency| {
+                sources
+                    .iter()
+                    .map(|src| adjacency.get(edge_type, *src).cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        #[cfg(not(feature = "opencypher"))]
+        let cached: Vec<Option<Arc<[VertexId]>>> = Vec::new();
+        let missing: Vec<VertexId> = if cached.is_empty() {
+            sources.to_vec()
+        } else {
+            sources
+                .iter()
+                .zip(&cached)
+                .filter(|(_, list)| list.is_none())
+                .map(|(src, _)| *src)
+                .collect()
+        };
+        let segmented =
+            !missing.is_empty() && self.has_out_segments(snapshot, cell_id, edge_type).await?;
+        let runs: Vec<Vec<Vec<VertexId>>> = stream::iter(cursor_runs(&missing))
+            .map(|run| async move {
+                self.out_neighbors_for_run(
+                    snapshot,
+                    cell_id,
+                    edge_type,
+                    &run,
+                    topology_sequence,
+                    segmented,
+                )
+                .await
+            })
+            .buffered(STORAGE_FRONTIER_READ_CONCURRENCY)
+            .try_collect()
+            .await?;
+        let read: Vec<Vec<VertexId>> = runs.into_iter().flatten().collect();
+        if cached.is_empty() {
+            return Ok(read);
+        }
+        #[cfg(feature = "opencypher")]
+        QueryVertexMetadata::with_out_neighbors(snapshot, |adjacency| {
+            for (src, list) in missing.iter().zip(&read) {
+                adjacency.insert(edge_type, *src, Arc::from(list.as_slice()));
+            }
+        });
+        let mut read = read.into_iter();
+        Ok(cached
+            .into_iter()
+            .map(|list| match list {
+                Some(list) => list.to_vec(),
+                None => read.next().unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    /// Whether `edge_type` has any out-edge segment at `snapshot`, remembered
+    /// per storage sequence. Without one its segment tombstones mask nothing,
+    /// so a walk reads one key family instead of three: each opened scan
+    /// merges every memtable and SST, the cost of a storage walk.
+    async fn has_out_segments(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        edge_type: &str,
+    ) -> Result<bool> {
+        if !skip_empty_segment_families() {
+            return Ok(true);
+        }
+        let (sequence, key) = (snapshot.seq(), (cell_id.to_string(), edge_type.to_string()));
+        if let Some((cached_at, present)) = self
+            .out_segment_types
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            // A reader of its own uncommitted writes sees another state at
+            // the same sequence: it neither reads nor fills these caches.
+            .filter(|_| GraphStore::reads_committed_only())
+        {
+            if *cached_at == sequence {
+                return Ok(*present);
+            }
+        }
+        let [_, _, segments] = keys::out_type_prefixes(cell_id, edge_type);
+        let present = snapshot
+            .scan_prefix_with_options(segments.as_bytes(), .., &remote_scan_options())
+            .await?
+            .next()
+            .await?
+            .is_some();
+        if self.db.cacheable_at(sequence) {
+            self.out_segment_types
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, (sequence, present));
+        }
+        Ok(present)
+    }
+
+    async fn out_neighbors_for_run(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        edge_type: &str,
+        sources: &[VertexId],
+        topology_sequence: StorageSequence,
+        segmented: bool,
+    ) -> Result<Vec<Vec<VertexId>>> {
+        validate_component("cell_id", cell_id)?;
+        validate_component("edge_type", edge_type)?;
+        let [edges, tombstones, segments] = keys::out_type_prefixes(cell_id, edge_type);
+        let last = sources.last().copied().unwrap_or_default();
+        let mut edges = PrefixCursor::open_until(
+            snapshot,
+            &edges,
+            &keys::out_prefix(cell_id, edge_type, last),
+        )
+        .await?;
+        let (mut tombstones, mut segments) = if segmented {
+            (
+                Some(
+                    PrefixCursor::open_until(
+                        snapshot,
+                        &tombstones,
+                        &keys::out_segment_tombstone_src_prefix(cell_id, edge_type, last),
+                    )
+                    .await?,
+                ),
+                Some(
+                    PrefixCursor::open_until(
+                        snapshot,
+                        &segments,
+                        &keys::out_segment_src_prefix(cell_id, edge_type, last),
+                    )
+                    .await?,
+                ),
+            )
+        } else {
+            (None, None)
+        };
+        let mut out = Vec::with_capacity(sources.len());
+        for &src in sources {
+            // Keys under one source come in ascending destination order.
+            let mut neighbors = Vec::new();
+            for kv in edges
+                .take(&keys::out_prefix(cell_id, edge_type, src))
+                .await?
+            {
+                neighbors.push(edge_key_last_id(&kv.key, &kv.value)?);
+            }
+            let indexed = neighbors.len();
+            let (Some(tombstones), Some(segments)) = (tombstones.as_mut(), segments.as_mut())
+            else {
+                out.push(neighbors);
+                continue;
+            };
+            let mut tombstone_epochs = BTreeMap::new();
+            for kv in tombstones
+                .take(&keys::out_segment_tombstone_src_prefix(
+                    cell_id, edge_type, src,
+                ))
+                .await?
+            {
+                let key = String::from_utf8_lossy(&kv.key).into_owned();
+                let (_, _, _, dst) = parse_out_edge_segment_tombstone_key(&key)?;
+                let epoch = decode_u64(&key, &kv.value)?;
+                if epoch <= topology_sequence {
+                    tombstone_epochs.insert(dst, epoch);
+                }
+            }
+            for kv in segments
+                .take(&keys::out_segment_src_prefix(cell_id, edge_type, src))
+                .await?
+            {
+                let key = String::from_utf8_lossy(&kv.key).into_owned();
+                let segment = decode_out_edge_segment(&key, &kv.value)?;
+                if segment.storage_sequence > topology_sequence {
+                    break;
+                }
+                for dst in segment.destinations.iter().copied() {
+                    if segment_edge_visible(
+                        segment.storage_sequence,
+                        tombstone_epochs.get(&dst).copied(),
+                    ) {
+                        neighbors.push(dst);
+                    }
+                }
+            }
+            if neighbors.len() > indexed {
+                neighbors.sort_unstable();
+                neighbors.dedup();
+            }
+            out.push(neighbors);
+        }
+        Ok(out)
+    }
+
+    /// `vertex_metadata_at` for many ids, through one cursor over the vertex
+    /// family (see `out_neighbors_for_sources`), into a query's metadata
+    /// cache. Ids already cached are skipped.
+    #[cfg(feature = "opencypher")]
+    async fn vertex_metadata_for(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        ids: impl IntoIterator<Item = VertexId>,
+        cache: &mut BTreeMap<VertexId, Arc<VertexMetadata>>,
+        budget: &QueryBudget,
+    ) -> Result<()> {
+        let mut ids: Vec<_> = ids
+            .into_iter()
+            .filter(|id| !cache.contains_key(id))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        // What an earlier chunk of this query already decoded.
+        QueryVertexMetadata::with(snapshot, |shared| {
+            ids.retain(|id| match shared.get(id) {
+                Some(metadata) => {
+                    cache.insert(*id, Arc::clone(metadata));
+                    false
+                }
+                None => true,
+            });
+        });
+        self.recall_vertex_records(snapshot, cell_id, &mut ids, None, cache);
+        let runs: Vec<Vec<(VertexId, VertexMetadata)>> = stream::iter(cursor_runs(&ids))
+            .map(|run| async move {
+                self.vertex_metadata_for_run(snapshot, cell_id, &run, None, budget)
+                    .await
+            })
+            .buffered(STORAGE_FRONTIER_READ_CONCURRENCY)
+            .try_collect()
+            .await?;
+        let read: Vec<_> = runs
+            .into_iter()
+            .flatten()
+            .map(|(id, metadata)| (id, Arc::new(metadata)))
+            .collect();
+        self.remember_vertex_records(snapshot, cell_id, &read, None);
+        QueryVertexMetadata::with(snapshot, |shared| {
+            for (id, metadata) in &read {
+                if !QueryVertexMetadata::has_room(shared) {
+                    break;
+                }
+                shared.insert(*id, Arc::clone(metadata));
+            }
+        });
+        cache.extend(read);
+        Ok(())
+    }
+
+    /// A node matched only for its labels (`(b:Person)` with nothing of `b`
+    /// read) answered from the labels' member sets instead of each vertex's
+    /// record: a semi-join with the label index. A record per destination
+    /// is ~10 per vertex once a large aggregate outgrows the query's shared
+    /// metadata cache (scale "heavy edges by city": 2.7M reads for 300k
+    /// people, past the 30 s limit). Each set is read once per query, at
+    /// its snapshot. What goes into `cache` is a partial record (the labels
+    /// it was checked for, or none), never into the shared cache, and never
+    /// over a record already there. `false` (nothing done) for a smaller
+    /// batch, outside a read query, or for a label past the size cap.
+    #[cfg(feature = "opencypher")]
+    async fn label_only_metadata(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        node: &RowNodePattern,
+        ids: impl IntoIterator<Item = VertexId>,
+        cache: &mut BTreeMap<VertexId, Arc<VertexMetadata>>,
+        budget: &QueryBudget,
+    ) -> Result<bool> {
+        if node.hydrate
+            || node.labels.is_empty()
+            || node.id.is_some()
+            || !node.properties.is_empty()
+            || !node.seeks.is_empty()
+            || !node.join_on.is_empty()
+        {
+            return Ok(false);
+        }
+        let ids: BTreeSet<VertexId> = ids
+            .into_iter()
+            .filter(|id| !cache.contains_key(id))
+            .collect();
+        if ids.len() < LABEL_SEMI_JOIN_MIN_VERTICES {
+            return Ok(false);
+        }
+        let mut sets = Vec::with_capacity(node.labels.len());
+        for label in &node.labels {
+            let Some(members) = self
+                .query_label_members(snapshot, cell_id, label, budget)
+                .await?
+            else {
+                return Ok(false);
+            };
+            sets.push(members);
+        }
+        let matched = Arc::new(VertexMetadata {
+            labels: node.labels.clone(),
+            properties: BTreeMap::new(),
+        });
+        let unmatched = Arc::new(VertexMetadata::default());
+        for id in ids {
+            budget.check("cypher_label_semi_join")?;
+            let member = sets.iter().all(|set| set.binary_search(&id).is_ok());
+            cache.insert(id, Arc::clone(if member { &matched } else { &unmatched }));
+        }
+        Ok(true)
+    }
+
+    /// `label`'s vertex ids at `snapshot`, ascending, from the query's cache
+    /// or one scan of the label index, charged to the query's memory as it is
+    /// read; `None` outside a read query, or once the memory limit refuses it
+    /// (the check then goes per vertex). `label_members` is the uncached,
+    /// candidate-limited form the counting paths use.
+    #[cfg(feature = "opencypher")]
+    async fn query_label_members(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        label: &str,
+        budget: &QueryBudget,
+    ) -> Result<Option<Arc<[VertexId]>>> {
+        let Some(cached) =
+            QueryVertexMetadata::with_label_members(snapshot, |sets| sets.get(label).cloned())
+        else {
+            return Ok(None);
+        };
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
+        validate_component("label", label)?;
+        let prefix = keys::vertex_label_prefix(cell_id, label);
+        let mut iter = snapshot
+            .scan_prefix_with_options(prefix.as_bytes(), .., &remote_scan_options())
+            .await?;
+        const CHARGE_EVERY: usize = 1 << 16;
+        let id_bytes = std::mem::size_of::<VertexId>() as u64;
+        let mut members = Vec::new();
+        let mut complete = true;
+        while let Some(kv) = iter.next().await? {
+            budget.check("cypher_label_members")?;
+            if members.len() % CHARGE_EVERY == 0
+                && charge_query_memory(CHARGE_EVERY as u64 * id_bytes, &self.limits).is_err()
+            {
+                complete = false;
+                break;
+            }
+            let key = String::from_utf8_lossy(&kv.key).into_owned();
+            members.push(decode_u64(&key, &kv.value)?);
+        }
+        members.sort_unstable();
+        members.dedup();
+        let members: Option<Arc<[VertexId]>> = complete.then(|| Arc::from(members));
+        QueryVertexMetadata::with_label_members(snapshot, |sets| {
+            sets.insert(label.to_string(), members.clone());
+        });
+        Ok(members)
+    }
+
+    /// [`Self::vertex_metadata_for`] decoding only the properties in `keep`.
+    /// The partial records go to `cache` only, never to the per-query shared
+    /// cache, so nothing else can mistake one for the whole record.
+    #[cfg(feature = "opencypher")]
+    async fn vertex_metadata_projected_for(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        ids: impl IntoIterator<Item = VertexId>,
+        keep: &BTreeSet<String>,
+        cache: &mut BTreeMap<VertexId, Arc<VertexMetadata>>,
+        budget: &QueryBudget,
+    ) -> Result<()> {
+        let mut ids: Vec<_> = ids
+            .into_iter()
+            .filter(|id| !cache.contains_key(id))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        self.recall_vertex_records(snapshot, cell_id, &mut ids, Some(keep), cache);
+        let runs: Vec<Vec<(VertexId, VertexMetadata)>> = stream::iter(cursor_runs(&ids))
+            .map(|run| async move {
+                self.vertex_metadata_for_run(snapshot, cell_id, &run, Some(keep), budget)
+                    .await
+            })
+            .buffered(STORAGE_FRONTIER_READ_CONCURRENCY)
+            .try_collect()
+            .await?;
+        let read: Vec<_> = runs
+            .into_iter()
+            .flatten()
+            .map(|(id, metadata)| (id, Arc::new(metadata)))
+            .collect();
+        self.remember_vertex_records(snapshot, cell_id, &read, Some(keep));
+        cache.extend(read);
+        Ok(())
+    }
+
+    /// Moves the `ids` whose records `vertex_record_memo` holds for this
+    /// snapshot's sequence into `cache`: a whole record for any read, a
+    /// projection for a read of properties it covers (`keep`).
+    #[cfg(feature = "opencypher")]
+    fn recall_vertex_records(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        ids: &mut Vec<VertexId>,
+        keep: Option<&BTreeSet<String>>,
+        cache: &mut BTreeMap<VertexId, Arc<VertexMetadata>>,
+    ) {
+        if ids.is_empty() || snapshot.has_pending_writes() {
+            return;
+        }
+        let memo = self
+            .vertex_record_memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !memo.holds(cell_id, snapshot.seq()) {
+            return;
+        }
+        ids.retain(|id| match memo.entries.get(id) {
+            Some((metadata, held))
+                if match (held, keep) {
+                    (None, _) => true,
+                    (Some(held), Some(keep)) => keep.is_subset(held),
+                    (Some(_), None) => false,
+                } =>
+            {
+                cache.insert(*id, Arc::clone(metadata));
+                false
+            }
+            _ => true,
+        });
+    }
+
+    /// Keeps records just read for the next query at the same sequence
+    /// (`recall_vertex_records`). A sequence's state never changes, so an
+    /// entry is exact for as long as it is kept; a newer sequence replaces
+    /// the memo. A projection never replaces a whole record.
+    #[cfg(feature = "opencypher")]
+    fn remember_vertex_records(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        read: &[(VertexId, Arc<VertexMetadata>)],
+        keep: Option<&BTreeSet<String>>,
+    ) {
+        if read.is_empty() || snapshot.has_pending_writes() {
+            return;
+        }
+        let sequence = snapshot.seq();
+        let mut memo = self
+            .vertex_record_memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !memo.holds(cell_id, sequence) && !memo.admit(cell_id, sequence) {
+            return;
+        }
+        let held = keep.map(|keep| Arc::new(keep.clone()));
+        for (id, metadata) in read {
+            if memo.entries.len() >= crate::core::state::VertexRecordMemo::MAX_ENTRIES {
+                break;
+            }
+            match (memo.entries.get(id), &held) {
+                (Some((_, None)), _) => {}
+                _ => {
+                    memo.entries
+                        .insert(*id, (Arc::clone(metadata), held.clone()));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "opencypher")]
+    async fn vertex_metadata_for_run(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        ids: &[VertexId],
+        keep: Option<&BTreeSet<String>>,
+        budget: &QueryBudget,
+    ) -> Result<Vec<(VertexId, VertexMetadata)>> {
+        let mut cursor = PrefixCursor::open_until(
+            snapshot,
+            &keys::vertex_prefix(cell_id),
+            &keys::vertex(cell_id, ids.last().copied().unwrap_or_default()),
+        )
+        .await?;
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            budget.check("cypher_metadata_hydration")?;
+            // Vertex keys are fixed width: the key as a prefix is the key.
+            let key = keys::vertex(cell_id, id);
+            let metadata = match (cursor.take(&key).await?.into_iter().next(), keep) {
+                (Some(kv), None) => decode_vertex_metadata(&key, &kv.value)?,
+                (Some(kv), Some(keep)) => {
+                    crate::codec::decode_vertex_metadata_projected(&key, &kv.value, keep)?
+                }
+                (None, _) => VertexMetadata::default(),
+            };
+            out.push((id, metadata));
+        }
+        Ok(out)
+    }
+
+    /// `in_neighbors_in_storage_snapshot` for many ascending targets, in
+    /// cursor runs (see `out_neighbors_for_sources`).
+    #[cfg(feature = "opencypher")]
+    async fn in_neighbors_for_targets(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        edge_type: &str,
+        targets: &[VertexId],
+    ) -> Result<Vec<Vec<VertexId>>> {
+        validate_component("cell_id", cell_id)?;
+        validate_component("edge_type", edge_type)?;
+        // Lists an earlier chunk of this query already read, as for out-lists
+        // (`out_neighbors_for_sources`); kept apart from them by the key.
+        // Uncached, a triangle count re-read each list once per chunk: 90% of
+        // GAP TC's time on a Kronecker graph.
+        let cache_key = format!("\0in:{edge_type}");
+        let cached: Vec<Option<Arc<[VertexId]>>> =
+            QueryVertexMetadata::with_out_neighbors(snapshot, |adjacency| {
+                targets
+                    .iter()
+                    .map(|dst| adjacency.get(&cache_key, *dst).cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let missing: Vec<VertexId> = if cached.is_empty() {
+            targets.to_vec()
+        } else {
+            targets
+                .iter()
+                .zip(&cached)
+                .filter(|(_, list)| list.is_none())
+                .map(|(dst, _)| *dst)
+                .collect()
+        };
+        let runs: Vec<Vec<Vec<VertexId>>> = stream::iter(cursor_runs(&missing))
+            .map(|run| async move {
+                let last = run.last().copied().unwrap_or_default();
+                let mut cursor = PrefixCursor::open_until(
+                    snapshot,
+                    &keys::in_type_prefix(cell_id, edge_type),
+                    &keys::in_prefix(cell_id, edge_type, last),
+                )
+                .await?;
+                let mut out = Vec::with_capacity(run.len());
+                for dst in run {
+                    let mut neighbors = BTreeSet::new();
+                    for kv in cursor
+                        .take(&keys::in_prefix(cell_id, edge_type, dst))
+                        .await?
+                    {
+                        neighbors.insert(edge_key_last_id(&kv.key, &kv.value)?);
+                    }
+                    out.push(neighbors.into_iter().collect());
+                }
+                Ok::<_, GraphError>(out)
+            })
+            .buffered(STORAGE_FRONTIER_READ_CONCURRENCY)
+            .try_collect()
+            .await?;
+        let read: Vec<Vec<VertexId>> = runs.into_iter().flatten().collect();
+        if cached.is_empty() {
+            return Ok(read);
+        }
+        QueryVertexMetadata::with_out_neighbors(snapshot, |adjacency| {
+            for (dst, list) in missing.iter().zip(&read) {
+                adjacency.insert(&cache_key, *dst, Arc::from(list.as_slice()));
+            }
+        });
+        let mut read = read.into_iter();
+        Ok(cached
+            .into_iter()
+            .map(|list| match list {
+                Some(list) => list.to_vec(),
+                None => read.next().unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    /// Each step's compiled topology, resolved once per traversal: §8, an
+    /// unbounded BFS over a published CSC reads memory instead of one LSM
+    /// scan per frontier vertex per level.
+    #[cfg(feature = "opencypher")]
+    async fn compiled_step_topologies(
+        &self,
+        cell_id: &str,
+        steps: &[(String, bool)],
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+    ) -> Result<Vec<Option<super::path_procedure::CompiledTopology>>> {
+        let mut topologies = Vec::with_capacity(steps.len());
+        for (edge_type, _) in steps {
+            topologies.push(
+                self.compiled_topology(cell_id, edge_type, read_epoch, budget)
+                    .await?,
+            );
+        }
+        Ok(topologies)
+    }
+
+    /// One traversal level: the neighbours of every vertex in `vertices`
+    /// (ascending) along each step — `(type, incoming)` — read a whole level
+    /// per step from its compiled topology when it has one, otherwise through
+    /// cursor runs, with the edge visits that took.
+    #[cfg(feature = "opencypher")]
+    #[allow(clippy::too_many_arguments)]
+    async fn level_neighbors(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        steps: &[(String, bool)],
+        compiled: &[Option<super::path_procedure::CompiledTopology>],
+        vertices: &[VertexId],
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+    ) -> Result<(BTreeMap<VertexId, BTreeSet<VertexId>>, u64)> {
+        let mut neighbors_of = BTreeMap::<VertexId, BTreeSet<VertexId>>::new();
+        let mut visits = 0_u64;
+        for ((edge_type, incoming), compiled) in steps.iter().zip(compiled) {
+            for _ in vertices {
+                budget.check("cypher_reachable_steps")?;
+            }
+            if let Some((matrix, overlay)) = compiled {
+                for vertex in vertices {
+                    let mut neighbors: BTreeSet<VertexId> = if *incoming {
+                        crate::sparse_kernel::compiled_graphblas_in_neighbors(matrix, *vertex)
+                    } else {
+                        crate::sparse_kernel::compiled_graphblas_out_neighbors(matrix, *vertex)
+                    }
+                    .into_iter()
+                    .collect();
+                    if let Some(overlay) = overlay {
+                        if *incoming {
+                            overlay.apply_in_neighbors(*vertex, &mut neighbors);
+                        } else {
+                            overlay.apply_out_neighbors(*vertex, &mut neighbors);
+                        }
+                    }
+                    visits = visits.saturating_add(neighbors.len() as u64);
+                    neighbors_of.entry(*vertex).or_default().extend(neighbors);
+                }
+                continue;
+            }
+            let lists = if *incoming {
+                self.in_neighbors_for_targets(snapshot, cell_id, edge_type, vertices)
+                    .await?
+            } else {
+                self.out_neighbors_for_sources(snapshot, cell_id, edge_type, vertices, read_epoch)
+                    .await?
+            };
+            for (vertex, neighbors) in vertices.iter().zip(lists) {
+                visits = visits.saturating_add(neighbors.len() as u64);
+                neighbors_of.entry(*vertex).or_default().extend(neighbors);
+            }
+        }
+        Ok((neighbors_of, visits))
+    }
+
     pub(crate) async fn out_degree_in_storage_snapshot(
         &self,
         snapshot: &GraphStorageSnapshot,
@@ -225,40 +961,28 @@ impl GraphShard {
     ) -> Result<Vec<VertexId>> {
         validate_component("cell_id", cell_id)?;
         validate_component("edge_type", edge_type)?;
-        let scan_options = remote_scan_options_for_expected_items(
-            self.degree_for_cache_admission(snapshot, &keys::degree_in(cell_id, edge_type, dst))
-                .await?,
-        );
+        let scan_options = remote_scan_options();
         let prefix = keys::in_prefix(cell_id, edge_type, dst);
         let mut iter = snapshot
             .scan_prefix_with_options(prefix.as_bytes(), .., &scan_options)
             .await?;
         let mut neighbors = BTreeSet::new();
         while let Some(kv) = iter.next().await? {
-            let key = String::from_utf8_lossy(&kv.key).into_owned();
-            neighbors.insert(decode_edge_record(&key, &kv.value)?.src);
+            neighbors.insert(edge_key_last_id(&kv.key, &kv.value)?);
         }
         Ok(neighbors.into_iter().collect())
     }
 
-    async fn degree_for_cache_admission(
-        &self,
-        snapshot: &GraphStorageSnapshot,
-        key: &str,
-    ) -> Result<u64> {
-        match snapshot
-            .get_with_options(key.as_bytes(), &remote_read_options())
-            .await?
-        {
-            Some(value) => decode_u64(key, &value),
-            // Missing counters must fail closed for cache admission. The scan
-            // remains correct; it simply cannot displace known hot blocks.
-            None => Ok(u64::MAX),
-        }
-    }
-
     pub async fn execute_cypher(&self, context: QueryContext, query: &str) -> Result<QueryOutput> {
-        Box::pin(self.execute_opencypher(context, query)).await
+        // Boxed innermost: the statement future is large, and each wrapper
+        // (clock, memory account, access cache) would otherwise move it again.
+        crate::core::state::with_txn_write_limits(
+            &self.limits,
+            crate::core::temporal::with_statement_clock(with_query_memory(Box::pin(
+                self.execute_opencypher(context, query),
+            ))),
+        )
+        .await
     }
 
     pub async fn execute_cypher_rows(
@@ -266,7 +990,13 @@ impl GraphShard {
         context: QueryContext,
         query: &str,
     ) -> Result<QueryResultSet> {
-        Box::pin(self.execute_opencypher_rows(context, query)).await
+        crate::core::state::with_txn_write_limits(
+            &self.limits,
+            crate::core::temporal::with_statement_clock(with_query_memory(Box::pin(
+                self.execute_opencypher_rows(context, query),
+            ))),
+        )
+        .await
     }
 
     pub async fn execute_cypher_rows_page(
@@ -276,7 +1006,13 @@ impl GraphShard {
         cursor: Option<QueryCursorToken>,
         page_size: usize,
     ) -> Result<QueryResultPage> {
-        Box::pin(self.execute_opencypher_rows_page(context, query, cursor, page_size)).await
+        crate::core::state::with_txn_write_limits(
+            &self.limits,
+            crate::core::temporal::with_statement_clock(with_query_memory(Box::pin(
+                self.execute_opencypher_rows_page(context, query, cursor, page_size),
+            ))),
+        )
+        .await
     }
 
     pub async fn execute_opencypher(
@@ -286,6 +1022,10 @@ impl GraphShard {
     ) -> Result<QueryOutput> {
         #[cfg(feature = "opencypher")]
         {
+            if let Some(ddl) = crate::query::cypher_rewrite::parse_schema_ddl(query) {
+                self.execute_schema_ddl(&context.cell_id, ddl).await?;
+                return Ok(QueryOutput::Mutation(QueryMutationResult::default()));
+            }
             if let Some(procedure) = crate::query::path_procedure::parse_native_path_procedure(
                 query,
                 &context.parameters,
@@ -295,20 +1035,129 @@ impl GraphShard {
                     .await
                     .map(QueryOutput::Rows);
             }
-            if let Some(parsed) =
-                parse_opencypher_mutation_query_with_parameters(query, &context.parameters)?
+            if let Some(call) =
+                crate::query::path_procedure::parse_graph_algorithm(query, &context.parameters)?
             {
-                let result =
-                    Box::pin(self.execute_parsed_opencypher_mutation(context, parsed)).await?;
-                return Ok(QueryOutput::Mutation(result));
+                return Box::pin(self.execute_graph_algorithm(context, call))
+                    .await
+                    .map(QueryOutput::Rows);
             }
-            let parsed = self
-                .parsed_opencypher_row_query(&context.cell_id, query, &context.parameters)
-                .await?;
-            let context = merge_opencypher_window(context, opencypher_outer_window(&parsed))?;
-            let result_set =
-                Box::pin(self.execute_parsed_opencypher_rows(context, parsed.clone())).await?;
-            Ok(query_result_set_to_output(&parsed, result_set))
+            if let Some(pipeline) = crate::query::opencypher::parse_catalog_pipeline(query)? {
+                let rows = self
+                    .execute_catalog_query(&context, pipeline.source())
+                    .await?;
+                let query = pipeline.query(&rows.rows)?;
+                return Box::pin(self.execute_opencypher(context, &query)).await;
+            }
+            if let Some(catalog) =
+                crate::query::opencypher::parse_catalog_query(query, &context.parameters)?
+            {
+                return self
+                    .execute_catalog_query(&context, catalog)
+                    .await
+                    .map(QueryOutput::Rows);
+            }
+            if let Some(plan) = crate::query::cypher_rewrite::in_transactions(query) {
+                let plan = plan.map_err(|feature| GraphError::UnsupportedQuery {
+                    dialect: "OpenCypher",
+                    feature,
+                })?;
+                // Each batch commits on its own, which an explicit
+                // transaction's single commit cannot hold (Neo4j refuses it
+                // there too).
+                if crate::core::state::in_explicit_transaction() {
+                    return Err(GraphError::UnsupportedQuery {
+                        dialect: "OpenCypher",
+                        feature: "CALL { … } IN TRANSACTIONS can only run in an implicit \
+                                  transaction"
+                            .to_string(),
+                    });
+                }
+                return Box::pin(self.execute_in_transactions(context, plan)).await;
+            }
+            // An integer `id` is lowered as the vertex it names unless the cell
+            // holds nodes sharing one (`INTEGER_IDS_PINNED`). A statement
+            // lowered so finds the cell marked once it has run (a read; a
+            // write checks before it commits) is lowered again and re-run.
+            let cell_id = context.cell_id.clone();
+            // Inside an explicit transaction a re-run would write twice into
+            // it: lower for shared ids from the start (always correct).
+            let explicit_or_general = crate::core::state::in_explicit_transaction()
+                || !crate::core::state::fast_paths_enabled();
+            if !explicit_or_general && self.integer_ids_shared(&cell_id).await? {
+                // A lone node merged by id takes the template first: it
+                // matches every node holding the id, and when it cannot give
+                // their rows it refuses before committing, so lowering again
+                // for the general path writes once (outside an explicit
+                // transaction, which would keep the first attempt's writes).
+                // A statement the template lowering refuses goes to the general
+                // path before anything runs. One it runs is re-run only on the
+                // plan writer's `MERGE_MATCHED_SEVERAL`, which it gives before
+                // committing: any other error may come after a commit (the
+                // reads that bind its rows), and a re-run would write twice.
+                let lowers =
+                    crate::query::opencypher::SHARED_ID_MERGE_TEMPLATE.sync_scope(true, || {
+                        crate::query::opencypher::INTEGER_IDS_PINNED.sync_scope(false, || {
+                            crate::query::opencypher::with_composite_parameters(
+                                &context.composite_parameters,
+                                || {
+                                    parse_opencypher_mutation_query_with_parameters(
+                                        query,
+                                        &context.parameters,
+                                    )
+                                },
+                            )
+                        })
+                    });
+                if !matches!(lowers, Err(GraphError::UnsupportedQuery { .. })) {
+                    let first = crate::query::opencypher::SHARED_ID_MERGE_TEMPLATE
+                        .scope(
+                            true,
+                            crate::query::opencypher::INTEGER_IDS_PINNED.scope(
+                                false,
+                                Box::pin(self.execute_opencypher_lowered(context.clone(), query)),
+                            ),
+                        )
+                        .await;
+                    let several = matches!(&first, Err(GraphError::UnsupportedQuery { feature, .. })
+                        if feature.starts_with(crate::query::opencypher::MERGE_MATCHED_SEVERAL));
+                    if !several {
+                        return first;
+                    }
+                }
+                return crate::query::opencypher::INTEGER_IDS_PINNED
+                    .scope(
+                        false,
+                        Box::pin(self.execute_opencypher_lowered(context, query)),
+                    )
+                    .await;
+            }
+            let shared = explicit_or_general;
+            let first = crate::query::opencypher::INTEGER_IDS_PINNED
+                .scope(
+                    !shared,
+                    Box::pin(self.execute_opencypher_lowered(context.clone(), query)),
+                )
+                .await;
+            if shared {
+                return first;
+            }
+            let rerun = match &first {
+                Err(GraphError::StatementReadConflict { key, .. }) => {
+                    *key == keys::shared_integer_ids(&cell_id)
+                }
+                Ok(QueryOutput::Rows(_)) => self.integer_ids_shared(&cell_id).await?,
+                _ => false,
+            };
+            if !rerun {
+                return first;
+            }
+            crate::query::opencypher::INTEGER_IDS_PINNED
+                .scope(
+                    false,
+                    Box::pin(self.execute_opencypher_lowered(context, query)),
+                )
+                .await
         }
         #[cfg(not(feature = "opencypher"))]
         {
@@ -320,12 +1169,898 @@ impl GraphShard {
         }
     }
 
+    /// Whether the cell holds a node whose integer `id` is stored apart from
+    /// the vertex it names (`keys::shared_integer_ids`). The mark is never
+    /// removed, so a cell seen marked is not read again.
+    ///
+    /// The mark is usually absent, and a point read of an absent key asks
+    /// every L0 SST in turn, newest first: on a cold cache, one object-store
+    /// fetch after another (5 L0 SSTs: ~110 ms of a 1-hop query's ~120 ms on
+    /// MinIO). A range read opens the L0 SSTs up to four at a time, so the
+    /// first read after opening, which is every statement's first read, is a
+    /// one-key range read: same SSTs, fetched concurrently (cold 1-hop 100 →
+    /// 78 ms). Later reads are point reads, which find the SSTs' filters
+    /// cached and cost a few microseconds where a range read costs hundreds.
+    #[cfg(feature = "opencypher")]
+    pub(crate) async fn integer_ids_shared(&self, cell_id: &str) -> Result<bool> {
+        if self
+            .shared_integer_id_cells
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(cell_id)
+        {
+            return Ok(true);
+        }
+        let key = keys::shared_integer_ids(cell_id);
+        let shared = if self
+            .shared_integer_ids_read
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            self.read_remote(&key).await?.is_some()
+        } else {
+            let mut iter = self.scan_remote_prefix(&key).await?;
+            let mut found = false;
+            while let Some(entry) = iter.next().await? {
+                if entry.key.as_ref() == key.as_bytes() {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if shared {
+            self.shared_integer_id_cells
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(cell_id.to_string());
+        }
+        Ok(shared)
+    }
+
+    /// Whether `key` exists, read once per query: a 5-id lookup read the two
+    /// drop markers three times and the integer-id mark five times, absent
+    /// keys that ask every L0 SST (25 gets for 5 vertices). A query reads one
+    /// snapshot, and the checks that must see a mark set while it runs (the
+    /// re-lowering in `execute_opencypher`, `ensure_integer_ids_still_pinned`
+    /// before a commit) read the key themselves. Outside a query: a read.
+    #[cfg(feature = "opencypher")]
+    pub(crate) async fn marker_present_in_query(&self, key: &str) -> Result<bool> {
+        use super::query_optimizer::QUERY_MARKERS;
+        if let Ok(Some(present)) = QUERY_MARKERS.try_with(|cache| cache.borrow().get(key).copied())
+        {
+            return Ok(present);
+        }
+        let present = self.read_remote(key).await?.is_some();
+        let _ = QUERY_MARKERS.try_with(|cache| cache.borrow_mut().insert(key.to_string(), present));
+        Ok(present)
+    }
+
+    #[cfg(not(feature = "opencypher"))]
+    pub(crate) async fn marker_present_in_query(&self, key: &str) -> Result<bool> {
+        Ok(self.read_remote(key).await?.is_some())
+    }
+
+    /// `integer_ids_shared` inside a query's matching: once per query (see
+    /// `marker_present_in_query`). A mark set meanwhile re-runs the statement.
+    #[cfg(feature = "opencypher")]
+    async fn integer_ids_shared_in_query(&self, cell_id: &str) -> Result<bool> {
+        if self
+            .shared_integer_id_cells
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(cell_id)
+        {
+            return Ok(true);
+        }
+        self.marker_present_in_query(&keys::shared_integer_ids(cell_id))
+            .await
+    }
+
+    /// Fails a statement lowered with pinned integer ids (`INTEGER_IDS_PINNED`)
+    /// once the cell is marked, before it commits: `execute_opencypher` lowers
+    /// it again. A mark after this check came after the statement's reads too.
+    #[cfg(feature = "opencypher")]
+    async fn ensure_integer_ids_still_pinned(&self, cell_id: &str) -> Result<()> {
+        if crate::query::opencypher::integer_ids_pinned()
+            && self.integer_ids_shared(cell_id).await?
+        {
+            return Err(GraphError::StatementReadConflict {
+                key: keys::shared_integer_ids(cell_id),
+                committed_seq: 0,
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "opencypher")]
+    async fn execute_opencypher_lowered(
+        &self,
+        context: QueryContext,
+        query: &str,
+    ) -> Result<QueryOutput> {
+        {
+            let segments = crate::query::opencypher::plan_write_segments(query, |segment| {
+                crate::query::opencypher::with_composite_parameters(
+                    &context.composite_parameters,
+                    || crate::query::opencypher::parse_write_segment(segment, &context.parameters),
+                )
+            })?;
+            if let Some(segments) = segments {
+                return Box::pin(self.execute_write_segments(context, segments)).await;
+            }
+            let parsed = crate::query::opencypher::with_composite_parameters(
+                &context.composite_parameters,
+                || parse_opencypher_mutation_query_with_parameters(query, &context.parameters),
+            );
+            // A statement no route takes as it is may still run as segments
+            // split after a MERGE (`split_write_segments_implicit`): refused
+            // while it is planned, before anything is written.
+            let parsed = match parsed {
+                Err(refused @ GraphError::UnsupportedQuery { .. }) => {
+                    if let Some(segments) =
+                        crate::query::opencypher::split_write_segments_implicit(query)?
+                    {
+                        return Box::pin(self.execute_write_segments(context, segments)).await;
+                    }
+                    // A lone MERGE writing more than literals, as the same
+                    // statement over one row; refused as it was if that is too.
+                    let Some(single) = crate::query::opencypher::single_row_merge_statement(query)
+                    else {
+                        return Err(refused);
+                    };
+                    let reparsed = crate::query::opencypher::with_composite_parameters(
+                        &context.composite_parameters,
+                        || {
+                            parse_opencypher_mutation_query_with_parameters(
+                                &single,
+                                &context.parameters,
+                            )
+                        },
+                    );
+                    if !matches!(reparsed, Ok(Some(_))) {
+                        return Err(refused);
+                    }
+                    return Box::pin(self.execute_opencypher_lowered(context, &single)).await;
+                }
+                parsed => parsed?,
+            };
+            if let Some(parsed) = parsed {
+                // Each action writes in its own transactions; with more than
+                // one, the statement's makes them one, as Cypher requires: a
+                // failing second CREATE pattern left the first one's
+                // relationships written. One action is one transaction already
+                // and keeps the record-level retry (`mutate_with_statement_retry`).
+                let run = || {
+                    let context = context.clone();
+                    let parsed = parsed.clone();
+                    Box::pin(async move {
+                        if let [RowMutationAction::WritePipeline(pipeline)] =
+                            parsed.actions.as_slice()
+                        {
+                            return Box::pin(self.execute_write_pipeline(context, pipeline)).await;
+                        }
+                        if parsed.tail.is_some() {
+                            return Box::pin(self.execute_mutation_with_tail(context, parsed))
+                                .await;
+                        }
+                        let result =
+                            Box::pin(self.execute_parsed_opencypher_mutation(context, parsed))
+                                .await?;
+                        Ok(QueryOutput::Mutation(result))
+                    })
+                };
+                // A patternless statement's MERGE/CREATE commits while it is
+                // planned, and a write pipeline's (`UNWIND … CREATE … RETURN`)
+                // before its tail runs; with a tail the statement's
+                // transaction holds that write until the tail has run, so an
+                // error in the tail leaves nothing written, as in Neo4j. (A
+                // pipeline whose RETURN divided by zero left its nodes.)
+                let patternless_with_tail =
+                    parsed.tail.is_some() && parsed.patterns.is_empty() && parsed.source.is_none();
+                let pipeline_with_tail = matches!(parsed.actions.as_slice(),
+                    [RowMutationAction::WritePipeline(pipeline)] if pipeline.tail.is_some());
+                // Under the store's lock only a statement that reads nothing
+                // of the store beyond what its writes bind (`CREATE … RETURN
+                // n.i`, `MERGE … RETURN`): it holds the lock briefly. One
+                // that scans held every other writer of the store for its
+                // whole run (plain writes 9x slower beside a 90 ms scan), so
+                // it stays optimistic. Either way it is atomic.
+                let pessimistic = match parsed.actions.as_slice() {
+                    [RowMutationAction::WritePipeline(pipeline)] => {
+                        pipeline.source.is_none()
+                            && pipeline
+                                .tail
+                                .as_deref()
+                                .is_none_or(tail_reads_only_its_rows)
+                    }
+                    _ => {
+                        patternless_with_tail
+                            && parsed.actions.len() == 1
+                            && parsed.tail.as_deref().is_none_or(tail_reads_only_its_rows)
+                    }
+                };
+                // A plain DELETE of nodes is checked before it writes
+                // (`ensure_deleted_nodes_left_bare`), so a node that keeps a
+                // relationship refuses the statement with nothing written.
+                // That check lists incoming edges through the reverse index;
+                // without it the statement runs in its own transaction, which
+                // undoes the deletions before the refused node. Not otherwise:
+                // a relationship-only DELETE (`… DELETE e`, the hot path) keeps
+                // its single commit without the transaction's retries.
+                let relationship_bindings: BTreeSet<&str> = parsed
+                    .patterns
+                    .iter()
+                    .filter_map(|pattern| match pattern {
+                        RowPattern::Edge(edge) => edge.binding.as_deref(),
+                        RowPattern::EdgeAlternatives(alternatives) => {
+                            alternatives.edge.binding.as_deref()
+                        }
+                        RowPattern::Node(_) => None,
+                    })
+                    .collect();
+                let deletes = !self.writes_reverse_index()
+                    && parsed.actions.iter().any(|action| match action {
+                        RowMutationAction::DeleteBinding {
+                            binding,
+                            detach: false,
+                        } => {
+                            parsed.source.is_some()
+                                || !relationship_bindings.contains(binding.as_str())
+                        }
+                        RowMutationAction::DeleteExpression { detach: false, .. } => true,
+                        _ => false,
+                    });
+                return if parsed.actions.len() > 1
+                    || patternless_with_tail
+                    || pipeline_with_tail
+                    || deletes
+                {
+                    self.atomic_statement(pessimistic, run).await
+                } else {
+                    run().await
+                };
+            }
+            let parsed = self.parsed_opencypher_row_query(&context, query).await?;
+            let context = merge_opencypher_window(context, opencypher_outer_window(&parsed))?;
+            let result_set =
+                Box::pin(self.execute_parsed_opencypher_rows(context, parsed.clone())).await?;
+            Ok(query_result_set_to_output(&parsed, result_set))
+        }
+    }
+
+    /// `CALL { … } IN TRANSACTIONS` (`in_transactions`): each batch its own
+    /// statement and commit, with its own idempotency key, so the batches
+    /// before a failing one stay written. `ON ERROR` says what a failure does.
+    #[cfg(feature = "opencypher")]
+    async fn execute_in_transactions(
+        &self,
+        context: QueryContext,
+        plan: crate::query::cypher_rewrite::InTransactions,
+    ) -> Result<QueryOutput> {
+        use crate::query::cypher_rewrite::{BatchSource, OnError};
+        let mut total = QueryMutationResult::default();
+        let mut batch = 0usize;
+        // One batch: Ok(Some(result)), or Ok(None) when ON ERROR says stop.
+        let run = |batch_context: QueryContext| {
+            let statement = plan.statement.clone();
+            async move { Box::pin(self.execute_opencypher(batch_context, &statement)).await }
+        };
+        let batch_context = |batch: usize| {
+            let mut batch_context = context.clone();
+            // Keys allow `[A-Za-z0-9_.-]`; `.batch-n` keeps each batch's own.
+            batch_context.idempotency_key = format!("{}.batch-{batch}", context.idempotency_key);
+            batch_context
+        };
+        match &plan.source {
+            BatchSource::Parameter(name) => {
+                // The list, as given: a list of maps or a list of values;
+                // each batch gets its slice in its place.
+                let batches: Vec<QueryContext> = if let Some(QueryParameterValue::List(items)) =
+                    context.composite_parameters.get(name)
+                {
+                    items
+                        .chunks(plan.rows)
+                        .enumerate()
+                        .map(|(index, chunk)| {
+                            let mut c = batch_context(index);
+                            c.composite_parameters
+                                .insert(name.clone(), QueryParameterValue::List(chunk.to_vec()));
+                            c
+                        })
+                        .collect()
+                } else if let Some(VertexPropertyValue::List(items)) = context.parameters.get(name)
+                {
+                    items
+                        .chunks(plan.rows)
+                        .enumerate()
+                        .map(|(index, chunk)| {
+                            let mut c = batch_context(index);
+                            c.parameters
+                                .insert(name.clone(), VertexPropertyValue::List(chunk.to_vec()));
+                            c
+                        })
+                        .collect()
+                } else {
+                    return Err(GraphError::UnsupportedQuery {
+                        dialect: "OpenCypher",
+                        feature: format!(
+                            "IN TRANSACTIONS batches the list parameter ${name}, which is missing or not a list"
+                        ),
+                    });
+                };
+                for batch_context in batches {
+                    match run(batch_context).await {
+                        Ok(output) => total = total.merged(output_mutation(output)),
+                        Err(_) if plan.on_error == OnError::Continue => continue,
+                        Err(_) if plan.on_error == OnError::Break => break,
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            BatchSource::Rows {
+                driving,
+                imports,
+                body,
+            } => {
+                use crate::query::cypher_rewrite::InTransactions;
+                // The driving rows, once (Eager): each row's imports.
+                let mut read_context = context.clone();
+                read_context.idempotency_key = format!("{}.driving", context.idempotency_key);
+                let QueryOutput::Rows(driven) =
+                    Box::pin(self.execute_opencypher(read_context, driving)).await?
+                else {
+                    return Err(GraphError::UnsupportedQuery {
+                        dialect: "OpenCypher",
+                        feature: "IN TRANSACTIONS reads its rows first".to_string(),
+                    });
+                };
+                // A column of nodes is carried as ids, found again per batch.
+                let mut nodes = Vec::new();
+                for (index, name) in imports.iter().enumerate() {
+                    let column = driven.rows.iter().map(|row| &row.values[index]);
+                    let mut kinds = column.filter(|value| **value != QueryValue::Null);
+                    match kinds.next() {
+                        Some(QueryValue::Node(_)) => nodes.push(name.clone()),
+                        Some(QueryValue::Relationship(_) | QueryValue::Path(_)) => {
+                            return Err(GraphError::UnsupportedQuery {
+                                dialect: "OpenCypher",
+                                feature: format!(
+                                    "IN TRANSACTIONS carries nodes and values between batches, not `{name}`"
+                                ),
+                            })
+                        }
+                        _ => {}
+                    }
+                }
+                let mut batch_rows = Vec::with_capacity(driven.rows.len());
+                for row in &driven.rows {
+                    let mut map = BTreeMap::new();
+                    for (name, value) in imports.iter().zip(&row.values) {
+                        let carried = match value {
+                            QueryValue::Node(node) => VertexPropertyValue::Integer(node.id),
+                            other => match other.to_property() {
+                                Some(value) => value,
+                                // A null import: the row's writes see null.
+                                None => continue,
+                            },
+                        };
+                        map.insert(name.clone(), QueryParameterValue::Scalar(carried));
+                    }
+                    batch_rows.push(QueryParameterValue::Map(map));
+                }
+                let statement = InTransactions::batch_statement(imports, &nodes, body);
+                for (index, chunk) in batch_rows.chunks(plan.rows).enumerate() {
+                    let mut batch_context = batch_context(index);
+                    batch_context.composite_parameters.insert(
+                        "__hydradb_batch".to_string(),
+                        QueryParameterValue::List(chunk.to_vec()),
+                    );
+                    match Box::pin(self.execute_opencypher(batch_context, &statement)).await {
+                        Ok(output) => total = total.merged(output_mutation(output)),
+                        Err(_) if plan.on_error == OnError::Continue => continue,
+                        Err(_) if plan.on_error == OnError::Break => break,
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            BatchSource::DeleteMatched => loop {
+                let batch_context = batch_context(batch);
+                batch += 1;
+                match run(batch_context).await {
+                    Ok(output) => {
+                        let result = output_mutation(output);
+                        let matched = result.matched_rows;
+                        total = total.merged(result);
+                        if matched == 0 {
+                            break;
+                        }
+                    }
+                    // A failing batch is retried by nothing here: CONTINUE
+                    // would match the same rows again, so it stops as BREAK.
+                    Err(_) if plan.on_error != OnError::Fail => break,
+                    Err(err) => return Err(err),
+                }
+            },
+        }
+        Ok(QueryOutput::Mutation(total))
+    }
+
+    /// A statement in write segments (`split_write_segments`): one write
+    /// transaction for all of them, each segment's reads seeing what the ones
+    /// before wrote and starting from the rows they produced, one commit at
+    /// the end — so a failure in any segment leaves nothing written. A commit
+    /// conflict re-runs the whole statement.
+    #[cfg(feature = "opencypher")]
+    async fn execute_write_segments(
+        &self,
+        context: QueryContext,
+        segments: Vec<crate::query::opencypher::WriteSegment>,
+    ) -> Result<QueryOutput> {
+        self.atomic_statement(false, || {
+            Box::pin(async {
+                let output = Box::pin(self.run_write_segments(&context, &segments)).await?;
+                // Reads through the statement's transaction: its own snapshot.
+                self.ensure_integer_ids_still_pinned(&context.cell_id)
+                    .await?;
+                Ok(output)
+            })
+        })
+        .await
+    }
+
+    /// Runs a write statement in one transaction committed at its end, so a
+    /// failure in any clause or action leaves nothing written, and re-runs it
+    /// whole on a commit conflict. Inside a statement transaction already (a
+    /// segment's own clauses), it runs in that one.
+    #[cfg(feature = "opencypher")]
+    async fn atomic_statement<T, F, Fut>(&self, pessimistic: bool, mut run: F) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        // The transaction commits at its snapshot's sequence + 1 (the epoch
+        // its records carry), so any commit to the store since then refuses
+        // it. Optimistically, 128 clients of `CREATE … RETURN` lost half
+        // their throughput to retries and waited up to 6 s (p99 2.8 s, against
+        // 0.34 s queued). A `pessimistic` statement (the caller's choice: one
+        // that reads nothing beyond its own rows) runs as an implicit explicit
+        // transaction (`ExplicitTransaction`): the store's write lock from its
+        // first read to its commit, released before the durable wait, so
+        // contenders queue instead of conflicting. Holding the lock through a
+        // scan holds every writer of the store, so the rest start optimistic;
+        // one that conflicts retries under the lock, where it cannot conflict
+        // again. Optimistic alone, four statements scanning 20k nodes beside
+        // 16 writers committed 2-3 times a second, p99 8-15 s; locked from the
+        // start, they held those writers to 17 writes a second.
+        // What fails retryably (a commit conflict, a record claim taken
+        // without waiting) retries with a jittered, growing pause: at least 32
+        // attempts, and on until `STATEMENT_RETRY_WINDOW` is spent, then
+        // reaches the client as retryable contention.
+        const STATEMENT_ATTEMPTS: u32 = 32;
+        const STATEMENT_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+        if GraphStore::in_statement_transaction() {
+            return run().await;
+        }
+        // Inside a client's explicit transaction the statement joins it.
+        let in_explicit = crate::core::state::in_explicit_transaction();
+        let started = std::time::Instant::now();
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let outcome = if !in_explicit && (pessimistic || attempt > 1 || self.write_contended())
+            {
+                let explicit = Arc::new(crate::core::state::ExplicitTransaction::new(false));
+                let ran = crate::core::state::EXPLICIT_TRANSACTION
+                    .scope(
+                        Arc::clone(&explicit),
+                        self.db
+                            .with_statement_transaction(self.await_durable_writes, run()),
+                    )
+                    .await;
+                match ran {
+                    // A commit under the lock meets no other: its failure is
+                    // not retried (the statement's counters are already in).
+                    Ok(value) => {
+                        return explicit.commit().await.map(|_| value);
+                    }
+                    Err(err) => {
+                        explicit.rollback();
+                        Err(err)
+                    }
+                }
+            } else {
+                self.db
+                    .with_statement_transaction(self.await_durable_writes, run())
+                    .await
+            };
+            match outcome {
+                Err(err)
+                    if (is_retryable_write_conflict(&err)
+                        || (!in_explicit && is_busy_record_claim(&err)))
+                        && (attempt < STATEMENT_ATTEMPTS
+                            || started.elapsed() < STATEMENT_RETRY_WINDOW) =>
+                {
+                    self.operation_metrics
+                        .write_retries
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.note_write_conflict();
+                    let ceiling_us = 50_u64 << attempt.min(10);
+                    let jitter = u64::from(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .subsec_nanos(),
+                    );
+                    tokio::time::sleep(std::time::Duration::from_micros(jitter % ceiling_us)).await;
+                }
+                outcome => return outcome,
+            }
+        }
+    }
+
+    #[cfg(feature = "opencypher")]
+    async fn run_write_segments(
+        &self,
+        context: &QueryContext,
+        segments: &[crate::query::opencypher::WriteSegment],
+    ) -> Result<QueryOutput> {
+        let mut rows = vec![BindingRow::default()];
+        let mut total = QueryMutationResult::default();
+        // What earlier segments deleted, for the last one's RETURN.
+        let mut deleted = crate::query::opencypher::DeletedEntities::default();
+        for (index, segment) in segments.iter().enumerate() {
+            let mut parsed = crate::query::opencypher::with_composite_parameters(
+                &context.composite_parameters,
+                || crate::query::opencypher::parse_write_segment(segment, &context.parameters),
+            )?
+            .ok_or_else(|| GraphError::UnsupportedQuery {
+                dialect: "OpenCypher",
+                feature: format!(
+                    "statement segment {} is not a write: {}",
+                    index + 1,
+                    segment.text
+                ),
+            })?;
+            // The rows a segment starts from carry vertex ids and
+            // relationships; its WITH may read whole nodes and relationships,
+            // as they are now (in this transaction).
+            if index > 0 {
+                let budget = QueryBudget::new(
+                    context.max_runtime_ms.or(self.limits.max_query_runtime_ms),
+                    context.cancellation_token.clone(),
+                );
+                let read_epoch = self.db.snapshot().await?.seq();
+                self.refresh_row_metadata(&context.cell_id, &mut rows, read_epoch, &budget)
+                    .await?;
+            }
+            // A row pipeline (`UNWIND … CREATE …`, or `WITH a AS x CREATE (x)-…`
+            // after an earlier segment): its reads start from the rows the
+            // segment before produced, and its rows, with what it created
+            // bound, seed the next.
+            if let [RowMutationAction::WritePipeline(pipeline)] = parsed.actions.as_slice() {
+                let mut segment_context = context.clone();
+                segment_context.idempotency_key =
+                    format!("{}.segment.{index}", context.idempotency_key);
+                let (result, bindings) = SEGMENT_SEED
+                    .scope(
+                        std::mem::take(&mut rows),
+                        SEGMENTS_FOLLOW.scope(
+                            index + 1 < segments.len(),
+                            Box::pin(self.run_write_pipeline(segment_context, pipeline)),
+                        ),
+                    )
+                    .await?;
+                total = total.merged(result);
+                if let Some(tail) = &pipeline.tail {
+                    return crate::query::opencypher::DELETED_IN_STATEMENT
+                        .scope(
+                            deleted,
+                            self.segment_tail_output(context, bindings, (**tail).clone()),
+                        )
+                        .await;
+                }
+                rows = bindings;
+                continue;
+            }
+            let mut segment_context = context.clone();
+            segment_context.idempotency_key =
+                format!("{}.segment.{index}", context.idempotency_key);
+            let tail = parsed.tail.take();
+            let plan = SEGMENT_SEED
+                .scope(
+                    std::mem::take(&mut rows),
+                    Box::pin(self.plan_parsed_opencypher_mutation(segment_context.clone(), parsed)),
+                )
+                .await?;
+            deleted
+                .vertices
+                .extend(plan.deleted.vertices.iter().copied());
+            deleted
+                .relationships
+                .extend(plan.deleted.relationships.iter().cloned());
+            // The segment's own key: its deletes were named with it.
+            let (result, bindings) = self.commit_mutation_plan(&segment_context, plan).await?;
+            total = total.merged(result);
+            rows = bindings;
+            if let Some(tail) = tail {
+                return crate::query::opencypher::DELETED_IN_STATEMENT
+                    .scope(deleted, self.segment_tail_output(context, rows, *tail))
+                    .await;
+            }
+        }
+        Ok(QueryOutput::Mutation(total))
+    }
+
+    /// The last segment's `RETURN` over its rows, read through the statement's
+    /// transaction: the statement's result.
+    #[cfg(feature = "opencypher")]
+    async fn segment_tail_output(
+        &self,
+        context: &QueryContext,
+        mut rows: Vec<BindingRow>,
+        tail: ParsedRowQuery,
+    ) -> Result<QueryOutput> {
+        let budget = QueryBudget::new(
+            context.max_runtime_ms.or(self.limits.max_query_runtime_ms),
+            context.cancellation_token.clone(),
+        );
+        let read_epoch = self.db.snapshot().await?.seq();
+        // What the RETURN reads is what the writes left.
+        self.refresh_row_metadata(&context.cell_id, &mut rows, read_epoch, &budget)
+            .await?;
+        let window = opencypher_outer_window(&tail);
+        let result_set = Box::pin(self.continue_write_tail(
+            &context.cell_id,
+            read_epoch,
+            tail,
+            rows,
+            window,
+            &budget,
+        ))
+        .await?;
+        Ok(QueryOutput::Rows(result_set.with_contains_updates(true)))
+    }
+
+    /// A constant `RETURN`, or a catalog procedure answered from the index key
+    /// families: labels from `vlabel/`, relationship types from `e/out/` and
+    /// `seg/out/`, property keys from the vertex, edge and relationship
+    /// property indexes.
+    ///
+    /// Like every read, it runs on one storage snapshot and reports that
+    /// snapshot's sequence, which the client service turns into a bookmark.
+    #[cfg(feature = "opencypher")]
+    async fn execute_catalog_query(
+        &self,
+        context: &QueryContext,
+        catalog: crate::query::opencypher::CatalogQuery,
+    ) -> Result<QueryResultSet> {
+        validate_component("cell_id", &context.cell_id)?;
+        let snapshot = if context.uses_refreshed_reader() {
+            self.db.reader_snapshot().await?
+        } else {
+            self.db.snapshot().await?
+        };
+        let read_epoch = snapshot.seq();
+        let result =
+            GraphStore::scope_snapshot(snapshot, self.catalog_rows(&context.cell_id, catalog))
+                .await?;
+        Ok(result
+            .with_read_epoch(read_epoch)
+            .with_storage_sequence(read_epoch))
+    }
+
+    #[cfg(feature = "opencypher")]
+    async fn catalog_rows(
+        &self,
+        cell_id: &str,
+        catalog: crate::query::opencypher::CatalogQuery,
+    ) -> Result<QueryResultSet> {
+        use crate::query::opencypher::{CatalogProcedure, CatalogQuery};
+        let (procedure, yielded) = match catalog {
+            CatalogQuery::Constant { columns, row } => {
+                return Ok(QueryResultSet::new(columns, vec![row]))
+            }
+            CatalogQuery::Procedure { procedure, yielded } => (procedure, yielded),
+        };
+        let string = |value: String| QueryValue::Property(VertexPropertyValue::String(value));
+        let names = |names: BTreeSet<String>| {
+            names
+                .into_iter()
+                .map(|name| vec![string(name)])
+                .collect::<Vec<_>>()
+        };
+        let rows = match procedure {
+            CatalogProcedure::Labels => names(
+                self.distinct_key_components(&format!("cell/{cell_id}/vlabel/"))
+                    .await?,
+            ),
+            CatalogProcedure::RelationshipTypes => names(
+                self.edge_types_in_cell(cell_id)
+                    .await?
+                    .into_iter()
+                    .collect(),
+            ),
+            CatalogProcedure::PropertyKeys => {
+                let mut keys = self
+                    .distinct_key_components(&format!("cell/{cell_id}/vprop_idx/"))
+                    .await?;
+                for family in ["eprop_idx", "rprop_idx"] {
+                    for edge_type in self
+                        .distinct_key_components(&format!("cell/{cell_id}/{family}/"))
+                        .await?
+                    {
+                        keys.extend(
+                            self.distinct_key_components(&format!(
+                                "cell/{cell_id}/{family}/{}/",
+                                crate::codec::name_component(&edge_type)
+                            ))
+                            .await?,
+                        );
+                    }
+                }
+                // `id` is every vertex's identity, readable as `n.id`, though it
+                // is not stored as a property.
+                let mut has_vertices = !keys.is_empty();
+                for family in ["vlabel", "e/out", "seg/out"] {
+                    has_vertices = has_vertices
+                        || self
+                            .scan_remote_prefix(&format!("cell/{cell_id}/{family}/"))
+                            .await?
+                            .next()
+                            .await?
+                            .is_some();
+                }
+                if has_vertices {
+                    keys.insert("id".to_string());
+                }
+                names(keys)
+            }
+            CatalogProcedure::ShowIndexes => {
+                super::schema::index_rows(&self.schema_rules(cell_id).await?)
+            }
+            CatalogProcedure::ShowConstraints => {
+                super::schema::constraint_rows(&self.schema_rules(cell_id).await?)
+            }
+            CatalogProcedure::Components => vec![vec![
+                string("HydraDB".to_string()),
+                QueryValue::List(vec![string(env!("CARGO_PKG_VERSION").to_string())]),
+                string("community".to_string()),
+            ]],
+        };
+        let indexes = yielded
+            .iter()
+            .map(|column| {
+                procedure
+                    .columns()
+                    .iter()
+                    .position(|candidate| candidate == column)
+                    .expect("lowering admits only the procedure's own columns")
+            })
+            .collect::<Vec<_>>();
+        Ok(QueryResultSet::new(
+            yielded.iter().map(QueryColumn::new).collect(),
+            rows.into_iter()
+                .map(|row| QueryRow::new(indexes.iter().map(|&index| row[index].clone()).collect()))
+                .collect(),
+        ))
+    }
+
+    /// Distinct values of the key component right after `prefix`, one seek per
+    /// value instead of a scan of every key under it. Components never contain
+    /// `/` (`validate_component`), and `/` sorts just below `0`, so seeking to
+    /// `{value}0` passes every `{value}/…` key and stops at the next value.
+    pub(crate) async fn distinct_key_components(&self, prefix: &str) -> Result<BTreeSet<String>> {
+        let mut values = BTreeSet::new();
+        let mut start = None;
+        loop {
+            let mut iter = self
+                .db
+                .scan_prefix_with_options(prefix.as_bytes(), start.take(), &remote_scan_options())
+                .await?;
+            let Some(kv) = iter.next().await? else {
+                return Ok(values);
+            };
+            let key = String::from_utf8_lossy(&kv.key).into_owned();
+            let value = key
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.split('/').next())
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| GraphError::CorruptValue {
+                    key: key.clone(),
+                    reason: "catalog key has no component after its family prefix".to_string(),
+                })?
+                .to_string();
+            start = Some(format!("{value}0").into_bytes());
+            // Every family scanned here is keyed by a name.
+            values.insert(crate::codec::name_from_component(&value)?.into_owned());
+        }
+    }
+
     pub async fn execute_opencypher_rows(
         &self,
         context: QueryContext,
         query: &str,
     ) -> Result<QueryResultSet> {
         #[cfg(feature = "opencypher")]
+        {
+            let cell_id = context.cell_id.clone();
+            self.read_with_integer_id_lowering(&cell_id, || {
+                Box::pin(self.execute_opencypher_rows_lowered(context.clone(), query))
+            })
+            .await
+        }
+        #[cfg(not(feature = "opencypher"))]
+        {
+            let _ = (context, query);
+            Err(GraphError::UnsupportedQuery {
+                dialect: "OpenCypher",
+                feature: "enable the opencypher Cargo feature to parse Cypher".to_string(),
+            })
+        }
+    }
+
+    #[cfg(feature = "opencypher")]
+    pub(crate) fn unshared_integer_ids_at(&self, cell_id: &str) -> Option<u64> {
+        self.unshared_integer_ids_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(cell_id)
+            .copied()
+    }
+
+    /// Runs a read with an integer `id` lowered as the cell's mark has it
+    /// (`INTEGER_IDS_PINNED`), and again, unpinned, if the mark appeared
+    /// while it ran: a read lowered before the first shared id would miss it.
+    #[cfg(feature = "opencypher")]
+    async fn read_with_integer_id_lowering<T, F, Fut>(&self, cell_id: &str, run: F) -> Result<T>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        // Two reads of an absent key per query (each asks every L0 SST) were
+        // most of a cached page's time. A mark is a commit, so while the
+        // durable sequence read before an unmarked read has not moved, the
+        // cell is still unmarked: neither read is needed.
+        let before = if crate::core::state::reads_durable_store() {
+            Some(self.db.durable_sequence().await?)
+        } else {
+            None
+        };
+        let shared = match before {
+            Some(sequence) if self.unshared_integer_ids_at(cell_id) == Some(sequence) => false,
+            _ => self.integer_ids_shared(cell_id).await?,
+        };
+        if let (false, Some(sequence)) = (shared, before) {
+            self.unshared_integer_ids_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(cell_id.to_string(), sequence);
+        }
+        let first = crate::query::opencypher::INTEGER_IDS_PINNED
+            .scope(!shared, run())
+            .await;
+        if shared {
+            return first;
+        }
+        if let Some(sequence) = before {
+            if self.db.durable_sequence().await? == sequence {
+                return first;
+            }
+        }
+        if !self.integer_ids_shared(cell_id).await? {
+            return first;
+        }
+        crate::query::opencypher::INTEGER_IDS_PINNED
+            .scope(false, run())
+            .await
+    }
+
+    #[cfg(feature = "opencypher")]
+    async fn execute_opencypher_rows_lowered(
+        &self,
+        context: QueryContext,
+        query: &str,
+    ) -> Result<QueryResultSet> {
         {
             if let Some(procedure) = crate::query::path_procedure::parse_native_path_procedure(
                 query,
@@ -334,9 +2069,24 @@ impl GraphShard {
             )? {
                 return Box::pin(self.execute_native_path_rows(context, procedure)).await;
             }
-            let parsed = self
-                .parsed_opencypher_row_query(&context.cell_id, query, &context.parameters)
-                .await?;
+            if let Some(call) =
+                crate::query::path_procedure::parse_graph_algorithm(query, &context.parameters)?
+            {
+                return Box::pin(self.execute_graph_algorithm(context, call)).await;
+            }
+            if let Some(pipeline) = crate::query::opencypher::parse_catalog_pipeline(query)? {
+                let rows = self
+                    .execute_catalog_query(&context, pipeline.source())
+                    .await?;
+                let query = pipeline.query(&rows.rows)?;
+                return Box::pin(self.execute_opencypher_rows_lowered(context, &query)).await;
+            }
+            if let Some(catalog) =
+                crate::query::opencypher::parse_catalog_query(query, &context.parameters)?
+            {
+                return self.execute_catalog_query(&context, catalog).await;
+            }
+            let parsed = self.parsed_opencypher_row_query(&context, query).await?;
             let context = merge_opencypher_window(context, opencypher_outer_window(&parsed))?;
             Box::pin(self.execute_parsed_opencypher_rows(context, parsed)).await
         }
@@ -359,6 +2109,36 @@ impl GraphShard {
     ) -> Result<QueryResultPage> {
         #[cfg(feature = "opencypher")]
         {
+            let cell_id = context.cell_id.clone();
+            self.read_with_integer_id_lowering(&cell_id, || {
+                Box::pin(self.execute_opencypher_rows_page_lowered(
+                    context.clone(),
+                    query,
+                    cursor,
+                    page_size,
+                ))
+            })
+            .await
+        }
+        #[cfg(not(feature = "opencypher"))]
+        {
+            let _ = (context, query, cursor, page_size);
+            Err(GraphError::UnsupportedQuery {
+                dialect: "OpenCypher",
+                feature: "enable the opencypher Cargo feature to parse Cypher".to_string(),
+            })
+        }
+    }
+
+    #[cfg(feature = "opencypher")]
+    async fn execute_opencypher_rows_page_lowered(
+        &self,
+        context: QueryContext,
+        query: &str,
+        cursor: Option<QueryCursorToken>,
+        page_size: usize,
+    ) -> Result<QueryResultPage> {
+        {
             if let Some(procedure) = crate::query::path_procedure::parse_native_path_procedure(
                 query,
                 &context.parameters,
@@ -371,9 +2151,47 @@ impl GraphShard {
                 )
                 .await;
             }
-            let parsed = self
-                .parsed_opencypher_row_query(&context.cell_id, query, &context.parameters)
-                .await?;
+            if let Some(call) =
+                crate::query::path_procedure::parse_graph_algorithm(query, &context.parameters)?
+            {
+                if let Some(cursor) = cursor {
+                    return self
+                        .continue_native_path_page(&context, query, cursor, page_size)
+                        .await;
+                }
+                if page_size == 0 {
+                    return Err(GraphError::UnsupportedQuery {
+                        dialect: "OpenCypher",
+                        feature: "algorithm page size must be greater than zero".to_string(),
+                    });
+                }
+                let (scope, cell_id, parameters) = (
+                    context.scope.clone(),
+                    context.cell_id.clone(),
+                    context.parameters.clone(),
+                );
+                let result = Box::pin(self.execute_graph_algorithm(context, call)).await?;
+                return self
+                    .page_native_rows(scope, cell_id, parameters, query, result, page_size)
+                    .await;
+            }
+            if let Some(pipeline) = crate::query::opencypher::parse_catalog_pipeline(query)? {
+                let rows = self
+                    .execute_catalog_query(&context, pipeline.source())
+                    .await?;
+                let query = pipeline.query(&rows.rows)?;
+                return Box::pin(
+                    self.execute_opencypher_rows_page_lowered(context, &query, cursor, page_size),
+                )
+                .await;
+            }
+            if let Some(catalog) =
+                crate::query::opencypher::parse_catalog_query(query, &context.parameters)?
+            {
+                let result = self.execute_catalog_query(&context, catalog).await?;
+                return Ok(QueryResultPage::new(result.columns, result.rows, None));
+            }
+            let parsed = self.parsed_opencypher_row_query(&context, query).await?;
             let context = merge_opencypher_window(context, opencypher_outer_window(&parsed))?;
             if context.read_epoch.is_some() && context.validated_read_epoch().is_none() {
                 return Err(GraphError::UnsupportedQuery {
@@ -530,8 +2348,8 @@ impl GraphShard {
                 feature: "historical graph epochs are not storage snapshots; execute against a current SlateDB snapshot".to_string(),
             });
         }
-        let parsed = self
-            .parsed_opencypher_row_query(&context.cell_id, query, &context.parameters)
+        let mut parsed = self.parsed_opencypher_row_query(&context, query).await?;
+        self.resolve_untyped_relationships(&context.cell_id, &mut parsed)
             .await?;
         let context = merge_opencypher_window(context, opencypher_outer_window(&parsed))?;
         let read_epoch = self.query_read_epoch(&context).await?;
@@ -542,30 +2360,46 @@ impl GraphShard {
     #[cfg(feature = "opencypher")]
     async fn parsed_opencypher_row_query(
         &self,
-        cell_id: &str,
+        context: &QueryContext,
         query: &str,
-        parameters: &BTreeMap<String, VertexPropertyValue>,
     ) -> Result<ParsedRowQuery> {
-        if !parameters.is_empty() {
-            return parse_opencypher_row_query_with_parameters(query, parameters);
+        let (cell_id, parameters) = (context.cell_id.as_str(), &context.parameters);
+        // Parameters are lowered into the plan, so only a parameterless one
+        // is cached by its text.
+        if !parameters.is_empty() || !context.composite_parameters.is_empty() {
+            return crate::query::opencypher::with_composite_parameters(
+                &context.composite_parameters,
+                || parse_opencypher_row_query_with_parameters(query, parameters),
+            );
         }
-        let key = ParsedRowQueryCacheKey::new(query);
-        if let Some(parsed) = self.parsed_row_query_cache.lock().await.get(&key) {
+        let key =
+            ParsedRowQueryCacheKey::new(query, crate::query::opencypher::integer_ids_pinned());
+        // The lock covers an `Arc` clone; the deep copy the caller owns is made
+        // after it is released, so concurrent queries do not queue on it.
+        let cached = self
+            .parsed_row_query_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key);
+        if let Some(parsed) = cached {
             self.cache_metrics
                 .record_hit(GraphCacheKind::ParsedRowQuery);
-            return Ok(parsed);
+            return Ok(parsed.as_ref().clone());
         }
 
         self.cache_metrics
             .record_miss(GraphCacheKind::ParsedRowQuery);
         let parsed = parse_opencypher_row_query_with_parameters(query, parameters)?;
-        self.parsed_row_query_cache.lock().await.insert(
-            key,
-            parsed.clone(),
-            cell_id.to_string(),
-            false,
-            &self.cache_metrics,
-        );
+        self.parsed_row_query_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                key,
+                Arc::new(parsed.clone()),
+                cell_id.to_string(),
+                false,
+                &self.cache_metrics,
+            );
         Ok(parsed)
     }
 
@@ -623,7 +2457,7 @@ impl GraphShard {
                     let read_epoch = snapshot.seq();
                     tracing::Span::current().record("hydradb.read_epoch", read_epoch);
                     let context = context.with_validated_storage_read_epoch(read_epoch, read_epoch);
-                    GraphStore::scope_snapshot(
+                    GraphStore::scope_read_query(
                         snapshot,
                         Box::pin(self.execute_parsed_opencypher_rows_inner(context, query)),
                     )
@@ -740,7 +2574,7 @@ impl GraphShard {
 
         if !union_all {
             let mut seen = BTreeSet::new();
-            rows.retain(|row| seen.insert(row.values.clone()));
+            rows.retain(|row| seen.insert(equivalence_key(&row.values)));
         }
 
         let projected = rows
@@ -758,49 +2592,187 @@ impl GraphShard {
         &self,
         cell_id: &str,
         read_epoch: StorageSequence,
-        query: ParsedRowQuery,
+        mut query: ParsedRowQuery,
         window: QueryWindow,
         budget: &QueryBudget,
     ) -> Result<QueryResultSet> {
-        if let Some(result) = self
-            .try_execute_graph_kernel_row_query(cell_id, read_epoch, &query, window, budget)
-            .await?
-        {
-            return Ok(result);
-        }
-        if let Some(result) = self
-            .try_execute_source_relationship_id_rows_query(
-                cell_id, read_epoch, &query, window, budget,
+        let strategy_reads = crate::core::state::profile_reads();
+        self.resolve_untyped_relationships(cell_id, &mut query)
+            .await?;
+        // The fast paths read a clause's patterns alone; a shortest path is
+        // only resolved by the general pipeline.
+        let shortest_paths = query
+            .pattern_groups
+            .iter()
+            .chain(
+                query
+                    .with_stages
+                    .iter()
+                    .flat_map(|stage| stage.then_match.iter()),
             )
+            .any(RowMatchGroup::binds_paths);
+        // The fast paths know nothing of `CALL { … }` either.
+        let general_only =
+            shortest_paths || query.with_stages.iter().any(|stage| stage.call.is_some());
+        if !general_only {
+            if let Some(result) = self
+                .try_execute_graph_kernel_row_query(cell_id, read_epoch, &query, window, budget)
+                .await?
+            {
+                return Ok(profiled_strategy(
+                    "GraphKernelExpand",
+                    result,
+                    strategy_reads,
+                ));
+            }
+            if let Some(result) = self
+                .try_execute_source_relationship_id_rows_query(
+                    cell_id, read_epoch, &query, window, budget,
+                )
+                .await?
+            {
+                return Ok(profiled_strategy(
+                    "RelationshipByIdSeek",
+                    result,
+                    strategy_reads,
+                ));
+            }
+            if let Some(result) = self
+                .try_execute_relationship_count_query(cell_id, read_epoch, &query, window, budget)
+                .await?
+            {
+                return Ok(profiled_strategy(
+                    "RelationshipCountFromCountStore",
+                    result,
+                    strategy_reads,
+                ));
+            }
+            if let Some(result) = self
+                .try_execute_relationship_rows_query(cell_id, read_epoch, &query, window, budget)
+                .await?
+            {
+                return Ok(profiled_strategy(
+                    "DirectedRelationshipTypeScan",
+                    result,
+                    strategy_reads,
+                ));
+            }
+            if let Some(result) = Box::pin(self.try_execute_ordered_string_vertex_rows_query(
+                cell_id, read_epoch, &query, window, budget,
+            ))
             .await?
-        {
-            return Ok(result);
-        }
-        if let Some(result) = self
-            .try_execute_relationship_count_query(cell_id, read_epoch, &query, window, budget)
-            .await?
-        {
-            return Ok(result);
-        }
-        if let Some(result) = self
-            .try_execute_relationship_rows_query(cell_id, read_epoch, &query, window, budget)
-            .await?
-        {
-            return Ok(result);
-        }
-        if let Some(result) = Box::pin(self.try_execute_ordered_string_vertex_rows_query(
-            cell_id, read_epoch, &query, window, budget,
-        ))
-        .await?
-        {
-            return Ok(result);
+            {
+                return Ok(profiled_strategy("NodeIndexScan", result, strategy_reads));
+            }
+
+            if let Some(result) = self.unless_label_candidates_refused(
+                self.try_execute_vertex_label_count(cell_id, &query, window, budget)
+                    .await,
+            )? {
+                return Ok(profiled_strategy(
+                    "NodeCountFromCountStore",
+                    result,
+                    strategy_reads,
+                ));
+            }
+            if let Some(result) = self.unless_label_candidates_refused(
+                self.try_execute_relationship_type_count(
+                    cell_id, read_epoch, &query, window, budget,
+                )
+                .await,
+            )? {
+                return Ok(profiled_strategy(
+                    "RelationshipCountFromCountStore",
+                    result,
+                    strategy_reads,
+                ));
+            }
+            if let Some(result) = self.unless_label_candidates_refused(
+                self.try_execute_reachable_count(cell_id, read_epoch, &query, window, budget)
+                    .await,
+            )? {
+                return Ok(profiled_strategy("ReachableCount", result, strategy_reads));
+            }
+            if let Some(result) = self.unless_label_candidates_refused(
+                self.try_execute_degree_groups(cell_id, read_epoch, &query, window, budget)
+                    .await,
+            )? {
+                return Ok(profiled_strategy(
+                    "DegreeCountFromCountStore",
+                    result,
+                    strategy_reads,
+                ));
+            }
+            if let Some(result) = self.unless_label_candidates_refused(
+                self.try_execute_factorized_count(
+                    cell_id, read_epoch, &query, window, budget, false,
+                )
+                .await,
+            )? {
+                return Ok(profiled_strategy("FactorizedCount", result, strategy_reads));
+            }
+            if let Some(result) = self
+                .try_execute_streaming_aggregate(cell_id, read_epoch, &query, window, budget)
+                .await?
+            {
+                return Ok(profiled_strategy(
+                    "EagerAggregation",
+                    result,
+                    strategy_reads,
+                ));
+            }
+            if let Some(result) = self
+                .try_execute_ordered_pair_top_k(cell_id, read_epoch, &query, window, budget)
+                .await?
+            {
+                return Ok(profiled_strategy("Top", result, strategy_reads));
+            }
+            if let Some(result) = self
+                .try_execute_streaming_top_k(cell_id, read_epoch, &query, window, budget)
+                .await?
+            {
+                return Ok(profiled_strategy("Top", result, strategy_reads));
+            }
+            if let Some(result) = self
+                .try_execute_streaming_limit(cell_id, read_epoch, &query, window, budget)
+                .await?
+            {
+                return Ok(profiled_strategy("Limit", result, strategy_reads));
+            }
         }
 
-        let bindings = if query.pattern_groups.is_empty() {
+        if !general_only {
+            if let Some(bindings) = self
+                .id_ordered_top_bindings(cell_id, &query, read_epoch, budget)
+                .await?
+            {
+                let projection_reads = crate::core::state::profile_reads();
+                let projection = profile_projection_name(&query);
+                let result =
+                    Box::pin(self.continue_row_pipeline(
+                        cell_id, read_epoch, query, bindings, window, budget,
+                    ))
+                    .await?;
+                return Ok(profiled_strategy(projection, result, projection_reads));
+            }
+        }
+        // No MATCH at all (`RETURN 1`, `WITH [1, 2] AS xs UNWIND xs AS x …`):
+        // Cypher starts every query from one empty row.
+        let bindings = if query.pattern_groups.is_empty() && query.patterns.is_empty() {
+            vec![BindingRow::default()]
+        } else if query.pattern_groups.is_empty() {
             let mut bindings = self
                 .match_row_patterns(cell_id, &query.patterns, read_epoch, budget)
                 .await?;
             if let Some(predicate) = &query.predicate {
+                self.resolve_pattern_predicates(
+                    cell_id,
+                    read_epoch,
+                    budget,
+                    predicate,
+                    &mut bindings,
+                )
+                .await?;
                 let mut filtered = Vec::with_capacity(bindings.len());
                 for row in bindings {
                     budget.check("cypher_where")?;
@@ -812,10 +2784,400 @@ impl GraphShard {
             }
             bindings
         } else {
-            self.match_row_pattern_groups(cell_id, &query.pattern_groups, read_epoch, budget)
+            match self
+                .match_row_pattern_groups(
+                    cell_id,
+                    &query.pattern_groups,
+                    read_epoch,
+                    budget,
+                    vec![BindingRow::default()],
+                )
+                .await
+            {
+                Ok(bindings) => bindings,
+                // Too many rows to hold, but they would only be aggregated:
+                // aggregate them a chunk of seeds at a time instead.
+                Err(err) if !general_only && self.is_intermediate_row_rejection(&err) => {
+                    {
+                        if let Some(result) = self
+                            .try_execute_factorized_count(
+                                cell_id, read_epoch, &query, window, budget, true,
+                            )
+                            .await?
+                        {
+                            return Ok(profiled_strategy(
+                                "FactorizedCount",
+                                result,
+                                strategy_reads,
+                            ));
+                        }
+                    }
+                    if let Some(result) = self
+                        .streaming_aggregate(cell_id, read_epoch, &query, window, budget, true)
+                        .await?
+                    {
+                        return Ok(profiled_strategy(
+                            "EagerAggregation",
+                            result,
+                            strategy_reads,
+                        ));
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        let projection_reads = crate::core::state::profile_reads();
+        let projection = profile_projection_name(&query);
+        let result = Box::pin(
+            self.continue_row_pipeline(cell_id, read_epoch, query, bindings, window, budget),
+        )
+        .await?;
+        Ok(profiled_strategy(projection, result, projection_reads))
+    }
+
+    /// Everything after a query's first MATCH has bound its rows: the WITH
+    /// stages, comprehensions, pattern predicates and the RETURN. A write
+    /// pipeline (`UNWIND … CREATE … RETURN`) enters here with the rows its
+    /// writes bound.
+    /// A write's tail over the rows its writes bound: the MATCH clauses it
+    /// starts with first (`CREATE (n) WITH n MATCH (m) RETURN count(m)`; a
+    /// `WITH` passing every binding through leaves them the tail's own
+    /// patterns), then its stages and RETURN. `continue_row_pipeline` runs
+    /// only the stages, so those MATCHes were dropped ("unbound variable m").
+    #[cfg(feature = "opencypher")]
+    async fn continue_write_tail(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        mut tail: ParsedRowQuery,
+        rows: Vec<BindingRow>,
+        window: QueryWindow,
+        budget: &QueryBudget,
+    ) -> Result<QueryResultSet> {
+        // An untyped relationship (`(a)-[r]->(b)`) is matched over the
+        // types the store holds, as a read query's is.
+        self.resolve_untyped_relationships(cell_id, &mut tail)
+            .await?;
+        let rows = if tail.pattern_groups.is_empty() || rows.is_empty() {
+            rows
+        } else {
+            self.match_row_pattern_groups(cell_id, &tail.pattern_groups, read_epoch, budget, rows)
                 .await?
         };
+        Box::pin(self.continue_row_pipeline(cell_id, read_epoch, tail, rows, window, budget)).await
+    }
 
+    #[cfg(feature = "opencypher")]
+    async fn continue_row_pipeline(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        query: ParsedRowQuery,
+        bindings: Vec<BindingRow>,
+        window: QueryWindow,
+        budget: &QueryBudget,
+    ) -> Result<QueryResultSet> {
+        let mut bindings = bindings;
+        let top_k = top_k_after_last_stage(&query, window);
+        // Groups a previous stage's MATCH streamed into this stage's aggregate.
+        let mut aggregated: Option<Vec<ProjectedQueryRow>> = None;
+        for (index, stage) in query.with_stages.iter().enumerate() {
+            let drops = unwind_source_drops(&query, index);
+            bindings = match aggregated.take() {
+                Some(projected) => {
+                    let return_top = top_k_after_final_with(&query, window)
+                        .filter(|_| index + 1 == query.with_stages.len())
+                        .map(|keep| (&query, keep));
+                    self.finish_with_stage(
+                        cell_id, read_epoch, projected, stage, &drops, return_top, budget,
+                    )
+                    .await?
+                }
+                None => {
+                    self.apply_with_stage(cell_id, read_epoch, bindings, stage, &drops, budget)
+                        .await?
+                }
+            };
+            // The MATCH after this stage feeding an aggregate (the next WITH's
+            // or the RETURN's): fold its rows in a chunk at a time.
+            let consumer = match query.with_stages.get(index + 1) {
+                Some(next) => (&next.projections, &next.columns, &next.order_by),
+                None => (&query.projections, &query.columns, &query.order_by),
+            };
+            if !stage.then_match.is_empty() && streams_into_aggregate(consumer.0, consumer.2) {
+                let projected = self
+                    .match_after_with_stage_aggregated(
+                        cell_id, read_epoch, stage, bindings, consumer, budget,
+                    )
+                    .await?;
+                if index + 1 == query.with_stages.len() {
+                    return self.finish_projected_rows(
+                        query.columns.clone(),
+                        projected,
+                        &query.order_by,
+                        query.distinct,
+                        window,
+                        budget,
+                    );
+                }
+                aggregated = Some(projected);
+                bindings = Vec::new();
+                continue;
+            }
+            bindings = match top_k {
+                Some(keep) if index + 1 == query.with_stages.len() => {
+                    self.match_after_with_stage_top_k(
+                        cell_id, read_epoch, stage, bindings, &query, keep, budget,
+                    )
+                    .await?
+                }
+                _ => {
+                    self.match_after_with_stage(cell_id, read_epoch, stage, bindings, budget)
+                        .await?
+                }
+            };
+        }
+        self.resolve_comprehensions(
+            cell_id,
+            read_epoch,
+            budget,
+            &query.projections,
+            &query.order_by,
+            &mut bindings,
+        )
+        .await?;
+        if let Some(patterns) = projection_pattern_predicates(&query.projections, &query.order_by) {
+            self.resolve_pattern_predicates(cell_id, read_epoch, budget, &patterns, &mut bindings)
+                .await?;
+        }
+        self.finish_opencypher_rows(query, bindings, window, budget)
+    }
+
+    /// `match_after_with_stage` when only the first `keep` rows of RETURN's
+    /// ORDER BY survive: match a chunk of input rows at a time and keep the
+    /// best `keep` so far, so the rows held are bounded by a chunk's matches
+    /// plus `keep` instead of every match (a pipelined top-k). Each input row
+    /// is matched on its own, so the chunks' union is the whole result; ties
+    /// keep input order, as the full stable sort would.
+    #[cfg(feature = "opencypher")]
+    #[allow(clippy::too_many_arguments)]
+    async fn match_after_with_stage_top_k(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        stage: &RowWithStage,
+        bindings: Vec<BindingRow>,
+        query: &ParsedRowQuery,
+        keep: usize,
+        budget: &QueryBudget,
+    ) -> Result<Vec<BindingRow>> {
+        let mut kept: Vec<BindingRow> = Vec::new();
+        self.match_after_with_stage_chunked(
+            cell_id,
+            read_epoch,
+            stage,
+            bindings,
+            budget,
+            &mut |matched| {
+                kept.extend(matched);
+                if kept.len() > keep.saturating_mul(2).max(MATCH_CHUNK_ROWS) {
+                    kept = top_binding_rows(std::mem::take(&mut kept), query, keep, budget)?;
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        top_binding_rows(kept, query, keep, budget)
+    }
+
+    /// `match_after_with_stage` folded straight into the aggregate that
+    /// consumes its rows, a chunk at a time: memory holds one chunk's matches
+    /// and the groups, not every match. Chunks run in input order, so
+    /// `collect` lists come out in the order the materialised path gives.
+    #[cfg(feature = "opencypher")]
+    async fn match_after_with_stage_aggregated(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        stage: &RowWithStage,
+        bindings: Vec<BindingRow>,
+        (projections, columns, order_by): (&Vec<RowProjection>, &Vec<QueryColumn>, &Vec<RowSort>),
+        budget: &QueryBudget,
+    ) -> Result<Vec<ProjectedQueryRow>> {
+        let mut aggregation = Aggregation::new(projections);
+        self.match_after_with_stage_chunked(
+            cell_id,
+            read_epoch,
+            stage,
+            bindings,
+            budget,
+            &mut |matched| {
+                matched
+                    .iter()
+                    .try_for_each(|row| aggregation.add(row, budget))
+            },
+        )
+        .await?;
+        aggregation.finish(columns, order_by, budget)
+    }
+
+    /// The MATCH after a stage over `bindings` in chunks of input rows, in
+    /// order, each chunk's matches handed to `consume`. A chunk whose matches
+    /// pass the intermediate-row limit is halved until they fit (one input
+    /// row that alone passes it still fails). Each input row is matched on
+    /// its own, so the chunks' union is the whole result.
+    #[cfg(feature = "opencypher")]
+    async fn match_after_with_stage_chunked(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        stage: &RowWithStage,
+        bindings: Vec<BindingRow>,
+        budget: &QueryBudget,
+        consume: &mut (dyn FnMut(Vec<BindingRow>) -> Result<()> + Send),
+    ) -> Result<()> {
+        let mut pending: std::collections::VecDeque<Vec<BindingRow>> = bindings
+            .chunks(MATCH_CHUNK_ROWS)
+            .map(<[BindingRow]>::to_vec)
+            .collect();
+        while let Some(chunk) = pending.pop_front() {
+            let matched = match self
+                .match_after_with_stage(cell_id, read_epoch, stage, chunk.clone(), budget)
+                .await
+            {
+                Err(err) if chunk.len() > 1 && self.is_intermediate_row_rejection(&err) => {
+                    let mut first = chunk;
+                    let second = first.split_off(first.len() / 2);
+                    pending.push_front(second);
+                    pending.push_front(first);
+                    continue;
+                }
+                result => result?,
+            };
+            consume(matched)?;
+        }
+        Ok(())
+    }
+
+    /// The MATCH clauses following a `WITH`, from the rows it passed on.
+    #[cfg(feature = "opencypher")]
+    async fn match_after_with_stage(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        stage: &RowWithStage,
+        bindings: Vec<BindingRow>,
+        budget: &QueryBudget,
+    ) -> Result<Vec<BindingRow>> {
+        let bindings = match &stage.call {
+            Some(call) if !bindings.is_empty() => {
+                Box::pin(self.apply_call_subquery(cell_id, read_epoch, call, bindings, budget))
+                    .await?
+            }
+            _ => bindings,
+        };
+        if stage.then_match.is_empty() || bindings.is_empty() {
+            return Ok(bindings);
+        }
+        self.match_row_pattern_groups(cell_id, &stage.then_match, read_epoch, budget, bindings)
+            .await
+    }
+
+    /// `CALL { … }` (Neo4j's Apply): each row joined with every row the
+    /// subquery returns from it, dropped when it returns none (kept with
+    /// nulls under OPTIONAL CALL). Rows importing equal values share one run.
+    #[cfg(feature = "opencypher")]
+    async fn apply_call_subquery(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        call: &RowSubquery,
+        bindings: Vec<BindingRow>,
+        budget: &QueryBudget,
+    ) -> Result<Vec<BindingRow>> {
+        // ponytail: memo holds every distinct import's answer for one chunk
+        // of rows; evict if a subquery's answers ever outgrow the row budget.
+        let mut memo: BTreeMap<String, Vec<BindingRow>> = BTreeMap::new();
+        let mut out = Vec::with_capacity(bindings.len());
+        for row in bindings {
+            budget.check("cypher_call_subquery")?;
+            let key = subquery_import_key(&row, &call.imports);
+            if !memo.contains_key(&key) {
+                let answers = self
+                    .run_call_subquery(cell_id, read_epoch, call, &row, budget)
+                    .await?;
+                memo.insert(key.clone(), answers);
+            }
+            let answers = &memo[&key];
+            if answers.is_empty() {
+                if call.optional {
+                    let mut row = row;
+                    for name in &call.outputs {
+                        row.null_values.insert(name.clone());
+                    }
+                    out.push(row);
+                }
+                continue;
+            }
+            for answer in answers {
+                let mut joined = row.clone();
+                bind_row_outputs(&mut joined, answer, &call.outputs);
+                self.push_binding_row(&mut out, joined, "cypher_call_subquery")?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// One row's answers to a subquery, holding only its output columns:
+    /// each UNION arm's stages run from the row, DISTINCT across arms unless
+    /// UNION ALL.
+    #[cfg(feature = "opencypher")]
+    async fn run_call_subquery(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        call: &RowSubquery,
+        row: &BindingRow,
+        budget: &QueryBudget,
+    ) -> Result<Vec<BindingRow>> {
+        let mut answers = Vec::new();
+        for arm in &call.arms {
+            if call.value == SubqueryValue::Exists && !answers.is_empty() {
+                break;
+            }
+            let mut rows = vec![row.clone()];
+            for stage in arm {
+                rows = self
+                    .apply_with_stage(cell_id, read_epoch, rows, stage, &[], budget)
+                    .await?;
+                rows = self
+                    .match_after_with_stage(cell_id, read_epoch, stage, rows, budget)
+                    .await?;
+            }
+            answers.extend(rows.iter().map(|inner| {
+                let mut answer = BindingRow::default();
+                bind_row_outputs(&mut answer, inner, &call.outputs);
+                answer
+            }));
+        }
+        if call.arms.len() > 1 && !call.union_all {
+            let mut seen = BTreeSet::new();
+            answers.retain(|answer| seen.insert(format!("{answer:?}")));
+        }
+        Ok(answers)
+    }
+
+    /// `RETURN` over the rows the last clause produced: aggregate or
+    /// project, then DISTINCT, ORDER BY and the window.
+    #[cfg(feature = "opencypher")]
+    fn finish_opencypher_rows(
+        &self,
+        query: ParsedRowQuery,
+        bindings: Vec<BindingRow>,
+        window: QueryWindow,
+        budget: &QueryBudget,
+    ) -> Result<QueryResultSet> {
         if row_projections_have_aggregates(&query.projections) {
             let projected = aggregate_projected_rows(
                 bindings,
@@ -834,12 +3196,29 @@ impl GraphShard {
             );
         }
 
-        let mut projected = Vec::with_capacity(bindings.len());
+        // `ORDER BY … LIMIT k` holds the best k as it projects: holding every
+        // row charged a hub's 2-hop paths (ERB `paths`) past the client's
+        // 64 MiB result budget for 25 rows sent.
+        let top = (!query.distinct && !query.order_by.is_empty())
+            .then(|| {
+                window
+                    .limit
+                    .map(|limit| (window.skip as usize).saturating_add(limit))
+            })
+            .flatten();
+        let mut projected = Vec::with_capacity(match top {
+            Some(keep) => bindings.len().min(top_k_buffer(keep)),
+            None => bindings.len(),
+        });
         for binding in &bindings {
             budget.check("cypher_project")?;
             let row = project_binding_row(binding, &query.projections)?;
             let sort_keys = sort_keys_for_row(binding, &row, &query.columns, &query.order_by)?;
             push_projected_query_row(&mut projected, row, sort_keys, budget)?;
+            if let Some(keep) = top.filter(|keep| projected.len() >= top_k_buffer(*keep)) {
+                projected =
+                    self.retain_top_projected_rows(projected, &query.order_by, keep, budget)?;
+            }
         }
         self.finish_projected_rows(
             query.columns,
@@ -860,6 +3239,9 @@ impl GraphShard {
         window: QueryWindow,
         budget: &QueryBudget,
     ) -> Result<Option<QueryResultSet>> {
+        if !crate::core::state::fast_paths_enabled() {
+            return Ok(None);
+        }
         let Some(spec) = ordered_string_vertex_index_spec(query, window) else {
             return Ok(None);
         };
@@ -871,6 +3253,9 @@ impl GraphShard {
             ascending,
             limit,
         } = spec;
+        if has_pattern_predicate(predicate) {
+            return Ok(None);
+        }
         if limit == 0 {
             return Ok(Some(QueryResultSet::new(query.columns.clone(), Vec::new())));
         }
@@ -963,7 +3348,7 @@ impl GraphShard {
                 let Some(mut row) = BindingRow::from_node(node, vertex_id) else {
                     continue;
                 };
-                row.metadata.insert(binding.to_string(), metadata);
+                row.metadata.insert(binding.to_string(), Arc::new(metadata));
                 if !row_matches_node(&row, node)? || !row_predicate_matches(&row, predicate)? {
                     continue;
                 }
@@ -1000,6 +3385,9 @@ impl GraphShard {
         window: QueryWindow,
         budget: &QueryBudget,
     ) -> Result<Option<QueryResultSet>> {
+        if !crate::core::state::fast_paths_enabled() {
+            return Ok(None);
+        }
         let Some(request) = graph_kernel_row_query_request(query) else {
             return Ok(None);
         };
@@ -1015,6 +3403,22 @@ impl GraphShard {
                 )
                 .await?;
             self.ensure_query_scan_edges("cypher_graph_kernel_count_edge_visits", edge_visits)?;
+            if request.trails
+                && !self
+                    .kernel_reach_counts_trails(
+                        cell_id,
+                        &request.edge.edge_type,
+                        read_epoch,
+                        count,
+                        edge_visits,
+                        request.src,
+                        request.hop_range,
+                        budget,
+                    )
+                    .await?
+            {
+                return Ok(None);
+            }
             let row = QueryRow::new(vec![QueryValue::Count(count)]);
             budget.account_result_row(&row)?;
             let rows = vec![row];
@@ -1028,7 +3432,7 @@ impl GraphShard {
             && !window.is_default()
             && !query.distinct
         {
-            let (vertices, edge_visits) = self
+            let Some((vertices, edge_visits)) = self
                 .reachable_vertices_window_in_hop_range_at(ReachableWindowRequest {
                     cell_id,
                     edge_type: &request.edge.edge_type,
@@ -1038,11 +3442,17 @@ impl GraphShard {
                     window,
                     ascending: request.ascending,
                     budget,
+                    trails: request.trails,
                 })
-                .await?;
+                .await?
+            else {
+                return Ok(None);
+            };
             self.ensure_query_scan_edges("cypher_graph_kernel_window_edge_visits", edge_visits)?;
             self.ensure_query_intermediate_rows("cypher_graph_kernel_window_rows", vertices.len())?;
-            let rows = graph_kernel_node_id_rows(vertices, budget)?;
+            let Some(rows) = graph_kernel_node_id_rows(vertices, budget)? else {
+                return Ok(None);
+            };
             return Ok(Some(QueryResultSet::new(query.columns.clone(), rows)));
         }
 
@@ -1057,6 +3467,22 @@ impl GraphShard {
             )
             .await?;
         self.ensure_query_scan_edges("cypher_graph_kernel_edge_visits", edge_visits)?;
+        if request.trails
+            && !self
+                .kernel_reach_counts_trails(
+                    cell_id,
+                    &request.edge.edge_type,
+                    read_epoch,
+                    vertices.len() as u64,
+                    edge_visits,
+                    request.src,
+                    request.hop_range,
+                    budget,
+                )
+                .await?
+        {
+            return Ok(None);
+        }
         if let Some(dst) = request.edge.dst.id {
             vertices.retain(|vertex| *vertex == dst);
         }
@@ -1064,13 +3490,18 @@ impl GraphShard {
         self.ensure_query_intermediate_rows("cypher_graph_kernel_rows", vertices.len())?;
 
         let projected = match request.projection {
-            GraphKernelProjection::NodeId => graph_kernel_node_id_rows(vertices, budget)?
-                .into_iter()
-                .map(|row| ProjectedQueryRow {
-                    row,
-                    sort_keys: Vec::new(),
-                })
-                .collect(),
+            GraphKernelProjection::NodeId => {
+                let Some(rows) = graph_kernel_node_id_rows(vertices, budget)? else {
+                    return Ok(None);
+                };
+                rows
+            }
+            .into_iter()
+            .map(|row| ProjectedQueryRow {
+                row,
+                sort_keys: Vec::new(),
+            })
+            .collect(),
             GraphKernelProjection::CountAll => {
                 let row = QueryRow::new(vec![QueryValue::Count(vertices.len() as u64)]);
                 budget.account_result_row(&row)?;
@@ -1099,6 +3530,9 @@ impl GraphShard {
         window: QueryWindow,
         budget: &QueryBudget,
     ) -> Result<Option<QueryResultSet>> {
+        if !crate::core::state::fast_paths_enabled() {
+            return Ok(None);
+        }
         let Some(edge) = relationship_rows_query_edge(query) else {
             return Ok(None);
         };
@@ -1165,6 +3599,9 @@ impl GraphShard {
         window: QueryWindow,
         budget: &QueryBudget,
     ) -> Result<Option<QueryResultSet>> {
+        if !crate::core::state::fast_paths_enabled() {
+            return Ok(None);
+        }
         let Some(edge) = source_relationship_id_rows_query_edge(query) else {
             return Ok(None);
         };
@@ -1172,9 +3609,15 @@ impl GraphShard {
             return Ok(None);
         };
 
-        let mut bindings = self
-            .source_relationship_id_bindings_at(cell_id, edge, src, read_epoch, budget)
+        let dsts = self
+            .source_relationship_dsts_at(cell_id, edge, src, read_epoch, budget)
             .await?;
+        // Destinations are projected and ordered by vertex number.
+        if !graph_kernel_ids_are_vertices(&dsts) {
+            return Ok(None);
+        }
+        let mut bindings =
+            source_relationship_id_bindings_from_dsts(edge, src, dsts.as_slice(), self, budget)?;
         self.ensure_query_intermediate_rows("cypher_source_relationship_id_rows", bindings.len())?;
         let mut projected = Vec::with_capacity(bindings.len());
         for binding in bindings.drain(..) {
@@ -1202,6 +3645,9 @@ impl GraphShard {
         window: QueryWindow,
         budget: &QueryBudget,
     ) -> Result<Option<QueryResultSet>> {
+        if !crate::core::state::fast_paths_enabled() {
+            return Ok(None);
+        }
         let Some(edge) = relationship_count_query_edge(query) else {
             return Ok(None);
         };
@@ -1228,6 +3674,9 @@ impl GraphShard {
         cursor_offset: u64,
         page_size: usize,
     ) -> Result<Option<QueryResultPage>> {
+        if !crate::core::state::fast_paths_enabled() {
+            return Ok(None);
+        }
         let Some(edge) = source_relationship_id_rows_query_edge(query) else {
             return Ok(None);
         };
@@ -1261,6 +3710,10 @@ impl GraphShard {
             .await?;
         let mut dsts = cached.as_ref().clone();
         dsts.sort_unstable();
+        // The page is cut from destinations ordered by vertex number.
+        if !graph_kernel_sorted_ids_are_vertices(&dsts) {
+            return Ok(None);
+        }
         if !ascending {
             dsts.reverse();
         }
@@ -1299,6 +3752,427 @@ impl GraphShard {
         context: QueryContext,
         query: ParsedMutationQuery,
     ) -> Result<QueryMutationResult> {
+        self.with_durable_ack(Box::pin(
+            self.mutate_with_statement_retry(context, query, None),
+        ))
+        .await
+        .map(|(result, _, _)| result)
+    }
+
+    /// `MATCH … SET/REMOVE/DELETE/MERGE … WITH/RETURN …`: run the writes,
+    /// then the remaining clauses over the matched rows, with every node and
+    /// relationship they bound re-read at a snapshot that includes the
+    /// writes (so `RETURN n.name` after `SET n.name = …` sees the new value).
+    #[cfg(feature = "opencypher")]
+    async fn execute_mutation_with_tail(
+        &self,
+        context: QueryContext,
+        mut query: ParsedMutationQuery,
+    ) -> Result<QueryOutput> {
+        let tail = query.tail.take().expect("called only with a tail");
+        let cell_id = context.cell_id.clone();
+        let budget = QueryBudget::new(
+            context.max_runtime_ms.or(self.limits.max_query_runtime_ms),
+            context.cancellation_token.clone(),
+        )
+        .with_max_result_bytes(context.max_result_bytes);
+        let (_, mut rows, deleted) = self
+            .with_durable_ack(Box::pin(self.mutate_with_statement_retry(
+                context,
+                query,
+                Some(&tail),
+            )))
+            .await?;
+        let snapshot = self.db.snapshot().await?;
+        let read_epoch = snapshot.seq();
+        let rows = GraphStore::scope_snapshot(snapshot, async {
+            self.refresh_row_metadata(&cell_id, &mut rows, read_epoch, &budget)
+                .await?;
+            Ok::<_, GraphError>(rows)
+        })
+        .await?;
+        let tail = *tail;
+        let window = opencypher_outer_window(&tail);
+        let result = crate::query::opencypher::DELETED_IN_STATEMENT
+            .scope(
+                deleted,
+                Box::pin(
+                    self.continue_write_tail(&cell_id, read_epoch, tail, rows, window, &budget),
+                ),
+            )
+            .await?;
+        Ok(QueryOutput::Rows(result.with_contains_updates(true)))
+    }
+
+    /// Every node and relationship the rows bind, re-read at `read_epoch`
+    /// (its metadata as a statement's writes left it).
+    #[cfg(feature = "opencypher")]
+    async fn refresh_row_metadata(
+        &self,
+        cell_id: &str,
+        rows: &mut [BindingRow],
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+    ) -> Result<()> {
+        let vertices: BTreeSet<VertexId> = rows
+            .iter()
+            .flat_map(|row| row.values.iter().map(|(_, id)| *id))
+            .collect();
+        let mut cache = BTreeMap::new();
+        let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
+        self.vertex_metadata_for(
+            &snapshot.storage_snapshot,
+            cell_id,
+            vertices,
+            &mut cache,
+            budget,
+        )
+        .await?;
+        let mut relationship_cache = BTreeMap::<BoundRelationship, Arc<EdgeMetadata>>::new();
+        for row in rows.iter_mut() {
+            let bound: Vec<(String, VertexId)> = row
+                .values
+                .iter()
+                .map(|(name, id)| (name.clone(), *id))
+                .collect();
+            for (name, id) in bound {
+                if let Some(metadata) = cache.get(&id) {
+                    row.metadata.insert(name, Arc::clone(metadata));
+                }
+            }
+            let relationships: Vec<BoundRelationship> =
+                row.relationships.iter().map(|(_, r)| r.clone()).collect();
+            row.relationship_metadata = Default::default();
+            for relationship in relationships {
+                let metadata = match relationship_cache.get(&relationship) {
+                    Some(metadata) => metadata.clone(),
+                    None => {
+                        let metadata = self
+                            .relationship_metadata_at(cell_id, &relationship, read_epoch, budget)
+                            .await
+                            .unwrap_or_default();
+                        let metadata = Arc::new(metadata);
+                        relationship_cache.insert(relationship.clone(), Arc::clone(&metadata));
+                        metadata
+                    }
+                };
+                row.relationship_metadata.insert(relationship, metadata);
+            }
+        }
+        Ok(())
+    }
+
+    /// Plan and commit one `MATCH … SET/REMOVE/DELETE` statement, re-running
+    /// it from the MATCH when a record it read changed before its commit
+    /// (see `StatementReadSet`). With a `tail`, the tail is first run over the
+    /// rows as the writes will leave them, and an error there commits nothing:
+    /// a statement that fails leaves no effect behind.
+    #[cfg(feature = "opencypher")]
+    async fn mutate_with_statement_retry(
+        &self,
+        context: QueryContext,
+        query: ParsedMutationQuery,
+        tail: Option<&ParsedRowQuery>,
+    ) -> Result<(
+        QueryMutationResult,
+        Vec<BindingRow>,
+        crate::query::opencypher::DeletedEntities,
+    )> {
+        const STATEMENT_ATTEMPTS: u32 = 32;
+        const ESCALATE_AFTER: u32 = 2;
+        self.db.join_explicit_transaction().await?;
+        // Optimistic first; after a conflict, pessimistic: the statement locks
+        // the records it read (striped, in sorted order, so two statements
+        // never deadlock) and re-runs, so contenders on one record queue
+        // instead of colliding until one starves.
+        let mut held: Vec<tokio::sync::OwnedMutexGuard<()>> = Vec::new();
+        for attempt in 0..STATEMENT_ATTEMPTS {
+            // Still losing after the record locks: what beats it is not a
+            // statement holding them (a client's explicit transaction holds
+            // the store's lock instead, to its COMMIT). The re-run takes the
+            // store's lock from its reads to its commit, as an implicit
+            // explicit transaction, where nothing can commit under it. Without
+            // this, 12 writers of one node beside 4 explicit transactions
+            // exhausted all 32 attempts (`RetryExhausted`).
+            let contended = attempt == 0 && self.write_contended();
+            if (attempt >= ESCALATE_AFTER || contended)
+                && !crate::core::state::in_explicit_transaction()
+            {
+                held.clear();
+                let explicit = Arc::new(crate::core::state::ExplicitTransaction::new(false));
+                let ran = crate::core::state::EXPLICIT_TRANSACTION
+                    .scope(
+                        Arc::clone(&explicit),
+                        Box::pin(self.mutate_with_statement_retry(
+                            context.clone(),
+                            query.clone(),
+                            tail,
+                        )),
+                    )
+                    .await;
+                match ran {
+                    Ok(value) => return explicit.commit().await.map(|_| value),
+                    // A record claim, taken without waiting under the lock
+                    // (an ordinary writer holds it, queued for the lock):
+                    // let go of the lock so it can finish, then go again.
+                    Err(err) if is_busy_record_claim(&err) && attempt + 1 < STATEMENT_ATTEMPTS => {
+                        explicit.rollback();
+                        self.operation_metrics
+                            .write_retries
+                            .fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(retry_pause(attempt)).await;
+                        continue;
+                    }
+                    Err(err) => {
+                        explicit.rollback();
+                        return Err(err);
+                    }
+                }
+            }
+            if !held.is_empty() {
+                self.wait_until_latest_commit_durable().await?;
+            }
+            let plan =
+                Box::pin(self.plan_parsed_opencypher_mutation(context.clone(), query.clone()))
+                    .await?;
+            // A patternless statement (`MERGE … RETURN`) wrote while it was
+            // planned, so there is nothing left to refuse before commit. With
+            // a tail it runs inside the statement's transaction
+            // (`execute_opencypher_lowered`), so an error in its RETURN still
+            // leaves nothing written.
+            let committed = query.patterns.is_empty() && query.source.is_none();
+            if let (Some(tail), false) = (tail, committed) {
+                self.check_tail_before_commit(&context, &plan, tail.clone())
+                    .await?;
+            }
+            if !committed {
+                self.ensure_integer_ids_still_pinned(&context.cell_id)
+                    .await?;
+            }
+            let stripes = statement_record_stripes(&context.cell_id, &plan.read_set);
+            // Every commit holds its records' stripes, so a statement that
+            // queued for them after a conflict cannot be overtaken by fresh
+            // optimistic statements: it is next, and it wins.
+            let mut commit_guards = Vec::new();
+            // Under an explicit transaction's store lock the stripes are
+            // subsumed (`GraphStore::explicit_holds_write_lock`).
+            if held.is_empty() && !self.db.explicit_holds_write_lock() {
+                for &stripe in &stripes {
+                    commit_guards.push(
+                        Arc::clone(&STATEMENT_RECORD_LOCKS[stripe])
+                            .lock_owned()
+                            .await,
+                    );
+                }
+            }
+            let deleted = plan.deleted.clone();
+            let outcome = self.commit_mutation_plan(&context, plan).await;
+            if outcome.is_ok() && !(held.is_empty() && commit_guards.is_empty()) {
+                // The next statement waiting on these records reads durable
+                // data: let it see this commit before it goes.
+                self.wait_until_latest_commit_durable().await?;
+            }
+            drop(commit_guards);
+            match outcome {
+                // Inside an explicit transaction the statement fails instead;
+                // its client retries the transaction, which wrote nothing.
+                Err(err @ GraphError::StatementReadConflict { .. })
+                    if crate::core::state::in_explicit_transaction() =>
+                {
+                    return Err(err);
+                }
+                Err(GraphError::StatementReadConflict { committed_seq, .. }) => {
+                    self.operation_metrics
+                        .write_retries
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.note_write_conflict();
+                    held.clear();
+                    for stripe in stripes {
+                        held.push(
+                            Arc::clone(&STATEMENT_RECORD_LOCKS[stripe])
+                                .lock_owned()
+                                .await,
+                        );
+                    }
+                    // The MATCH reads durable data only: the re-run must see
+                    // the write that beat this attempt.
+                    crate::core::state::wait_until_durable(&self.db.writer()?, committed_seq)
+                        .await?;
+                }
+                Ok((result, rows)) => return Ok((result, rows, deleted)),
+                Err(err) => return Err(err),
+            }
+        }
+        Err(GraphError::RetryExhausted {
+            operation: "cypher statement",
+            attempts: STATEMENT_ATTEMPTS as usize,
+        })
+    }
+
+    /// Wait until every write committed so far is durable, so a durable
+    /// snapshot taken next sees all of them.
+    #[cfg(feature = "opencypher")]
+    async fn wait_until_latest_commit_durable(&self) -> Result<()> {
+        // Under an explicit transaction's lock its reads see every commit in
+        // its snapshot, in flight or not (`txn_read_options`), and its own
+        // acknowledgement waits for its commit, so for every one before it (the
+        // WAL is written in order): waiting here, holding the store's lock,
+        // would serialize every writer behind one WAL flush each.
+        if self.db.explicit_holds_write_lock() {
+            return Ok(());
+        }
+        let writer = self.db.writer()?;
+        let latest = writer.snapshot().await?.seq();
+        crate::core::state::wait_until_durable(&writer, latest).await
+    }
+
+    /// Run a mutation's tail over its rows with the statement's pending
+    /// values in place, before anything commits, so an error in the tail
+    /// (`… SET n.v = 0 RETURN 1 / n.v`) aborts the whole statement.
+    #[cfg(feature = "opencypher")]
+    async fn check_tail_before_commit(
+        &self,
+        context: &QueryContext,
+        plan: &MutationPlan,
+        tail: ParsedRowQuery,
+    ) -> Result<()> {
+        let budget = QueryBudget::new(
+            context.max_runtime_ms.or(self.limits.max_query_runtime_ms),
+            context.cancellation_token.clone(),
+        );
+        let mut rows = plan.bindings.clone();
+        for row in &mut rows {
+            let bound: Vec<(String, VertexId)> = row
+                .values
+                .iter()
+                .map(|(name, id)| (name.clone(), *id))
+                .collect();
+            for (name, id) in bound {
+                if let Some(metadata) = plan.pending_vertices.get(&id) {
+                    row.metadata.insert(name, Arc::new(metadata.clone()));
+                }
+            }
+            let relationships: Vec<BoundRelationship> =
+                row.relationships.iter().map(|(_, r)| r.clone()).collect();
+            for relationship in relationships {
+                if let Some(metadata) = plan.pending_relationships.get(&relationship) {
+                    row.relationship_metadata
+                        .insert(relationship, Arc::new(metadata.clone()));
+                }
+            }
+        }
+        // A node a MERGE in the plan created is newer than the plan's read
+        // epoch: read it as it is now.
+        let missing: BTreeSet<VertexId> = rows
+            .iter()
+            .flat_map(|row| {
+                row.values
+                    .iter()
+                    .filter(|(name, _)| !row.metadata.contains_key(name.as_str()))
+                    .map(|(_, id)| *id)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        if !missing.is_empty() {
+            let snapshot = self.db.snapshot().await?;
+            let mut cache = BTreeMap::new();
+            self.vertex_metadata_for(&snapshot, &context.cell_id, missing, &mut cache, &budget)
+                .await?;
+            for row in &mut rows {
+                let bound: Vec<(String, VertexId)> = row
+                    .values
+                    .iter()
+                    .filter(|(name, _)| !row.metadata.contains_key(name.as_str()))
+                    .map(|(name, id)| (name.clone(), *id))
+                    .collect();
+                for (name, id) in bound {
+                    if let Some(metadata) = cache.get(&id) {
+                        row.metadata.insert(name, Arc::clone(metadata));
+                    }
+                }
+            }
+        }
+        let window = opencypher_outer_window(&tail);
+        // The latest snapshot, as the tail after the commit reads: a MERGE
+        // in the plan has already written (`ConnectBound`), and another
+        // statement may have committed since planning, either of which left
+        // `plan.read_epoch` behind the store, which the tail's snapshot
+        // reads (`snapshot_at`) refuse.
+        let read_epoch = self.db.snapshot().await?.seq();
+        crate::query::opencypher::DELETED_IN_STATEMENT
+            .scope(
+                plan.deleted.clone(),
+                Box::pin(self.continue_write_tail(
+                    &context.cell_id,
+                    read_epoch,
+                    tail,
+                    rows,
+                    window,
+                    &budget,
+                )),
+            )
+            .await
+            .map(drop)
+    }
+
+    /// Commit a planned statement's metadata changes in one transaction,
+    /// validating its read set first.
+    #[cfg(feature = "opencypher")]
+    async fn commit_mutation_plan(
+        &self,
+        context: &QueryContext,
+        plan: MutationPlan,
+    ) -> Result<(QueryMutationResult, Vec<BindingRow>)> {
+        let cell_id = context.cell_id.as_str();
+        let MutationPlan {
+            mut result,
+            bindings,
+            vertex_deltas,
+            relationship_deltas,
+            read_set,
+            mut pending_deletes,
+            properties_set,
+            ..
+        } = plan;
+        let budget = QueryBudget::new(
+            context.max_runtime_ms.or(self.limits.max_query_runtime_ms),
+            context.cancellation_token.clone(),
+        );
+        // A node its DELETE cannot remove refuses before anything is written.
+        self.check_pending_deletes(context, &budget, &pending_deletes)
+            .await?;
+        let changed_vertices = vertex_deltas.len() as u64;
+        let changed_relationships = relationship_deltas.len() as u64;
+        let changes = self
+            .apply_statement_metadata(
+                cell_id,
+                vertex_deltas,
+                relationship_deltas,
+                &read_set,
+                properties_set,
+            )
+            .await?;
+        self.write_pending_deletes(context, &budget, &mut pending_deletes, &mut result)
+            .await?;
+        // A vertex the statement changed counts as updated even when the record
+        // already held the value, as before; a relationship counts only when
+        // its stored metadata changed.
+        result.updated_vertices = result.updated_vertices.saturating_add(changed_vertices);
+        result.updated_relationships = result
+            .updated_relationships
+            .saturating_add(changes.relationships);
+        result.noops = result
+            .noops
+            .saturating_add(changed_relationships - changes.relationships);
+        Ok((result, bindings))
+    }
+
+    #[cfg(feature = "opencypher")]
+    async fn plan_parsed_opencypher_mutation(
+        &self,
+        context: QueryContext,
+        mut query: ParsedMutationQuery,
+    ) -> Result<MutationPlan> {
         validate_component("cell_id", &context.cell_id)?;
         if context.read_epoch.is_some() {
             return Err(GraphError::UnsupportedQuery {
@@ -1312,85 +4186,169 @@ impl GraphShard {
         );
         budget.check("cypher_mutation")?;
 
-        if query.patterns.is_empty() {
-            return self
-                .execute_patternless_mutation(&context, &query.actions, &budget)
-                .await;
+        if query.patterns.is_empty() && query.source.is_none() {
+            let mut merged = Vec::new();
+            let result = Box::pin(self.execute_patternless_mutation(
+                &context,
+                &query.actions,
+                &budget,
+                &mut merged,
+            ))
+            .await?;
+            // The created or merged nodes are the rows a following RETURN
+            // reads; a MERGE by pattern that matched several gives one each.
+            // A write without a MATCH starts from one row and gives at least
+            // one, as in Cypher, though it names nothing: with none, an
+            // anonymous `CREATE (:T) WITH 1 AS one MATCH (t:T) SET …` ran its
+            // next segment over no rows and silently did nothing.
+            let mut plan = MutationPlan::committed(result);
+            plan.bindings.extend(merged);
+            if plan.bindings.is_empty() {
+                plan.bindings.push(BindingRow::default());
+            }
+            return Ok(plan);
         }
 
-        let read_epoch = self.current_epoch(&context.cell_id).await?;
-        let mut bindings = self
-            .match_row_patterns(&context.cell_id, &query.patterns, read_epoch, &budget)
+        self.resolve_untyped_relationship_patterns(&context.cell_id, query.patterns.iter_mut())
             .await?;
-        if let Some(predicate) = &query.predicate {
-            let mut filtered = Vec::with_capacity(bindings.len());
-            for row in bindings {
-                budget.check("cypher_mutation_where")?;
-                if row_predicate_matches(&row, predicate)? {
-                    filtered.push(row);
+        // The MATCH reads one pinned snapshot, as a read query does. Unpinned,
+        // a write committed by another client between choosing the epoch and
+        // reading at it made every read fail ("historical graph epochs are not
+        // SlateDB snapshots"): concurrent relationship updates failed spuriously.
+        let snapshot = self.db.snapshot().await?;
+        let read_epoch = snapshot.seq();
+        let mut bindings = GraphStore::scope_write_match(
+            snapshot,
+            Box::pin(async {
+                if let Some(source) = &query.source {
+                    return self
+                        .source_binding_rows(
+                            &context.cell_id,
+                            read_epoch,
+                            source.as_ref().clone(),
+                            &budget,
+                        )
+                        .await;
                 }
-            }
-            bindings = filtered;
-        }
+                let mut bindings = self
+                    .match_row_patterns(&context.cell_id, &query.patterns, read_epoch, &budget)
+                    .await?;
+                if let Some(predicate) = &query.predicate {
+                    self.resolve_pattern_predicates(
+                        &context.cell_id,
+                        read_epoch,
+                        &budget,
+                        predicate,
+                        &mut bindings,
+                    )
+                    .await?;
+                    let mut filtered = Vec::with_capacity(bindings.len());
+                    for row in bindings {
+                        budget.check("cypher_mutation_where")?;
+                        if row_predicate_matches(&row, predicate)? {
+                            filtered.push(row);
+                        }
+                    }
+                    bindings = filtered;
+                }
+                Ok::<_, GraphError>(bindings)
+            }),
+        )
+        .await?;
 
         let mut result = QueryMutationResult {
             matched_rows: bindings.len() as u64,
             ..QueryMutationResult::default()
         };
         let mut pending_metadata = BTreeMap::<VertexId, VertexMetadata>::new();
+        let mut properties_set = 0u64;
         let mut original_metadata = BTreeMap::<VertexId, VertexMetadata>::new();
         let mut pending_edge_metadata = BTreeMap::<BoundRelationship, EdgeMetadata>::new();
         let mut original_edge_metadata = BTreeMap::<BoundRelationship, EdgeMetadata>::new();
+        let mut statement_deleted = crate::query::opencypher::DeletedEntities::default();
+        // What a run of consecutive DELETE items removes, written once the run
+        // ends (`flush_pending_deletes`): Neo4j checks that a deleted node has
+        // no relationships left only at commit, so `DELETE n, r` succeeds, and
+        // a refused node writes nothing. Any other action runs after the
+        // writes, so a later MERGE or MATCH never sees a node the statement
+        // deleted (TCK Merge1 [14], Merge5 [20]).
+        let mut pending_deletes = PendingDeletes::default();
 
-        for action in &query.actions {
+        for (action_index, action) in query.actions.iter().enumerate() {
+            if !matches!(
+                action,
+                RowMutationAction::DeleteBinding { .. }
+                    | RowMutationAction::DeleteExpression { .. }
+                    | RowMutationAction::DeleteRelationship { .. }
+            ) {
+                self.flush_pending_deletes(&context, &budget, &mut pending_deletes, &mut result)
+                    .await?;
+            }
             budget.check("cypher_mutation_action")?;
+            let reports_created = matches!(
+                query.actions.get(action_index + 1),
+                Some(RowMutationAction::MergeActions { .. })
+            );
+            let mark = |row: &mut BindingRow, created: bool| {
+                if reports_created {
+                    row.scalars
+                        .insert(MERGE_CREATED.to_string(), QueryValue::Bool(created));
+                }
+            };
             match action {
                 RowMutationAction::DeleteBinding { binding, detach } => {
                     let mut relationships = BTreeSet::new();
                     let mut vertices = BTreeSet::new();
                     for row in &bindings {
+                        // DELETE of a null deletes nothing.
+                        if row.null_values.contains(binding)
+                            || row.null_relationships.contains(binding)
+                        {
+                            continue;
+                        }
                         if let Some(relationship) = row.relationships.get(binding) {
                             relationships.insert(relationship.clone());
+                        } else if let Some(value) = row.scalars.get(binding) {
+                            // A variable holding a value: a path (`p = …`), or
+                            // a node or relationship a WITH carried.
+                            collect_deleted_entities(value, &mut vertices, &mut relationships)?;
                         } else {
                             vertices.insert(row.get(binding)?);
                         }
                     }
-                    let (deleted, noops) = self
-                        .delete_bound_relationships_batch(&context, relationships, &budget)
-                        .await?;
-                    result.deleted_edges = result.deleted_edges.saturating_add(deleted);
-                    result.noops = result.noops.saturating_add(noops);
-                    for vertex_id in vertices {
-                        budget.check("cypher_delete_vertex")?;
-                        let delete = if *detach {
-                            self.detach_delete_vertex(
-                                &context.cell_id,
-                                vertex_id,
-                                &format!(
-                                    "{}.detach-delete-node.{vertex_id}",
-                                    context.idempotency_key
-                                ),
-                            )
-                            .await?
-                        } else {
-                            self.delete_vertex(
-                                &context.cell_id,
-                                vertex_id,
-                                &format!("{}.delete-node.{vertex_id}", context.idempotency_key),
-                            )
-                            .await?
-                        };
-                        result.deleted_edges = result
-                            .deleted_edges
-                            .saturating_add(delete.incident_edges_deleted);
-                        if delete.vertex_deleted {
-                            result.updated_vertices = result.updated_vertices.saturating_add(1);
-                        } else if delete.incident_edges_deleted == 0
-                            && delete.relationships_deleted == 0
-                        {
-                            result.noops = result.noops.saturating_add(1);
-                        }
+                    pending_deletes.collect(
+                        vertices,
+                        relationships,
+                        *detach,
+                        &mut statement_deleted,
+                    );
+                }
+                RowMutationAction::DeleteExpression { expression, detach } => {
+                    let mut relationships = BTreeSet::new();
+                    let mut vertices = BTreeSet::new();
+                    let mut state = VertexMutationApplyState {
+                        cell_id: &context.cell_id,
+                        read_epoch,
+                        pending_metadata: &mut pending_metadata,
+                        original_metadata: &mut original_metadata,
+                        pending_edge_metadata: &mut pending_edge_metadata,
+                        original_edge_metadata: &mut original_edge_metadata,
+                        budget: &budget,
+                        properties_set: 0,
+                        cleared: BTreeSet::new(),
+                    };
+                    for row in &bindings {
+                        let value = self
+                            .eval_mutation_query_value(row, expression, &mut state)
+                            .await?;
+                        collect_deleted_entities(&value, &mut vertices, &mut relationships)?;
                     }
+                    pending_deletes.collect(
+                        vertices,
+                        relationships,
+                        *detach,
+                        &mut statement_deleted,
+                    );
                 }
                 RowMutationAction::DeleteRelationship { binding, detach } => {
                     let _ = detach;
@@ -1406,16 +4364,22 @@ impl GraphShard {
                         };
                         relationships.insert(relationship.clone());
                     }
-                    let (deleted, noops) = self
-                        .delete_bound_relationships_batch(&context, relationships, &budget)
-                        .await?;
-                    result.deleted_edges = result.deleted_edges.saturating_add(deleted);
-                    result.noops = result.noops.saturating_add(noops);
+                    pending_deletes.collect(
+                        BTreeSet::new(),
+                        relationships,
+                        false,
+                        &mut statement_deleted,
+                    );
                 }
                 RowMutationAction::SetProperty { .. }
+                | RowMutationAction::SetPropertyExpression { .. }
+                | RowMutationAction::SetRun(_)
+                | RowMutationAction::KeepNodeId { .. }
+                | RowMutationAction::SetPropertiesFrom { .. }
                 | RowMutationAction::SetLabels { .. }
                 | RowMutationAction::RemoveProperty { .. }
-                | RowMutationAction::RemoveLabels { .. } => {
+                | RowMutationAction::RemoveLabels { .. }
+                | RowMutationAction::ClearProperties { .. } => {
                     let mut state = VertexMutationApplyState {
                         cell_id: &context.cell_id,
                         read_epoch,
@@ -1424,13 +4388,583 @@ impl GraphShard {
                         pending_edge_metadata: &mut pending_edge_metadata,
                         original_edge_metadata: &mut original_edge_metadata,
                         budget: &budget,
+                        properties_set: 0,
+                        cleared: BTreeSet::new(),
                     };
                     for row in &bindings {
-                        self.apply_vertex_mutation_action(row, action, &mut state)
+                        self.apply_row_set_action(row, action, &mut state).await?;
+                    }
+                    properties_set += state.properties_set;
+                }
+                RowMutationAction::MergeActions {
+                    on_create,
+                    on_match,
+                } => {
+                    let mut state = VertexMutationApplyState {
+                        cell_id: &context.cell_id,
+                        read_epoch,
+                        pending_metadata: &mut pending_metadata,
+                        original_metadata: &mut original_metadata,
+                        pending_edge_metadata: &mut pending_edge_metadata,
+                        original_edge_metadata: &mut original_edge_metadata,
+                        budget: &budget,
+                        properties_set: 0,
+                        cleared: BTreeSet::new(),
+                    };
+                    for row in &mut bindings {
+                        let created =
+                            row.scalars.remove(MERGE_CREATED) == Some(QueryValue::Bool(true));
+                        for action in if created { on_create } else { on_match } {
+                            if !matches!(
+                                action,
+                                RowMutationAction::SetProperty { .. }
+                                    | RowMutationAction::SetPropertyExpression { .. }
+                                    | RowMutationAction::SetRun(_)
+                                    | RowMutationAction::KeepNodeId { .. }
+                                    | RowMutationAction::SetPropertiesFrom { .. }
+                                    | RowMutationAction::SetLabels { .. }
+                                    | RowMutationAction::RemoveProperty { .. }
+                                    | RowMutationAction::RemoveLabels { .. }
+                                    | RowMutationAction::ClearProperties { .. }
+                            ) {
+                                return Err(GraphError::UnsupportedQuery {
+                                    dialect: "OpenCypher",
+                                    feature: "MERGE ON CREATE/ON MATCH supports SET of \
+                                              properties and labels in Query engine"
+                                        .to_string(),
+                                });
+                            }
+                            self.apply_row_set_action(row, action, &mut state).await?;
+                        }
+                    }
+                    properties_set += state.properties_set;
+                }
+                RowMutationAction::MergeNodeRows {
+                    binding,
+                    labels,
+                    properties,
+                    row_properties,
+                } => {
+                    // Each row's node pattern, its values evaluated.
+                    let mut patterns = Vec::with_capacity(bindings.len());
+                    for row in &bindings {
+                        let mut values = properties.clone();
+                        for (property, expression) in row_properties {
+                            let value = eval_query_value(row, expression)?;
+                            let stored = match value {
+                                QueryValue::Null => {
+                                    return Err(GraphError::UnsupportedQuery {
+                                        dialect: "OpenCypher",
+                                        feature: format!(
+                                            "Cannot merge a node using a null property value for {property} (SemanticError)"
+                                        ),
+                                    })
+                                }
+                                value => value.to_property().ok_or_else(|| {
+                                    GraphError::UnsupportedQuery {
+                                        dialect: "OpenCypher",
+                                        feature: format!(
+                                            "MERGE property {property} must be a simple value or a list of one kind (TypeError)"
+                                        ),
+                                    }
+                                })?,
+                            };
+                            values.insert(property.clone(), stored);
+                        }
+                        patterns.push(values);
+                    }
+                    // By pattern, each distinct pattern merged once (an `id` is
+                    // one of its properties, as in Neo4j).
+                    let mut merged: Vec<(BTreeMap<String, VertexPropertyValue>, Vec<VertexId>)> =
+                        Vec::new();
+                    let mut expanded = Vec::with_capacity(bindings.len());
+                    for (index, (row, values)) in std::mem::take(&mut bindings)
+                        .into_iter()
+                        .zip(patterns)
+                        .enumerate()
+                    {
+                        let (vertices, row_created) = if let Some((_, vertices)) =
+                            merged.iter().find(|(pattern, _)| *pattern == values)
+                        {
+                            (vertices.clone(), false)
+                        } else {
+                            budget.check("cypher_merge_vertices")?;
+                            let metadata = VertexMetadata {
+                                labels: labels.clone(),
+                                properties: values.clone(),
+                            };
+                            let (vertices, created) = Box::pin(self.merge_node_by_pattern(
+                                &context.cell_id,
+                                (
+                                    &metadata,
+                                    &VertexMetadata::default(),
+                                    &VertexMetadata::default(),
+                                ),
+                                &format!(
+                                    "{}.merge-node-rows.{action_index}.{index:020}",
+                                    context.idempotency_key
+                                ),
+                                &budget,
+                            ))
                             .await?;
+                            if created {
+                                result.updated_vertices = result.updated_vertices.saturating_add(1);
+                            }
+                            merged.push((values, vertices.clone()));
+                            (vertices, created)
+                        };
+                        for vertex in vertices {
+                            let mut row = row.clone();
+                            row.bind(Some(binding), vertex);
+                            row.metadata.remove(binding);
+                            mark(&mut row, row_created);
+                            expanded.push(row);
+                        }
+                    }
+                    bindings = expanded;
+                }
+                RowMutationAction::MergePathRows {
+                    anchor,
+                    anchor_is_src,
+                    edge_type,
+                    relationship,
+                    edge_properties,
+                    edge_row_properties,
+                    node,
+                    labels,
+                    properties,
+                    row_properties,
+                } => {
+                    let values =
+                        |row: &BindingRow,
+                         fixed: &BTreeMap<String, VertexPropertyValue>,
+                         per_row: &[(String, RowExpression)]| {
+                            let mut out = fixed.clone();
+                            for (property, expression) in per_row {
+                                match eval_query_value(row, expression)? {
+                                QueryValue::Null => {
+                                    return Err(GraphError::UnsupportedQuery {
+                                        dialect: "OpenCypher",
+                                        feature: format!(
+                                            "Cannot merge a pattern using a null property value for {property} (SemanticError)"
+                                        ),
+                                    })
+                                }
+                                value => {
+                                    let stored = value.to_property().ok_or_else(|| {
+                                        GraphError::UnsupportedQuery {
+                                            dialect: "OpenCypher",
+                                            feature: format!(
+                                                "MERGE property {property} must be a simple value or a list of one kind (TypeError)"
+                                            ),
+                                        }
+                                    })?;
+                                    out.insert(property.clone(), stored);
+                                }
+                            }
+                            }
+                            Ok::<_, GraphError>(out)
+                        };
+                    // Row by row, in order: a later row matches what an
+                    // earlier one created (the merge reads the latest state).
+                    let mut expanded = Vec::with_capacity(bindings.len());
+                    for (index, row) in std::mem::take(&mut bindings).into_iter().enumerate() {
+                        budget.check("cypher_merge_paths")?;
+                        let Some(&from) = row.values.get(anchor) else {
+                            return Err(GraphError::UnsupportedQuery {
+                                dialect: "OpenCypher",
+                                feature: format!(
+                                    "Failed to create relationship: node `{anchor}` is null"
+                                ),
+                            });
+                        };
+                        let path = MergePath {
+                            anchor: from,
+                            anchor_is_src: *anchor_is_src,
+                            edge_type,
+                            edge: EdgeMetadata {
+                                properties: values(&row, edge_properties, edge_row_properties)?,
+                            },
+                            node: VertexMetadata {
+                                labels: labels.clone(),
+                                properties: values(&row, properties, row_properties)?,
+                            },
+                        };
+                        let (matches, created) = Box::pin(self.merge_path_from_anchor(
+                            &context.cell_id,
+                            &path,
+                            &{
+                                // Keys allow `[A-Za-z0-9_.-]`; a generated
+                                // variable name does not fit, its hash does.
+                                use std::hash::{DefaultHasher, Hash, Hasher};
+                                let mut name = DefaultHasher::new();
+                                node.hash(&mut name);
+                                format!(
+                                    "{}.merge-path-rows.{:016x}.{index:020}",
+                                    context.idempotency_key,
+                                    name.finish()
+                                )
+                            },
+                            &budget,
+                        ))
+                        .await?;
+                        if created {
+                            result.updated_vertices = result.updated_vertices.saturating_add(1);
+                            result.created_relationships =
+                                result.created_relationships.saturating_add(1);
+                        }
+                        for (vertex, bound) in matches {
+                            let mut row = row.clone();
+                            row.bind(Some(node), vertex);
+                            row.metadata.remove(node);
+                            if let Some(relationship) = relationship {
+                                row.relationships.insert(relationship.clone(), bound);
+                            }
+                            mark(&mut row, created);
+                            expanded.push(row);
+                        }
+                    }
+                    bindings = expanded;
+                }
+                RowMutationAction::ConnectBound {
+                    edge_type,
+                    src,
+                    dst,
+                    edge_metadata,
+                    merge,
+                    undirected,
+                    binding,
+                    row_properties,
+                } => {
+                    // Whether each row's relationship was created, when a
+                    // `MergeActions` needs it (the per-row merge below).
+                    let mut row_created = vec![false; bindings.len()];
+                    let mut created_ids = Vec::new();
+                    let pairs = bindings
+                        .iter()
+                        .map(|row| Ok((row.get(src)?, row.get(dst)?)))
+                        .collect::<Result<Vec<_>>>()?;
+                    // Each row's relationship: the pattern's constant
+                    // properties and its row values (a null one is unset).
+                    let metadatas = bindings
+                        .iter()
+                        .map(|row| {
+                            let mut metadata = edge_metadata.clone();
+                            for (property, expression) in row_properties {
+                                let value = eval_query_value(row, expression)?;
+                                if value == QueryValue::Null {
+                                    continue;
+                                }
+                                let stored = value.to_property().ok_or_else(|| {
+                                    GraphError::UnsupportedQuery {
+                                        dialect: "OpenCypher",
+                                        feature: format!(
+                                            "relationship property {property} must be a simple value or a list of one kind (TypeError)"
+                                        ),
+                                    }
+                                })?;
+                                metadata.properties.insert(property.clone(), stored);
+                            }
+                            Ok(metadata)
+                        })
+                        .collect::<Result<Vec<EdgeMetadata>>>()?;
+                    // One transaction per chunk, not one per row: a commit
+                    // waits for the WAL, so per-row writes were ~15x slower
+                    // and could leave half a query written.
+                    let chunk_size = self.limits.max_bulk_import_edges.max(1);
+                    if !*merge {
+                        for (chunk_index, (chunk, chunk_metadata)) in pairs
+                            .chunks(chunk_size)
+                            .zip(metadatas.chunks(chunk_size))
+                            .enumerate()
+                        {
+                            budget.check("cypher_connect_bound")?;
+                            let created = self
+                                .create_relationships_between_bound_vertices(
+                                    &context.cell_id,
+                                    edge_type,
+                                    chunk.iter().zip(chunk_metadata).map(
+                                        |((src, dst), metadata)| RelationshipMutation {
+                                            cell_id: context.cell_id.clone(),
+                                            edge_type: edge_type.clone(),
+                                            src: *src,
+                                            dst: *dst,
+                                            relationship_id: 0,
+                                            metadata: metadata.clone(),
+                                        },
+                                    ),
+                                    &format!(
+                                        "{}.create.{action_index}.{}.{chunk_index:020}",
+                                        context.idempotency_key,
+                                        crate::codec::name_component(&edge_type[..])
+                                    ),
+                                )
+                                .await?;
+                            result.created_edges = result
+                                .created_edges
+                                .saturating_add(created.structural_edges_inserted);
+                            result.created_relationships = result
+                                .created_relationships
+                                .saturating_add(created.relationships_inserted);
+                            created_ids.extend(created.relationship_ids);
+                            result.noops = result
+                                .noops
+                                .saturating_add(created.relationships_already_existed);
+                        }
+                    } else if *undirected {
+                        // `MERGE (a)-[:T]-(b)`: a relationship either way
+                        // with the pattern's properties matches; with none,
+                        // `a` → `b` is created (Neo4j). A row sees what an
+                        // earlier row made, in either direction.
+                        // ponytail: one read per direction and row, as the
+                        // property merge below; batch it when it shows up hot.
+                        let mut made = Vec::new();
+                        for (index, (src, dst)) in pairs.iter().enumerate() {
+                            budget.check("cypher_connect_bound")?;
+                            let edge_metadata = &metadatas[index];
+                            if made.contains(&(*src, *dst, edge_metadata))
+                                || made.contains(&(*dst, *src, edge_metadata))
+                            {
+                                result.noops = result.noops.saturating_add(1);
+                                continue;
+                            }
+                            let read_epoch = self.current_epoch(&context.cell_id).await?;
+                            let mut exists = false;
+                            for (from, to) in [(*src, *dst), (*dst, *src)] {
+                                exists = self
+                                    .relationships_for_edge_at(
+                                        &context.cell_id,
+                                        edge_type,
+                                        from,
+                                        to,
+                                        read_epoch,
+                                        &budget,
+                                    )
+                                    .await?
+                                    .iter()
+                                    .any(|(_, metadata)| {
+                                        edge_metadata.properties.iter().all(|(key, value)| {
+                                            metadata.properties.get(key) == Some(value)
+                                        })
+                                    });
+                                if exists || src == dst {
+                                    break;
+                                }
+                            }
+                            if exists {
+                                result.noops = result.noops.saturating_add(1);
+                                continue;
+                            }
+                            let created = self
+                                .create_relationships_between_bound_vertices(
+                                    &context.cell_id,
+                                    edge_type,
+                                    [RelationshipMutation {
+                                        cell_id: context.cell_id.clone(),
+                                        edge_type: edge_type.clone(),
+                                        src: *src,
+                                        dst: *dst,
+                                        relationship_id: 0,
+                                        metadata: edge_metadata.clone(),
+                                    }],
+                                    &format!(
+                                        "{}.merge.{action_index}.{}.{src}.{dst}.{index:020}",
+                                        context.idempotency_key,
+                                        crate::codec::name_component(&edge_type[..])
+                                    ),
+                                )
+                                .await?;
+                            result.created_edges = result
+                                .created_edges
+                                .saturating_add(created.structural_edges_inserted);
+                            result.created_relationships = result
+                                .created_relationships
+                                .saturating_add(created.relationships_inserted);
+                            made.push((*src, *dst, edge_metadata));
+                            row_created[index] = true;
+                        }
+                    } else if !reports_created
+                        && metadatas
+                            .iter()
+                            .all(|metadata| metadata.properties.is_empty())
+                    {
+                        let mutations: Vec<_> = pairs
+                            .iter()
+                            .enumerate()
+                            .map(|(index, (src, dst))| EdgeMutation {
+                                cell_id: context.cell_id.clone(),
+                                edge_type: edge_type.clone(),
+                                src: *src,
+                                dst: *dst,
+                                idempotency_key: format!(
+                                    "{}.merge.{action_index}.{}.{src}.{dst}.{index:020}",
+                                    context.idempotency_key,
+                                    crate::codec::name_component(&edge_type[..])
+                                ),
+                            })
+                            .collect();
+                        for chunk in mutations.chunks(chunk_size) {
+                            budget.check("cypher_connect_bound")?;
+                            let merged = self
+                                .write_edge_mutations_batch(&context.cell_id, chunk.to_vec())
+                                .await?;
+                            result.created_edges =
+                                result.created_edges.saturating_add(merged.inserted);
+                            result.noops = result.noops.saturating_add(merged.already_existed);
+                        }
+                    } else {
+                        // `MERGE (a)-[:T {k: v}]->(b)`: match a relationship
+                        // carrying those properties, else create one. The
+                        // structural edge alone cannot tell parallel
+                        // relationships apart, and writing the properties
+                        // onto it changed a pair that already matched.
+                        // ponytail: one read and one write per row; batch it
+                        // when it shows up hot.
+                        let mut made = Vec::new();
+                        for (index, (src, dst)) in pairs.iter().enumerate() {
+                            budget.check("cypher_connect_bound")?;
+                            let edge_metadata = &metadatas[index];
+                            if made.contains(&(*src, *dst, edge_metadata)) {
+                                result.noops = result.noops.saturating_add(1);
+                                continue;
+                            }
+                            let read_epoch = self.current_epoch(&context.cell_id).await?;
+                            let exists = self
+                                .relationships_for_edge_at(
+                                    &context.cell_id,
+                                    edge_type,
+                                    *src,
+                                    *dst,
+                                    read_epoch,
+                                    &budget,
+                                )
+                                .await?
+                                .iter()
+                                .any(|(_, metadata)| {
+                                    edge_metadata.properties.iter().all(|(key, value)| {
+                                        metadata.properties.get(key) == Some(value)
+                                    })
+                                });
+                            if exists {
+                                result.noops = result.noops.saturating_add(1);
+                                continue;
+                            }
+                            let created = self
+                                .create_relationships_between_bound_vertices(
+                                    &context.cell_id,
+                                    edge_type,
+                                    [RelationshipMutation {
+                                        cell_id: context.cell_id.clone(),
+                                        edge_type: edge_type.clone(),
+                                        src: *src,
+                                        dst: *dst,
+                                        relationship_id: 0,
+                                        metadata: edge_metadata.clone(),
+                                    }],
+                                    &format!(
+                                        "{}.merge.{action_index}.{}.{src}.{dst}.{index:020}",
+                                        context.idempotency_key,
+                                        crate::codec::name_component(&edge_type[..])
+                                    ),
+                                )
+                                .await?;
+                            result.created_edges = result
+                                .created_edges
+                                .saturating_add(created.structural_edges_inserted);
+                            result.created_relationships = result
+                                .created_relationships
+                                .saturating_add(created.relationships_inserted);
+                            made.push((*src, *dst, edge_metadata));
+                            row_created[index] = true;
+                        }
+                    }
+                    for (row, created) in bindings.iter_mut().zip(&row_created) {
+                        mark(row, *created);
+                    }
+                    // `… CREATE (a)-[r:T]->(b) RETURN r`: each row binds the
+                    // relationship it wrote (a merge, the edge it matched or
+                    // made; its id stays unknown, as for a structural edge).
+                    if let (Some(binding), true) = (binding, *merge) {
+                        // MERGE matches every relationship the pattern fits,
+                        // so a row per one: two parallel `:T` give two rows.
+                        // Reads are of durable data: wait for the merge's own
+                        // writes so a relationship it created is among them.
+                        self.wait_until_latest_commit_durable().await?;
+                        let read_epoch = self.current_epoch(&context.cell_id).await?;
+                        let mut expanded = Vec::with_capacity(bindings.len());
+                        for ((row, (src, dst)), edge_metadata) in std::mem::take(&mut bindings)
+                            .into_iter()
+                            .zip(&pairs)
+                            .zip(&metadatas)
+                        {
+                            let mut matched = Vec::new();
+                            let directions = if *undirected && src != dst {
+                                vec![(*src, *dst), (*dst, *src)]
+                            } else {
+                                vec![(*src, *dst)]
+                            };
+                            for (from, to) in directions {
+                                matched.extend(
+                                    self.relationships_for_edge_at(
+                                        &context.cell_id,
+                                        edge_type,
+                                        from,
+                                        to,
+                                        read_epoch,
+                                        &budget,
+                                    )
+                                    .await?
+                                    .into_iter()
+                                    .filter(|(_, metadata)| {
+                                        edge_metadata.properties.iter().all(|(key, value)| {
+                                            metadata.properties.get(key) == Some(value)
+                                        })
+                                    }),
+                                );
+                            }
+                            // MERGE yields at least one row: the edge it made.
+                            let matched = if matched.is_empty() {
+                                vec![(
+                                    BoundRelationship {
+                                        edge_type: edge_type.clone().into(),
+                                        src: *src,
+                                        dst: *dst,
+                                        relationship_id: None,
+                                    },
+                                    edge_metadata.clone(),
+                                )]
+                            } else {
+                                matched
+                            };
+                            for (relationship, metadata) in matched {
+                                let mut row = row.clone();
+                                row.relationship_metadata
+                                    .insert(relationship.clone(), Arc::new(metadata));
+                                row.relationships.insert(binding.clone(), relationship);
+                                expanded.push(row);
+                            }
+                        }
+                        bindings = expanded;
+                    } else if let Some(binding) = binding {
+                        for (index, (row, (src, dst))) in
+                            bindings.iter_mut().zip(&pairs).enumerate()
+                        {
+                            let metadata = Arc::new(metadatas[index].clone());
+                            let relationship = BoundRelationship {
+                                edge_type: edge_type.clone().into(),
+                                src: *src,
+                                dst: *dst,
+                                relationship_id: created_ids.get(index).copied(),
+                            };
+                            row.relationship_metadata
+                                .insert(relationship.clone(), Arc::clone(&metadata));
+                            row.relationships.insert(binding.clone(), relationship);
+                        }
                     }
                 }
-                RowMutationAction::CreateEdge { .. } | RowMutationAction::MergeEdge { .. } => {
+                RowMutationAction::CreateGraph(_)
+                | RowMutationAction::WritePipeline(_)
+                | RowMutationAction::MergeVertex { .. } => {
                     return Err(GraphError::UnsupportedQuery {
                         dialect: "OpenCypher",
                         feature: "CREATE and MERGE are executable only as standalone clauses"
@@ -1440,50 +4974,56 @@ impl GraphShard {
             }
         }
 
-        for (vertex_id, metadata) in pending_metadata {
-            budget.check("cypher_set_vertex_metadata")?;
-            if original_metadata.get(&vertex_id) == Some(&metadata) {
-                result.noops = result.noops.saturating_add(1);
-                continue;
-            }
-            self.set_vertex_metadata(&context.cell_id, vertex_id, metadata)
-                .await?;
-            result.updated_vertices = result.updated_vertices.saturating_add(1);
-        }
-        for (relationship, metadata) in pending_edge_metadata {
-            budget.check("cypher_set_relationship_metadata")?;
-            if original_edge_metadata.get(&relationship) == Some(&metadata) {
-                result.noops = result.noops.saturating_add(1);
-                continue;
-            }
-            let changed = if let Some(relationship_id) = relationship.relationship_id {
-                self.set_relationship_metadata(
-                    &context.cell_id,
-                    &relationship.edge_type,
-                    relationship.src,
-                    relationship.dst,
-                    relationship_id,
-                    metadata,
-                )
-                .await?
-            } else {
-                self.set_edge_metadata(
-                    &context.cell_id,
-                    &relationship.edge_type,
-                    relationship.src,
-                    relationship.dst,
-                    metadata,
-                )
-                .await?
-            };
-            if changed {
-                result.updated_relationships = result.updated_relationships.saturating_add(1);
-            } else {
-                result.noops = result.noops.saturating_add(1);
-            }
-        }
+        // The last run of DELETE items is written at commit (`MutationPlan::
+        // pending_deletes`); one before another action was written already.
 
-        Ok(result)
+        // The statement's metadata changes commit together, as deltas: see
+        // `apply_statement_metadata`. The records they were computed from are
+        // the read set the commit validates.
+        budget.check("cypher_set_metadata")?;
+        let mut read_set = StatementReadSet::default();
+        let mut vertex_deltas = Vec::with_capacity(pending_metadata.len());
+        for (vertex_id, metadata) in &pending_metadata {
+            let original = original_metadata.remove(vertex_id).unwrap_or_default();
+            let delta = VertexDelta::between(&original, metadata);
+            if delta.is_empty() {
+                result.noops = result.noops.saturating_add(1);
+            } else {
+                vertex_deltas.push((*vertex_id, delta));
+                read_set.vertices.push((*vertex_id, original));
+            }
+        }
+        let mut relationship_deltas = Vec::with_capacity(pending_edge_metadata.len());
+        for (relationship, metadata) in &pending_edge_metadata {
+            let original = original_edge_metadata
+                .remove(relationship)
+                .unwrap_or_default();
+            let delta = PropertyDelta::between(&original.properties, &metadata.properties);
+            if delta.is_empty() {
+                result.noops = result.noops.saturating_add(1);
+            } else {
+                let target = RelationshipMetadataTarget {
+                    edge_type: relationship.edge_type.clone().to_string(),
+                    src: relationship.src,
+                    dst: relationship.dst,
+                    relationship_id: relationship.relationship_id,
+                };
+                read_set.relationships.push((target.clone(), original));
+                relationship_deltas.push((target, delta));
+            }
+        }
+        Ok(MutationPlan {
+            result,
+            bindings,
+            properties_set,
+            vertex_deltas,
+            relationship_deltas,
+            read_set,
+            pending_vertices: pending_metadata,
+            pending_relationships: pending_edge_metadata,
+            deleted: statement_deleted,
+            pending_deletes,
+        })
     }
 
     #[cfg(feature = "opencypher")]
@@ -1560,7 +5100,7 @@ impl GraphShard {
                     .await?
                 {
                     let relationship = BoundRelationship {
-                        edge_type: edge_type.to_string(),
+                        edge_type: edge_type.to_string().into(),
                         src,
                         dst,
                         relationship_id: Some(relationship_id),
@@ -1621,7 +5161,7 @@ impl GraphShard {
                         .is_some_and(|existing| vertex_property_values_equal(existing, &value))
                     {
                         relationships.insert(BoundRelationship {
-                            edge_type: edge_type.to_string(),
+                            edge_type: edge_type.to_string().into(),
                             src,
                             dst,
                             relationship_id: None,
@@ -1654,196 +5194,1181 @@ impl GraphShard {
             .await
     }
 
+    /// `UNWIND … CREATE … [WITH/RETURN …]` (see `WritePipeline`): expand the
+    /// rows, instantiate the CREATE once per row, commit every row's writes
+    /// in one transaction (`create_graph`), then run the remaining clauses
+    /// over the rows with what each created bound. All rows are materialised
+    /// before any write, Neo4j's Eager barrier, so no row reads another's
+    /// writes; the clauses after read a snapshot that includes them all.
+    #[cfg(feature = "opencypher")]
+    async fn execute_write_pipeline(
+        &self,
+        context: QueryContext,
+        pipeline: &crate::query::opencypher::WritePipeline,
+    ) -> Result<QueryOutput> {
+        let cell_id = context.cell_id.clone();
+        let budget = QueryBudget::new(
+            context.max_runtime_ms.or(self.limits.max_query_runtime_ms),
+            context.cancellation_token.clone(),
+        )
+        .with_max_result_bytes(context.max_result_bytes);
+        self.db.join_explicit_transaction().await?;
+        let (mutation, rows) = self.run_write_pipeline(context, pipeline).await?;
+        let Some(tail) = &pipeline.tail else {
+            return Ok(QueryOutput::Mutation(mutation));
+        };
+        let tail = (**tail).clone();
+        let window = opencypher_outer_window(&tail);
+        let read_epoch = self.current_epoch(&cell_id).await?;
+        let rows =
+            Box::pin(self.continue_write_tail(&cell_id, read_epoch, tail, rows, window, &budget))
+                .await?;
+        Ok(QueryOutput::Rows(rows.with_contains_updates(true)))
+    }
+
+    /// A write pipeline's writes, and its rows with what it created bound
+    /// (what a tail, or the next write segment, reads).
+    #[cfg(feature = "opencypher")]
+    async fn run_write_pipeline(
+        &self,
+        context: QueryContext,
+        pipeline: &crate::query::opencypher::WritePipeline,
+    ) -> Result<(QueryMutationResult, Vec<BindingRow>)> {
+        use crate::query::opencypher::{CreateGraphEdge, CreateGraphPlan, CreateNodeRef};
+        let cell_id = context.cell_id.clone();
+        let budget = QueryBudget::new(
+            context.max_runtime_ms.or(self.limits.max_query_runtime_ms),
+            context.cancellation_token.clone(),
+        )
+        .with_max_result_bytes(context.max_result_bytes);
+
+        // `MATCH … CREATE …`: the reads' rows; otherwise the rows a segment
+        // before produced (`SEGMENT_SEED`), or one empty row.
+        let mut rows = match &pipeline.source {
+            Some(source) => {
+                let read_epoch = self.current_epoch(&cell_id).await?;
+                Box::pin(self.source_binding_rows(
+                    &cell_id,
+                    read_epoch,
+                    (**source).clone(),
+                    &budget,
+                ))
+                .await?
+            }
+            None => SEGMENT_SEED
+                .try_with(Clone::clone)
+                .unwrap_or_else(|_| vec![BindingRow::default()]),
+        };
+        for (expression, alias) in &pipeline.unwinds {
+            let mut next = Vec::new();
+            for row in rows {
+                budget.check("cypher_unwind")?;
+                match eval_query_value(&row, expression)? {
+                    QueryValue::List(items) => {
+                        for item in items {
+                            let mut expanded = row.clone();
+                            expanded.scalars.insert(alias.clone(), item);
+                            next.push(expanded);
+                        }
+                    }
+                    QueryValue::Null => {}
+                    value => {
+                        let mut expanded = row.clone();
+                        expanded.scalars.insert(alias.clone(), value);
+                        next.push(expanded);
+                    }
+                }
+                self.ensure_query_intermediate_rows("cypher_unwind_rows", next.len())?;
+            }
+            rows = next;
+        }
+
+        let properties_of = |row: &BindingRow, entries: &[(String, RowExpression)]| {
+            let mut out = BTreeMap::new();
+            for (key, expression) in entries {
+                let value = eval_query_value(row, expression)?;
+                if value == QueryValue::Null {
+                    continue;
+                }
+                // As every other write: a scalar, or a homogeneous list of
+                // them without nulls (Neo4j's rule), not only a scalar.
+                let value = value
+                    .to_property()
+                    .ok_or_else(|| GraphError::UnsupportedQuery {
+                        dialect: "OpenCypher",
+                        feature: format!(
+                            "property {key} must be a number, boolean, string or temporal value, \
+                         or a list of one kind of them without nulls"
+                        ),
+                    })?;
+                out.insert(key.clone(), value);
+            }
+            Ok::<_, GraphError>(out)
+        };
+        let mut plan = CreateGraphPlan {
+            rows_unread: pipeline.tail.is_none()
+                && !SEGMENTS_FOLLOW.try_with(|follow| *follow).unwrap_or(false),
+            ..CreateGraphPlan::default()
+        };
+        let mut row_slots = Vec::with_capacity(rows.len());
+        for row in &rows {
+            budget.check("cypher_create_rows")?;
+            let mut slots = Vec::with_capacity(pipeline.nodes.len());
+            for node in &pipeline.nodes {
+                // A vertex the reads bound: written as it is.
+                if node.bound {
+                    let binding = node.binding.as_deref().unwrap_or_default();
+                    let Some(&vertex) = row.values.get(binding) else {
+                        return Err(GraphError::UnsupportedQuery {
+                            dialect: "OpenCypher",
+                            feature: format!(
+                                "Failed to create relationship: node `{binding}` is null"
+                            ),
+                        });
+                    };
+                    plan.nodes
+                        .push((CreateNodeRef::Bound(vertex), VertexMetadata::default()));
+                    slots.push(plan.nodes.len() - 1);
+                    continue;
+                }
+                let properties = properties_of(row, &node.properties)?;
+                let reference = if node.merge {
+                    CreateNodeRef::Merged
+                } else {
+                    CreateNodeRef::New
+                };
+                plan.nodes.push((
+                    reference,
+                    VertexMetadata {
+                        labels: node.labels.clone(),
+                        properties,
+                    },
+                ));
+                if !node.on_create.is_empty() || !node.on_match.is_empty() {
+                    let metadata = |set: &crate::query::opencypher::TemplateSet| {
+                        Ok::<_, GraphError>(VertexMetadata {
+                            labels: set.labels.clone(),
+                            properties: properties_of(row, &set.properties)?,
+                        })
+                    };
+                    plan.conditional.insert(
+                        plan.nodes.len() - 1,
+                        (metadata(&node.on_create)?, metadata(&node.on_match)?),
+                    );
+                }
+                slots.push(plan.nodes.len() - 1);
+            }
+            for edge in &pipeline.edges {
+                plan.edges.push(CreateGraphEdge {
+                    // The pipeline binds what it wrote itself (`row_slots`).
+                    binding: None,
+                    edge_type: edge.edge_type.clone(),
+                    src: slots[edge.src],
+                    dst: slots[edge.dst],
+                    set: EdgeMetadata::default(),
+                    metadata: EdgeMetadata {
+                        properties: properties_of(row, &edge.properties)?,
+                    },
+                    merge: edge.merge,
+                    introduced: edge.introduced,
+                });
+            }
+            row_slots.push(slots);
+        }
+        plan.extra_properties_set = pipeline
+            .overwritten_properties
+            .saturating_mul(row_slots.len() as u64);
+        ensure_limit(
+            "cypher_create_entities",
+            (plan.nodes.len() + plan.edges.len()) as u64,
+            self.limits.max_bulk_import_edges as u64,
+        )?;
+        if pipeline.source.is_some() {
+            self.ensure_integer_ids_still_pinned(&cell_id).await?;
+        }
+        let created = self
+            .create_graph(&cell_id, &plan, &context.idempotency_key)
+            .await?;
+        let mutation = QueryMutationResult {
+            updated_vertices: created.created_vertices,
+            created_relationships: created.created_relationships,
+            created_edges: created.created_edges,
+            noops: created.matched_relationships,
+            ..QueryMutationResult::default()
+        };
+        // Which of ON CREATE / ON MATCH applied, and to what, is in the store
+        // (and a replayed write's plan says nothing of it): read those back.
+        let mut stored = BTreeMap::<usize, Arc<VertexMetadata>>::new();
+        for slot in plan.conditional.keys() {
+            let id = created.vertex_ids[*slot];
+            let metadata = self
+                .vertex_metadata_at(&cell_id, id, StorageSequence::MAX, &budget)
+                .await?;
+            stored.insert(*slot, Arc::new(metadata));
+        }
+        let mut edge_index = 0;
+        for (row, slots) in rows.iter_mut().zip(&row_slots) {
+            for (node, slot) in pipeline.nodes.iter().zip(slots) {
+                if node.bound {
+                    // Already in the row, with its metadata.
+                    continue;
+                }
+                if let Some(binding) = &node.binding {
+                    row.values
+                        .insert(binding.clone(), created.vertex_ids[*slot]);
+                    let metadata = stored
+                        .get(slot)
+                        .cloned()
+                        .unwrap_or_else(|| Arc::new(plan.nodes[*slot].1.clone()));
+                    row.metadata.insert(binding.clone(), metadata);
+                }
+            }
+            for edge in &pipeline.edges {
+                if let Some(binding) = &edge.binding {
+                    let relationship = BoundRelationship {
+                        edge_type: edge.edge_type.clone().into(),
+                        src: created.vertex_ids[slots[edge.src]],
+                        dst: created.vertex_ids[slots[edge.dst]],
+                        relationship_id: Some(created.relationship_ids[edge_index]),
+                    };
+                    row.relationship_metadata.insert(
+                        relationship.clone(),
+                        Arc::new(plan.edges[edge_index].metadata.clone()),
+                    );
+                    row.relationships.insert(binding.clone(), relationship);
+                }
+                edge_index += 1;
+            }
+        }
+        Ok((mutation, rows))
+    }
+
+    /// `MERGE (n:L {k: v})` with no integer id: the nodes matching the
+    /// pattern, with ON MATCH applied; or, when none does, one new node with
+    /// the pattern's labels and properties and ON CREATE. A cell has one
+    /// writer process, so concurrent MERGEs of one pattern meet here: they
+    /// take the pattern's statement lock, and each matches against durable
+    /// data that includes the last one's create (Neo4j gives this only under
+    /// a uniqueness constraint).
+    #[cfg(feature = "opencypher")]
+    async fn merge_node_by_pattern(
+        &self,
+        cell_id: &str,
+        (metadata, on_create, on_match): (&VertexMetadata, &VertexMetadata, &VertexMetadata),
+        idempotency_key: &str,
+        budget: &QueryBudget,
+    ) -> Result<(Vec<VertexId>, bool)> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        ("merge-node", cell_id, &metadata.labels).hash(&mut hasher);
+        for (name, value) in &metadata.properties {
+            (name, crate::codec::encode_vertex_property_value_key(value)).hash(&mut hasher);
+        }
+        let stripe = (hasher.finish() % STATEMENT_RECORD_LOCKS.len() as u64) as usize;
+        // Inside an explicit transaction the claim is held to its COMMIT
+        // (`ExplicitTransaction::claim`), so a concurrent MERGE of the pattern
+        // waits for the create to commit instead of matching around it.
+        let _claim = if self.db.explicit_holds_write_lock() {
+            crate::core::state::EXPLICIT_TRANSACTION
+                .with(|explicit| explicit.claim(stripe, &STATEMENT_RECORD_LOCKS[stripe]))?;
+            None
+        } else {
+            Some(
+                Arc::clone(&STATEMENT_RECORD_LOCKS[stripe])
+                    .lock_owned()
+                    .await,
+            )
+        };
+        self.wait_until_latest_commit_durable().await?;
+        const MERGED: &str = "\0merge-node";
+        let pattern = RowPattern::Node(RowNodePattern {
+            binding: Some(MERGED.to_string()),
+            id: None,
+            labels: metadata.labels.clone(),
+            properties: metadata.properties.clone(),
+            hydrate: true,
+            hydrate_ids_only: false,
+            seeks: Vec::new(),
+            join_on: Vec::new(),
+        });
+        let snapshot = self.db.snapshot().await?;
+        let read_epoch = snapshot.seq();
+        let rows = GraphStore::scope_snapshot(
+            snapshot,
+            Box::pin(self.match_row_pattern(cell_id, &pattern, read_epoch, budget)),
+        )
+        .await?;
+        let matched: BTreeSet<VertexId> = rows
+            .iter()
+            .filter_map(|row| row.values.get(MERGED).copied())
+            .collect();
+        if !matched.is_empty() {
+            if *on_match != VertexMetadata::default() {
+                let conditional = matched
+                    .iter()
+                    .map(|id| (*id, (VertexMetadata::default(), on_match.clone())))
+                    .collect();
+                self.merge_vertex_metadata_batch_conditional(
+                    cell_id,
+                    matched
+                        .iter()
+                        .map(|id| (*id, VertexMetadata::default()))
+                        .collect::<Vec<_>>(),
+                    None,
+                    &conditional,
+                    false,
+                )
+                .await?;
+            }
+            return Ok((matched.into_iter().collect(), false));
+        }
+        let mut created_metadata = metadata.clone();
+        created_metadata
+            .labels
+            .extend(on_create.labels.iter().cloned());
+        created_metadata.properties.extend(
+            on_create
+                .properties
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
+        let plan = crate::query::opencypher::CreateGraphPlan {
+            extra_properties_set: 0,
+            nodes: vec![(
+                crate::query::opencypher::CreateNodeRef::New,
+                created_metadata,
+            )],
+            edges: Vec::new(),
+            bindings: BTreeMap::new(),
+            conditional: BTreeMap::new(),
+            // Only `New` nodes: no MERGE to match several.
+            rows_unread: false,
+        };
+        let created = self.create_graph(cell_id, &plan, idempotency_key).await?;
+        // The next MERGE of this pattern, queued on the lock, must see it.
+        self.wait_until_latest_commit_durable().await?;
+        Ok((created.vertex_ids, true))
+    }
+
+    /// One row of `MergePathRows`: the paths `(anchor)-[:T {…}]-(q:L {…})`
+    /// that exist, as `(q, relationship)`, or one created when none does
+    /// (node and relationship in one commit). Like `merge_node_by_pattern`,
+    /// identical merges queue on a lock and match against durable state, so
+    /// concurrent statements and later rows see a path once it is created.
+    #[cfg(feature = "opencypher")]
+    async fn merge_path_from_anchor(
+        &self,
+        cell_id: &str,
+        path: &MergePath<'_>,
+        idempotency_key: &str,
+        budget: &QueryBudget,
+    ) -> Result<(Vec<(VertexId, BoundRelationship)>, bool)> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        (
+            "merge-path",
+            cell_id,
+            path.anchor,
+            path.anchor_is_src,
+            path.edge_type,
+            &path.node.labels,
+        )
+            .hash(&mut hasher);
+        for (name, value) in path.node.properties.iter().chain(&path.edge.properties) {
+            (name, crate::codec::encode_vertex_property_value_key(value)).hash(&mut hasher);
+        }
+        let stripe = (hasher.finish() % STATEMENT_RECORD_LOCKS.len() as u64) as usize;
+        // Inside an explicit transaction the claim is held to its COMMIT
+        // (`ExplicitTransaction::claim`), so a concurrent MERGE of the pattern
+        // waits for the create to commit instead of matching around it.
+        let _claim = if self.db.explicit_holds_write_lock() {
+            crate::core::state::EXPLICIT_TRANSACTION
+                .with(|explicit| explicit.claim(stripe, &STATEMENT_RECORD_LOCKS[stripe]))?;
+            None
+        } else {
+            Some(
+                Arc::clone(&STATEMENT_RECORD_LOCKS[stripe])
+                    .lock_owned()
+                    .await,
+            )
+        };
+        self.wait_until_latest_commit_durable().await?;
+        const ANCHOR: &str = "\0merge-anchor";
+        const MERGED: &str = "\0merge-node";
+        const RELATIONSHIP: &str = "\0merge-relationship";
+        let anchor = RowNodePattern {
+            binding: Some(ANCHOR.to_string()),
+            id: Some(path.anchor),
+            labels: BTreeSet::new(),
+            properties: BTreeMap::new(),
+            hydrate: false,
+            hydrate_ids_only: false,
+            seeks: Vec::new(),
+            join_on: Vec::new(),
+        };
+        let merged = RowNodePattern {
+            binding: Some(MERGED.to_string()),
+            id: None,
+            labels: path.node.labels.clone(),
+            properties: path.node.properties.clone(),
+            hydrate: true,
+            hydrate_ids_only: false,
+            seeks: Vec::new(),
+            join_on: Vec::new(),
+        };
+        let (src, dst) = if path.anchor_is_src {
+            (anchor, merged)
+        } else {
+            (merged, anchor)
+        };
+        let pattern = RowPattern::Edge(RowEdgePattern {
+            binding: Some(RELATIONSHIP.to_string()),
+            edge_type: path.edge_type.to_string(),
+            src,
+            dst,
+            properties: path.edge.properties.clone(),
+            hop_range: None,
+            skip_self_loops: false,
+            distinct_endpoints: false,
+            identity_needed: false,
+            reversed: false,
+            join_on: Vec::new(),
+        });
+        let snapshot = self.db.snapshot().await?;
+        let read_epoch = snapshot.seq();
+        let rows = GraphStore::scope_snapshot(
+            snapshot,
+            Box::pin(self.match_row_pattern(cell_id, &pattern, read_epoch, budget)),
+        )
+        .await?;
+        let matched: Vec<(VertexId, BoundRelationship)> = rows
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    *row.values.get(MERGED)?,
+                    row.relationships.get(RELATIONSHIP)?.clone(),
+                ))
+            })
+            .collect();
+        if !matched.is_empty() {
+            return Ok((matched, false));
+        }
+        use crate::query::opencypher::{CreateGraphEdge, CreateGraphPlan, CreateNodeRef};
+        let (src, dst) = if path.anchor_is_src { (0, 1) } else { (1, 0) };
+        let plan = CreateGraphPlan {
+            extra_properties_set: 0,
+            nodes: vec![
+                (CreateNodeRef::Bound(path.anchor), VertexMetadata::default()),
+                (CreateNodeRef::New, path.node.clone()),
+            ],
+            edges: vec![CreateGraphEdge {
+                binding: None,
+                edge_type: path.edge_type.to_string(),
+                src,
+                dst,
+                set: EdgeMetadata::default(),
+                metadata: path.edge.clone(),
+                merge: false,
+                introduced: [true, true],
+            }],
+            bindings: BTreeMap::new(),
+            conditional: BTreeMap::new(),
+            // Its created ids are returned to the caller.
+            rows_unread: false,
+        };
+        let created = self.create_graph(cell_id, &plan, idempotency_key).await?;
+        // The next merge of this path, queued on the lock, must see it.
+        self.wait_until_latest_commit_durable().await?;
+        let vertex = created.vertex_ids[1];
+        let (src, dst) = if path.anchor_is_src {
+            (path.anchor, vertex)
+        } else {
+            (vertex, path.anchor)
+        };
+        let relationship = BoundRelationship {
+            edge_type: path.edge_type.to_string().into(),
+            src,
+            dst,
+            relationship_id: created.relationship_ids.first().copied(),
+        };
+        Ok((vec![(vertex, relationship)], true))
+    }
+
     #[cfg(feature = "opencypher")]
     async fn execute_patternless_mutation(
         &self,
         context: &QueryContext,
         actions: &[RowMutationAction],
         budget: &QueryBudget,
+        rows: &mut Vec<BindingRow>,
     ) -> Result<QueryMutationResult> {
-        if actions
-            .iter()
-            .any(|action| matches!(action, RowMutationAction::CreateEdge { .. }))
-        {
-            if !actions
-                .iter()
-                .all(|action| matches!(action, RowMutationAction::CreateEdge { .. }))
-            {
-                return Err(GraphError::UnsupportedQuery {
-                    dialect: "OpenCypher",
-                    feature: "CREATE batches cannot mix mutation action types".to_string(),
-                });
-            }
-            if actions.len() > 1
-                && actions.iter().any(|action| match action {
-                    RowMutationAction::CreateEdge {
-                        src_metadata,
-                        dst_metadata,
-                        edge_metadata,
-                        ..
-                    } => {
-                        !src_metadata.labels.is_empty()
-                            || !src_metadata.properties.is_empty()
-                            || !dst_metadata.labels.is_empty()
-                            || !dst_metadata.properties.is_empty()
-                            || !edge_metadata.properties.is_empty()
-                    }
-                    _ => false,
-                })
-            {
-                return Err(GraphError::UnsupportedQuery {
-                    dialect: "OpenCypher",
-                    feature: "multi-pattern CREATE with labels or properties requires the metadata batch writer"
-                        .to_string(),
-                });
-            }
-
-            if actions.len() == 1 {
-                let RowMutationAction::CreateEdge {
-                    edge_type,
-                    src,
-                    dst,
-                    src_metadata,
-                    dst_metadata,
-                    edge_metadata,
-                } = &actions[0]
-                else {
-                    unreachable!("CREATE batch was validated above")
-                };
-                let mutation = EdgeMutation {
-                    cell_id: context.cell_id.clone(),
-                    edge_type: edge_type.clone(),
-                    src: *src,
-                    dst: *dst,
-                    idempotency_key: format!(
-                        "{}.create.{}.{}.{}.00000000000000000000",
-                        context.idempotency_key, edge_type, src, dst
-                    ),
-                };
-                let created = if src_metadata.labels.is_empty()
-                    && src_metadata.properties.is_empty()
-                    && dst_metadata.labels.is_empty()
-                    && dst_metadata.properties.is_empty()
-                    && edge_metadata.properties.is_empty()
-                {
-                    self.create_relationship(mutation, EdgeMetadata::default())
-                        .await?
-                } else if edge_metadata.properties.is_empty() {
-                    self.create_relationship_with_vertex_metadata(
-                        mutation,
-                        src_metadata.clone(),
-                        dst_metadata.clone(),
-                    )
-                    .await?
-                } else {
-                    self.create_relationship_with_full_metadata(
-                        mutation,
-                        src_metadata.clone(),
-                        dst_metadata.clone(),
-                        edge_metadata.clone(),
-                    )
-                    .await?
-                };
-                return Ok(QueryMutationResult {
-                    created_edges: u64::from(created.structural_edge_inserted),
-                    created_relationships: u64::from(!created.already_created),
-                    noops: u64::from(created.already_created),
-                    ..QueryMutationResult::default()
-                });
-            }
-
-            let mutations = actions
-                .iter()
-                .enumerate()
-                .map(|(index, action)| {
-                    let RowMutationAction::CreateEdge {
-                        edge_type,
-                        src,
-                        dst,
-                        ..
-                    } = action
-                    else {
-                        unreachable!("CREATE batch was validated above")
-                    };
-                    EdgeMutation {
-                        cell_id: context.cell_id.clone(),
-                        edge_type: edge_type.clone(),
-                        src: *src,
-                        dst: *dst,
-                        idempotency_key: format!(
-                            "{}.create.{}.{}.{}.{index:020}",
-                            context.idempotency_key, edge_type, src, dst
-                        ),
-                    }
-                })
-                .collect::<Vec<_>>();
-            let batch = self
-                .write_edge_mutations_batch(&context.cell_id, mutations)
+        if let [RowMutationAction::CreateGraph(plan)] = actions {
+            budget.check("cypher_create_graph")?;
+            let created = self
+                .create_graph(&context.cell_id, plan, &context.idempotency_key)
                 .await?;
+            // One row binding every node and relationship variable it named.
+            if !plan.bindings.is_empty() || plan.edges.iter().any(|edge| edge.binding.is_some()) {
+                let mut row = BindingRow::default();
+                for (binding, slot) in &plan.bindings {
+                    if let Some(vertex) = created.vertex_ids.get(*slot) {
+                        row.bind(Some(binding), *vertex);
+                    }
+                }
+                for (index, edge) in plan.edges.iter().enumerate() {
+                    let Some(binding) = &edge.binding else {
+                        continue;
+                    };
+                    row.relationships.insert(
+                        binding.clone(),
+                        BoundRelationship {
+                            edge_type: edge.edge_type.as_str().into(),
+                            src: created.vertex_ids[edge.src],
+                            dst: created.vertex_ids[edge.dst],
+                            // 0: a matched structural edge, without a record.
+                            relationship_id: created
+                                .relationship_ids
+                                .get(index)
+                                .copied()
+                                .filter(|id| *id != 0),
+                        },
+                    );
+                }
+                rows.push(row);
+            }
             return Ok(QueryMutationResult {
-                created_edges: batch.inserted,
-                noops: batch.already_existed,
+                updated_vertices: created.created_vertices,
+                created_relationships: created.created_relationships,
+                created_edges: created.created_edges,
+                // A merged relationship that matched changed nothing.
+                noops: created.matched_relationships,
                 ..QueryMutationResult::default()
             });
         }
-
-        let mut result = QueryMutationResult::default();
-        for action in actions {
-            budget.check("cypher_patternless_mutation")?;
-            let RowMutationAction::MergeEdge {
-                edge_type,
-                src,
-                dst,
-                src_metadata,
-                dst_metadata,
-                edge_metadata,
-            } = action
-            else {
+        // `MERGE (n:L {k: v})` without an integer id: matched by pattern, each
+        // on its own, and bound for a following RETURN.
+        let by_pattern: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                RowMutationAction::MergeVertex {
+                    binding,
+                    metadata,
+                    on_create,
+                    on_match,
+                } => Some((binding, metadata, on_create, on_match)),
+                _ => None,
+            })
+            .collect();
+        if !by_pattern.is_empty() {
+            if by_pattern.len() != actions.len() {
                 return Err(GraphError::UnsupportedQuery {
                     dialect: "OpenCypher",
-                    feature: "patternless mutation supports only standalone MERGE".to_string(),
+                    feature: "a MERGE by pattern cannot share a statement with other writes yet"
+                        .to_string(),
                 });
-            };
-            let mutation = EdgeMutation {
-                cell_id: context.cell_id.clone(),
-                edge_type: edge_type.clone(),
-                src: *src,
-                dst: *dst,
-                idempotency_key: format!(
-                    "{}.merge.{}.{}.{}",
-                    context.idempotency_key, edge_type, src, dst
-                ),
-            };
-            let commit = if src_metadata.labels.is_empty()
-                && src_metadata.properties.is_empty()
-                && dst_metadata.labels.is_empty()
-                && dst_metadata.properties.is_empty()
-                && edge_metadata.properties.is_empty()
+            }
+            let mut result = QueryMutationResult::default();
+            for (index, (binding, metadata, on_create, on_match)) in
+                by_pattern.into_iter().enumerate()
             {
-                self.write_edge(mutation).await?
-            } else if edge_metadata.properties.is_empty() {
-                self.write_edge_with_vertex_metadata(
-                    mutation,
-                    src_metadata.clone(),
-                    dst_metadata.clone(),
+                budget.check("cypher_merge_vertices")?;
+                let (vertices, created) = Box::pin(self.merge_node_by_pattern(
+                    &context.cell_id,
+                    (metadata, on_create, on_match),
+                    &format!("{}.merge-node.{index}", context.idempotency_key),
+                    budget,
+                ))
+                .await?;
+                if created {
+                    result.updated_vertices = result.updated_vertices.saturating_add(1);
+                } else {
+                    result.noops = result.noops.saturating_add(vertices.len() as u64);
+                }
+                if let Some(binding) = binding {
+                    for vertex in vertices {
+                        let mut row = BindingRow::default();
+                        row.bind(Some(binding), vertex);
+                        rows.push(row);
+                    }
+                }
+            }
+            return Ok(result);
+        }
+        Err(GraphError::UnsupportedQuery {
+            dialect: "OpenCypher",
+            feature: "patternless mutation supports only CREATE and standalone MERGE".to_string(),
+        })
+    }
+
+    /// Writes a run of DELETE items: first a check that every node a plain
+    /// DELETE removes has no relationship left once the run's are gone (one
+    /// joining a node the run DETACH-deletes goes with it), refusing before
+    /// anything is written, as Neo4j's commit refuses; then the
+    /// relationships, the DETACH-deleted nodes and the rest.
+    #[cfg(feature = "opencypher")]
+    async fn flush_pending_deletes(
+        &self,
+        context: &QueryContext,
+        budget: &QueryBudget,
+        pending: &mut PendingDeletes,
+        result: &mut QueryMutationResult,
+    ) -> Result<()> {
+        self.check_pending_deletes(context, budget, pending).await?;
+        self.write_pending_deletes(context, budget, pending, result)
+            .await
+    }
+
+    /// The check half of `flush_pending_deletes`: refuses, writing nothing,
+    /// when a node a plain DELETE removes keeps a relationship.
+    #[cfg(feature = "opencypher")]
+    async fn check_pending_deletes(
+        &self,
+        context: &QueryContext,
+        budget: &QueryBudget,
+        pending: &PendingDeletes,
+    ) -> Result<()> {
+        let plain: Vec<VertexId> = pending.plain.difference(&pending.detach).copied().collect();
+        if plain.is_empty() || !self.writes_reverse_index() {
+            return Ok(());
+        }
+        self.ensure_deleted_nodes_left_bare(
+            context,
+            budget,
+            &plain,
+            &pending.relationships,
+            &pending.detach,
+        )
+        .await
+    }
+
+    /// The write half of `flush_pending_deletes`.
+    #[cfg(feature = "opencypher")]
+    async fn write_pending_deletes(
+        &self,
+        context: &QueryContext,
+        budget: &QueryBudget,
+        pending: &mut PendingDeletes,
+        result: &mut QueryMutationResult,
+    ) -> Result<()> {
+        let PendingDeletes {
+            relationships,
+            detach,
+            plain,
+        } = std::mem::take(pending);
+        let plain: Vec<VertexId> = plain.difference(&detach).copied().collect();
+        // A large run is written in chunks, each one transaction committed
+        // once: deleting entity by entity, each its own durable commit, took
+        // over ten minutes for `MATCH (n) DETACH DELETE n` over 50k nodes. A
+        // small one keeps that path (no transaction, no lock held).
+        if relationships.len() + detach.len() + plain.len() >= BATCHED_DELETE_MIN {
+            let (deleted, noops) = self
+                .in_one_write_transaction(self.delete_bound_relationships_batch(
+                    context,
+                    relationships,
+                    budget,
+                ))
+                .await?;
+            result.deleted_edges = result.deleted_edges.saturating_add(deleted);
+            result.noops = result.noops.saturating_add(noops);
+            let vertices: Vec<(VertexId, bool)> = detach
+                .into_iter()
+                .map(|vertex| (vertex, true))
+                .chain(plain.into_iter().map(|vertex| (vertex, false)))
+                .collect();
+            for chunk in vertices.chunks(BATCHED_DELETE_CHUNK) {
+                let deletes = self
+                    .in_one_write_transaction(async {
+                        let mut deletes = Vec::with_capacity(chunk.len());
+                        for &(vertex_id, detach) in chunk {
+                            budget.check("cypher_delete_vertex")?;
+                            deletes.push(if detach {
+                                self.detach_delete_vertex(
+                                    &context.cell_id,
+                                    vertex_id,
+                                    &format!(
+                                        "{}.detach-delete-node.{vertex_id}",
+                                        context.idempotency_key
+                                    ),
+                                )
+                                .await?
+                            } else {
+                                self.delete_vertex(
+                                    &context.cell_id,
+                                    vertex_id,
+                                    &format!("{}.delete-node.{vertex_id}", context.idempotency_key),
+                                )
+                                .await?
+                            });
+                        }
+                        Ok(deletes)
+                    })
+                    .await?;
+                for delete in &deletes {
+                    count_vertex_delete(result, delete);
+                }
+            }
+            return Ok(());
+        }
+        let (deleted, noops) = self
+            .delete_bound_relationships_batch(context, relationships, budget)
+            .await?;
+        result.deleted_edges = result.deleted_edges.saturating_add(deleted);
+        result.noops = result.noops.saturating_add(noops);
+        for vertex_id in detach {
+            budget.check("cypher_delete_vertex")?;
+            let delete = self
+                .detach_delete_vertex(
+                    &context.cell_id,
+                    vertex_id,
+                    &format!("{}.detach-delete-node.{vertex_id}", context.idempotency_key),
                 )
-                .await?
-            } else {
-                self.write_edge_with_full_metadata(
-                    mutation,
-                    src_metadata.clone(),
-                    dst_metadata.clone(),
-                    edge_metadata.clone(),
+                .await?;
+            count_vertex_delete(result, &delete);
+        }
+        for vertex_id in plain {
+            budget.check("cypher_delete_vertex")?;
+            let delete = self
+                .delete_vertex(
+                    &context.cell_id,
+                    vertex_id,
+                    &format!("{}.delete-node.{vertex_id}", context.idempotency_key),
                 )
-                .await?
-            };
-            if commit.already_existed {
-                result.noops = result.noops.saturating_add(1);
-            } else {
-                result.created_edges = result.created_edges.saturating_add(1);
+                .await?;
+            count_vertex_delete(result, &delete);
+        }
+        Ok(())
+    }
+
+    /// `work` (writes) in one transaction committed once, under the store's
+    /// write lock from its first read to its commit (`ExplicitTransaction`,
+    /// as a pessimistic `atomic_statement`), so it meets no conflict to
+    /// retry. Inside a statement's or a client's transaction it joins that.
+    #[cfg(feature = "opencypher")]
+    async fn in_one_write_transaction<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        if GraphStore::in_statement_transaction() || crate::core::state::in_explicit_transaction() {
+            return work.await;
+        }
+        let explicit = Arc::new(crate::core::state::ExplicitTransaction::new(false));
+        let ran = crate::core::state::EXPLICIT_TRANSACTION
+            .scope(
+                Arc::clone(&explicit),
+                crate::shard::write::DELETE_RUN_EDGE_TYPES.scope(
+                    std::sync::Mutex::new(None),
+                    self.db
+                        .with_statement_transaction(self.await_durable_writes, work),
+                ),
+            )
+            .await;
+        match ran {
+            Ok(value) => explicit.commit().await.map(|_| value),
+            Err(err) => {
+                explicit.rollback();
+                Err(err)
             }
         }
-        Ok(result)
+    }
+
+    /// Refuses, as `delete_vertex` would, a node in `nodes` that keeps a
+    /// relationship the run does not delete: read from the latest snapshot
+    /// (relationships the statement created count), each structural edge's
+    /// relationships one by one, so a parallel one left behind counts.
+    #[cfg(feature = "opencypher")]
+    async fn ensure_deleted_nodes_left_bare(
+        &self,
+        context: &QueryContext,
+        budget: &QueryBudget,
+        nodes: &[VertexId],
+        relationships: &BTreeSet<BoundRelationship>,
+        detach: &BTreeSet<VertexId>,
+    ) -> Result<()> {
+        let cell_id = &context.cell_id;
+        let snapshot = self.db.snapshot().await?;
+        let snapshot = &snapshot;
+        let epoch = snapshot.seq();
+        let mut sorted = nodes.to_vec();
+        sorted.sort_unstable();
+        let mut edges = BTreeSet::new();
+        for edge_type in self.edge_types_in_cell(cell_id).await? {
+            budget.check("cypher_delete_check")?;
+            let out = self
+                .out_neighbors_for_sources(snapshot, cell_id, &edge_type, &sorted, epoch)
+                .await?;
+            let inn = self
+                .in_neighbors_for_targets(snapshot, cell_id, &edge_type, &sorted)
+                .await?;
+            for ((&vertex, outgoing), incoming) in sorted.iter().zip(out).zip(inn) {
+                edges.extend(
+                    outgoing
+                        .into_iter()
+                        .map(|n| (vertex, edge_type.clone(), vertex, n)),
+                );
+                edges.extend(
+                    incoming
+                        .into_iter()
+                        .map(|n| (vertex, edge_type.clone(), n, vertex)),
+                );
+            }
+        }
+        let mut left = BTreeMap::<VertexId, usize>::new();
+        for (vertex, edge_type, src, dst) in edges {
+            let other = if src == vertex { dst } else { src };
+            if detach.contains(&other) {
+                continue;
+            }
+            let records = self
+                .relationships_for_edge_at(cell_id, &edge_type, src, dst, epoch, budget)
+                .await?;
+            let stored: Vec<BoundRelationship> = if records.is_empty() {
+                vec![BoundRelationship {
+                    edge_type: edge_type.clone().into(),
+                    src,
+                    dst,
+                    relationship_id: None,
+                }]
+            } else {
+                records
+                    .into_iter()
+                    .map(|(relationship, _)| relationship)
+                    .collect()
+            };
+            let kept = stored
+                .iter()
+                .filter(|relationship| !relationships.contains(*relationship))
+                .count();
+            if kept > 0 {
+                *left.entry(vertex).or_default() += kept;
+            }
+        }
+        if let Some((vertex_id, count)) = left.into_iter().next() {
+            return Err(GraphError::UnsupportedQuery {
+                dialect: "Graph",
+                feature: format!(
+                    "Cannot delete node<{vertex_id}>, because it still has relationships \
+                     ({count}). To delete this node, you must first delete its relationships, or \
+                     use DETACH DELETE (ConstraintValidationFailed)"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// A `SET` expression's value for `row`, read against what earlier rows of
+    /// the same write left pending (Cypher applies SET row by row), loading a
+    /// referenced node's metadata when the match did not. `None` is null.
+    #[cfg(feature = "opencypher")]
+    async fn eval_mutation_expression(
+        &self,
+        row: &BindingRow,
+        expression: &RowExpression,
+        state: &mut VertexMutationApplyState<'_>,
+    ) -> Result<Option<VertexPropertyValue>> {
+        let value = self
+            .eval_mutation_query_value(row, expression, state)
+            .await?;
+        if matches!(value, QueryValue::Null) {
+            return Ok(None);
+        }
+        match value.to_property() {
+            Some(value) => Ok(Some(value)),
+            None => Err(GraphError::UnsupportedQuery {
+                dialect: "OpenCypher",
+                feature: "SET stores simple values and lists of one kind of simple value without nulls; nodes, maps and mixed lists cannot be stored (TypeError)"
+                    .to_string(),
+            }),
+        }
+    }
+
+    /// `eval_mutation_expression`'s value whole: a node, relationship or map
+    /// too, for `SET x = <expression>`.
+    #[cfg(feature = "opencypher")]
+    async fn eval_mutation_query_value(
+        &self,
+        row: &BindingRow,
+        expression: &RowExpression,
+        state: &mut VertexMutationApplyState<'_>,
+    ) -> Result<QueryValue> {
+        let mut names = BTreeSet::new();
+        expression_references(expression, &mut names);
+        let mut current = row.clone();
+        for name in &names {
+            if let Some(&vertex_id) = row.values.get(name) {
+                let metadata = match state.pending_metadata.get(&vertex_id) {
+                    Some(pending) => pending.clone(),
+                    None => match row.metadata.get(name) {
+                        Some(metadata) => metadata.as_ref().clone(),
+                        None => {
+                            self.vertex_metadata_at(
+                                state.cell_id,
+                                vertex_id,
+                                state.read_epoch,
+                                state.budget,
+                            )
+                            .await?
+                        }
+                    },
+                };
+                current.metadata.insert(name.clone(), Arc::new(metadata));
+            } else if let Some(relationship) = row.relationships.get(name) {
+                if let Some(pending) = state.pending_edge_metadata.get(relationship) {
+                    current
+                        .relationship_metadata
+                        .insert(relationship.clone(), Arc::new(pending.clone()));
+                }
+            }
+        }
+        eval_query_value(&current, expression)
+    }
+
+    /// The rows a write's reading pipeline produces, unprojected: its MATCH
+    /// groups (OPTIONAL ones leave nulls), then each WITH stage and the
+    /// MATCHes after it, as `continue_row_pipeline` runs them.
+    #[cfg(feature = "opencypher")]
+    async fn source_binding_rows(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        mut source: ParsedRowQuery,
+        budget: &QueryBudget,
+    ) -> Result<Vec<BindingRow>> {
+        self.resolve_untyped_relationships(cell_id, &mut source)
+            .await?;
+        let seed = SEGMENT_SEED
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| vec![BindingRow::default()]);
+        let mut rows = if source.pattern_groups.is_empty() {
+            seed
+        } else {
+            self.match_row_pattern_groups(cell_id, &source.pattern_groups, read_epoch, budget, seed)
+                .await?
+        };
+        for (index, stage) in source.with_stages.iter().enumerate() {
+            let drops = unwind_source_drops(&source, index);
+            rows = self
+                .apply_with_stage(cell_id, read_epoch, rows, stage, &drops, budget)
+                .await?;
+            rows = self
+                .match_after_with_stage(cell_id, read_epoch, stage, rows, budget)
+                .await?;
+        }
+        Ok(rows)
+    }
+
+    #[cfg(feature = "opencypher")]
+    /// One SET / REMOVE action on one row, a computed value resolved first
+    /// (a `null` one removes the property). A `SetRun` resolves every value
+    /// before applying any, as Neo4j does.
+    async fn apply_row_set_action(
+        &self,
+        row: &BindingRow,
+        action: &RowMutationAction,
+        state: &mut VertexMutationApplyState<'_>,
+    ) -> Result<()> {
+        match action {
+            RowMutationAction::SetRun(items) => {
+                let mut resolved = Vec::with_capacity(items.len());
+                for item in items {
+                    resolved.push(match item {
+                        RowMutationAction::SetPropertyExpression { .. } => {
+                            self.resolve_set_expression(row, item, state).await?
+                        }
+                        // Writes nothing: checked against the state before
+                        // the run, which is when its value is evaluated.
+                        RowMutationAction::KeepNodeId {
+                            binding,
+                            expression,
+                        } => {
+                            self.check_kept_node_id(row, binding, expression, state)
+                                .await?;
+                            continue;
+                        }
+                        item => item.clone(),
+                    });
+                }
+                for item in &resolved {
+                    self.apply_vertex_mutation_action(row, item, state).await?;
+                }
+                state.cleared.clear();
+                Ok(())
+            }
+            RowMutationAction::SetPropertyExpression { .. } => {
+                let resolved = self.resolve_set_expression(row, action, state).await?;
+                self.apply_vertex_mutation_action(row, &resolved, state)
+                    .await
+            }
+            RowMutationAction::KeepNodeId {
+                binding,
+                expression,
+            } => {
+                self.check_kept_node_id(row, binding, expression, state)
+                    .await
+            }
+            RowMutationAction::SetPropertiesFrom {
+                binding,
+                expression,
+                replace,
+            } => {
+                self.set_properties_from(row, binding, expression, *replace, state)
+                    .await
+            }
+            action => self.apply_vertex_mutation_action(row, action, state).await,
+        }
+    }
+
+    #[cfg(feature = "opencypher")]
+    /// `SET x = <expression>` / `SET x += <expression>`: the properties of the
+    /// node or relationship it gives, or the entries of the map, applied as
+    /// the literal map's items would be (an `id` only given again, a null
+    /// entry removing its property). A null value, or any other, is refused.
+    async fn set_properties_from(
+        &self,
+        row: &BindingRow,
+        binding: &str,
+        expression: &RowExpression,
+        replace: bool,
+        state: &mut VertexMutationApplyState<'_>,
+    ) -> Result<()> {
+        if row.null_values.contains(binding) || row.null_relationships.contains(binding) {
+            return Ok(());
+        }
+        let entries = match self
+            .eval_mutation_query_value(row, expression, state)
+            .await?
+        {
+            QueryValue::Node(node) => node
+                .properties
+                .into_iter()
+                .map(|(key, value)| (key, QueryValue::from_property(value)))
+                .collect(),
+            QueryValue::Relationship(relationship) => relationship
+                .properties
+                .into_iter()
+                .map(|(key, value)| (key, QueryValue::from_property(value)))
+                .collect(),
+            QueryValue::Map(entries) => entries,
+            _ => {
+                return Err(GraphError::UnsupportedQuery {
+                    dialect: "OpenCypher",
+                    feature:
+                        "SET x = and SET x += take a map, a node or a relationship (TypeError)"
+                            .to_string(),
+                })
+            }
+        };
+        state.cleared.clear();
+        let mut actions = Vec::with_capacity(entries.len() + 1);
+        if replace {
+            actions.push(RowMutationAction::ClearProperties {
+                binding: binding.to_string(),
+                keeps_id: entries.contains_key("id"),
+            });
+        }
+        for (property, value) in entries {
+            if property == "id" {
+                // Null or not storable: it would remove or change the id.
+                let Some(value) = value.to_property() else {
+                    return Err(GraphError::UnsupportedQuery {
+                        dialect: "OpenCypher",
+                        feature: "SET cannot update node id".to_string(),
+                    });
+                };
+                self.check_kept_node_id(row, binding, &RowExpression::Literal(value), state)
+                    .await?;
+                continue;
+            }
+            crate::codec::validate_component("property", &property)?;
+            actions.push(match value {
+                QueryValue::Null => RowMutationAction::RemoveProperty {
+                    binding: binding.to_string(),
+                    property,
+                },
+                value => RowMutationAction::SetProperty {
+                    binding: binding.to_string(),
+                    property,
+                    value: value.to_property().ok_or_else(|| GraphError::UnsupportedQuery {
+                        dialect: "OpenCypher",
+                        feature: "SET stores simple values and lists of one kind of simple value without nulls; nodes, maps and mixed lists cannot be stored (TypeError)"
+                            .to_string(),
+                    })?,
+                },
+            });
+        }
+        for action in &actions {
+            self.apply_vertex_mutation_action(row, action, state)
+                .await?;
+        }
+        state.cleared.clear();
+        Ok(())
+    }
+
+    #[cfg(feature = "opencypher")]
+    /// `KeepNodeId`: writes nothing when the value is the integer `id` that
+    /// is the node's identity; anything else would change or remove it.
+    async fn check_kept_node_id(
+        &self,
+        row: &BindingRow,
+        binding: &str,
+        expression: &RowExpression,
+        state: &mut VertexMutationApplyState<'_>,
+    ) -> Result<()> {
+        if row.null_values.contains(binding) || row.null_relationships.contains(binding) {
+            return Ok(());
+        }
+        let value = self
+            .eval_mutation_expression(row, expression, state)
+            .await?;
+        let given = match value {
+            Some(VertexPropertyValue::Integer(id)) => Some(id),
+            Some(VertexPropertyValue::SignedInteger(id)) => u64::try_from(id).ok(),
+            _ => None,
+        };
+        if given.is_some()
+            && !row.relationships.contains_key(binding)
+            && id_property(row.get(binding)?) == given
+        {
+            return Ok(());
+        }
+        Err(GraphError::UnsupportedQuery {
+            dialect: "OpenCypher",
+            feature: "SET cannot update node id".to_string(),
+        })
+    }
+
+    #[cfg(feature = "opencypher")]
+    /// `SET x.p = <expression>` with its value evaluated on `row`: a
+    /// `SetProperty`, or a `RemoveProperty` for `null`.
+    async fn resolve_set_expression(
+        &self,
+        row: &BindingRow,
+        action: &RowMutationAction,
+        state: &mut VertexMutationApplyState<'_>,
+    ) -> Result<RowMutationAction> {
+        let RowMutationAction::SetPropertyExpression {
+            binding,
+            property,
+            expression,
+        } = action
+        else {
+            return Ok(action.clone());
+        };
+        Ok(
+            match self
+                .eval_mutation_expression(row, expression, state)
+                .await?
+            {
+                Some(value) => RowMutationAction::SetProperty {
+                    binding: binding.clone(),
+                    property: property.clone(),
+                    value,
+                },
+                None => RowMutationAction::RemoveProperty {
+                    binding: binding.clone(),
+                    property: property.clone(),
+                },
+            },
+        )
     }
 
     #[cfg(feature = "opencypher")]
@@ -1857,7 +6382,8 @@ impl GraphShard {
             RowMutationAction::SetProperty { binding, .. }
             | RowMutationAction::SetLabels { binding, .. }
             | RowMutationAction::RemoveProperty { binding, .. }
-            | RowMutationAction::RemoveLabels { binding, .. } => binding,
+            | RowMutationAction::RemoveLabels { binding, .. }
+            | RowMutationAction::ClearProperties { binding, .. } => binding,
             _ => {
                 return Err(GraphError::UnsupportedQuery {
                     dialect: "OpenCypher",
@@ -1865,6 +6391,11 @@ impl GraphShard {
                 });
             }
         };
+        // SET and REMOVE on a null (an OPTIONAL MATCH that matched nothing)
+        // do nothing, as in Cypher.
+        if row.null_values.contains(binding) || row.null_relationships.contains(binding) {
+            return Ok(());
+        }
         if let Some(relationship) = row.relationships.get(binding) {
             match action {
                 RowMutationAction::SetProperty {
@@ -1873,7 +6404,7 @@ impl GraphShard {
                     if state.pending_edge_metadata.get(relationship).is_none() {
                         state.budget.check("cypher_load_relationship_metadata")?;
                         let metadata = match row.relationship_metadata.get(relationship) {
-                            Some(metadata) => metadata.clone(),
+                            Some(metadata) => EdgeMetadata::clone(metadata),
                             None => {
                                 self.edge_metadata_at(
                                     state.cell_id,
@@ -1900,14 +6431,18 @@ impl GraphShard {
                             dialect: "OpenCypher",
                             feature: format!("metadata for relationship {binding} was not loaded"),
                         })?;
+                    if !state.cleared.remove(property) {
+                        state.properties_set += 1;
+                    }
                     metadata.properties.insert(property.clone(), value.clone());
                     return Ok(());
                 }
-                RowMutationAction::RemoveProperty { property, .. } => {
+                RowMutationAction::RemoveProperty { .. }
+                | RowMutationAction::ClearProperties { .. } => {
                     if state.pending_edge_metadata.get(relationship).is_none() {
                         state.budget.check("cypher_load_relationship_metadata")?;
                         let metadata = match row.relationship_metadata.get(relationship) {
-                            Some(metadata) => metadata.clone(),
+                            Some(metadata) => EdgeMetadata::clone(metadata),
                             None => {
                                 self.edge_metadata_at(
                                     state.cell_id,
@@ -1934,7 +6469,20 @@ impl GraphShard {
                             dialect: "OpenCypher",
                             feature: format!("metadata for relationship {binding} was not loaded"),
                         })?;
-                    metadata.properties.remove(property);
+                    match action {
+                        RowMutationAction::RemoveProperty { property, .. } => {
+                            if metadata.properties.remove(property).is_some() {
+                                state.properties_set += 1;
+                            }
+                        }
+                        _ => {
+                            let cleared: BTreeSet<String> =
+                                metadata.properties.keys().cloned().collect();
+                            state.properties_set += cleared.len() as u64;
+                            state.cleared = cleared;
+                            metadata.properties.clear();
+                        }
+                    }
                     return Ok(());
                 }
                 RowMutationAction::SetLabels { .. } | RowMutationAction::RemoveLabels { .. } => {
@@ -1948,10 +6496,29 @@ impl GraphShard {
             }
         }
         let vertex_id = row.get(binding)?;
+        // A vertex below the automatic range is the node's integer `id`,
+        // which no stored property holds: `SET n = {…}` would have to remove
+        // it, which `SET n.id` refuses too, unless the map gives it again.
+        if matches!(
+            action,
+            RowMutationAction::ClearProperties {
+                keeps_id: false,
+                ..
+            }
+        ) && vertex_id < crate::query::opencypher::AUTO_VERTEX_ID_BASE
+        {
+            return Err(GraphError::UnsupportedQuery {
+                dialect: "OpenCypher",
+                feature: format!(
+                    "SET {binding} = {{…}} would remove the integer id that names node \
+                     {vertex_id}; SET cannot update node id (use SET {binding} += {{…}})"
+                ),
+            });
+        }
         if state.pending_metadata.get(&vertex_id).is_none() {
             state.budget.check("cypher_load_mutation_metadata")?;
             let metadata = match row.metadata.get(binding) {
-                Some(metadata) => metadata.clone(),
+                Some(metadata) => metadata.as_ref().clone(),
                 None => {
                     self.vertex_metadata_at(
                         state.cell_id,
@@ -1975,18 +6542,34 @@ impl GraphShard {
             RowMutationAction::SetProperty {
                 property, value, ..
             } => {
+                if !state.cleared.remove(property) {
+                    state.properties_set += 1;
+                }
                 metadata.properties.insert(property.clone(), value.clone());
             }
             RowMutationAction::SetLabels { labels, .. } => {
                 metadata.labels.extend(labels.iter().cloned());
             }
             RowMutationAction::RemoveProperty { property, .. } => {
-                metadata.properties.remove(property);
+                if metadata.properties.remove(property).is_some() {
+                    state.properties_set += 1;
+                }
             }
             RowMutationAction::RemoveLabels { labels, .. } => {
                 for label in labels {
                     metadata.labels.remove(label);
                 }
+            }
+            RowMutationAction::ClearProperties { .. } => {
+                let cleared: BTreeSet<String> = metadata
+                    .properties
+                    .keys()
+                    .filter(|key| key.as_str() != "id")
+                    .cloned()
+                    .collect();
+                state.properties_set += cleared.len() as u64;
+                state.cleared = cleared;
+                metadata.properties.clear();
             }
             _ => {}
         }
@@ -3034,6 +7617,7 @@ impl GraphShard {
         groups: &[RowMatchGroup],
         read_epoch: StorageSequence,
         budget: &QueryBudget,
+        mut rows: Vec<BindingRow>,
     ) -> Result<Vec<BindingRow>> {
         if groups.is_empty() {
             return Err(GraphError::UnsupportedQuery {
@@ -3045,7 +7629,6 @@ impl GraphShard {
         let groups = self
             .optimize_row_match_groups_with_stats(cell_id, groups, read_epoch)
             .await?;
-        let mut rows = vec![BindingRow::default()];
         for group in &groups {
             budget.check("cypher_match_group")?;
             if group.patterns.is_empty() {
@@ -3056,11 +7639,120 @@ impl GraphShard {
             }
 
             let mut group_rows = Vec::new();
-            for row in rows {
-                let initial_rows = if let Some(seed_rows) = self
+            // Rows that need no predicate seeding and share their bound names
+            // match together: one pipeline over all of them, which lets each
+            // pattern batch its storage reads across rows instead of
+            // repeating them per row. OPTIONAL tags each row with its index,
+            // which joins carry along, so a row that matched nothing gets its
+            // nulls in its own place (a left outer join over the batch).
+            if rows.len() > 1 && !group.binds_paths() {
+                let bound = common_binding_row_bound_names(&rows);
+                if !group_seeds_per_row(group, &bound)
+                    && rows.iter().all(|row| {
+                        common_binding_row_bound_names(std::slice::from_ref(row)) == bound
+                    })
+                {
+                    for (index, row) in rows.iter_mut().enumerate() {
+                        row.match_relationships.clear();
+                        if group.optional {
+                            row.scalars.insert(
+                                OPTIONAL_ROW_TAG.to_string(),
+                                QueryValue::Count(index as u64),
+                            );
+                        }
+                    }
+                    let originals = if group.optional {
+                        rows.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    let plan = self
+                        .optimize_row_patterns_with_stats(
+                            cell_id,
+                            &group.patterns,
+                            read_epoch,
+                            &bound,
+                        )
+                        .await?;
+                    let mut by_row = vec![Vec::new(); originals.len()];
+                    let mut matched_rows = self
+                        .match_planned_patterns_from_rows(cell_id, &plan, read_epoch, budget, rows)
+                        .await?;
+                    let filter_reads = crate::core::state::profile_reads();
+                    let mut filter_kept = 0_u64;
+                    if let Some(predicate) = &group.predicate {
+                        self.resolve_pattern_predicates(
+                            cell_id,
+                            read_epoch,
+                            budget,
+                            predicate,
+                            &mut matched_rows,
+                        )
+                        .await?;
+                    }
+                    for mut matched in matched_rows {
+                        if let Some(predicate) = &group.predicate {
+                            budget.check("cypher_group_where")?;
+                            if !row_predicate_matches(&matched, predicate)? {
+                                continue;
+                            }
+                            filter_kept += 1;
+                        }
+                        match matched.scalars.remove(OPTIONAL_ROW_TAG) {
+                            Some(QueryValue::Count(index)) => by_row[index as usize].push(matched),
+                            _ => self.push_binding_row(
+                                &mut group_rows,
+                                matched,
+                                "cypher_match_group_rows",
+                            )?,
+                        }
+                    }
+                    if let (Some(reads), Some(predicate)) = (filter_reads, &group.predicate) {
+                        record_profile_filter(predicate, filter_kept, reads);
+                    }
+                    for (mut original, matches) in originals.into_iter().zip(by_row) {
+                        if matches.is_empty() {
+                            original.scalars.remove(OPTIONAL_ROW_TAG);
+                            original.mark_optional_group_nulls(group);
+                            self.push_binding_row(
+                                &mut group_rows,
+                                original,
+                                "cypher_optional_match_rows",
+                            )?;
+                        }
+                        for matched in matches {
+                            self.push_binding_row(
+                                &mut group_rows,
+                                matched,
+                                "cypher_match_group_rows",
+                            )?;
+                        }
+                    }
+                    rows = group_rows;
+                    self.ensure_query_intermediate_rows(
+                        "cypher_match_group_pipeline_rows",
+                        rows.len(),
+                    )?;
+                    if rows.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            // Planning reads statistics; rows entering a group nearly always
+            // share their bound names, so plan once per name set, not per row.
+            let mut plans: BTreeMap<(BTreeSet<String>, Option<usize>), Vec<RowPattern>> =
+                BTreeMap::new();
+            for mut row in rows {
+                // Uniqueness is per MATCH clause, so earlier clauses' relationships do not count.
+                row.match_relationships.clear();
+                // The pattern a relationship seed already matched, if one did.
+                let mut seeded = None;
+                let initial_rows = if let Some((seed_rows, pattern)) = self
                     .relationship_predicate_seed_rows(cell_id, group, read_epoch, budget, &row)
                     .await?
                 {
+                    seeded = Some(pattern);
                     seed_rows
                 } else if let Some(seed_rows) = self
                     .prefix_predicate_seed_rows(cell_id, group, read_epoch, budget, &row)
@@ -3070,16 +7762,58 @@ impl GraphShard {
                 } else {
                     vec![row.clone()]
                 };
+                let key = (common_binding_row_bound_names(&initial_rows), seeded);
+                if !plans.contains_key(&key) {
+                    let patterns: Vec<RowPattern> = group
+                        .patterns
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| Some(*index) != seeded)
+                        .map(|(_, pattern)| pattern.clone())
+                        .collect();
+                    let plan = self
+                        .optimize_row_patterns_with_stats(cell_id, &patterns, read_epoch, &key.0)
+                        .await?;
+                    plans.insert(key.clone(), plan);
+                }
                 let mut matches = self
-                    .match_row_patterns_from_rows(
+                    .match_planned_patterns_from_rows(
                         cell_id,
-                        &group.patterns,
+                        &plans[&key],
                         read_epoch,
                         budget,
                         initial_rows,
                     )
                     .await?;
+                if !group.shortest_paths.is_empty() {
+                    self.bind_shortest_paths(
+                        cell_id,
+                        read_epoch,
+                        budget,
+                        &group.shortest_paths,
+                        &mut matches,
+                    )
+                    .await?;
+                }
+                for path in &group.named_paths {
+                    for matched in &mut matches {
+                        budget.check("cypher_named_path")?;
+                        let value = self
+                            .named_path_value(cell_id, read_epoch, budget, path, matched)
+                            .await?;
+                        matched.scalars.insert(path.binding.clone(), value);
+                    }
+                }
+                let filter_reads = crate::core::state::profile_reads();
                 if let Some(predicate) = &group.predicate {
+                    self.resolve_pattern_predicates(
+                        cell_id,
+                        read_epoch,
+                        budget,
+                        predicate,
+                        &mut matches,
+                    )
+                    .await?;
                     let mut filtered = Vec::with_capacity(matches.len());
                     for matched in matches {
                         budget.check("cypher_group_where")?;
@@ -3088,11 +7822,24 @@ impl GraphShard {
                         }
                     }
                     matches = filtered;
+                    if let Some(reads) = filter_reads {
+                        record_profile_filter(predicate, matches.len() as u64, reads);
+                    }
                 }
 
                 if matches.is_empty() && group.optional {
                     let mut optional_row = row;
                     optional_row.mark_optional_group_nulls(group);
+                    for binding in group
+                        .shortest_paths
+                        .iter()
+                        .filter_map(|path| path.binding.as_ref())
+                        .chain(group.named_paths.iter().map(|path| &path.binding))
+                    {
+                        optional_row
+                            .scalars
+                            .insert(binding.clone(), QueryValue::Null);
+                    }
                     self.push_binding_row(
                         &mut group_rows,
                         optional_row,
@@ -3112,6 +7859,930 @@ impl GraphShard {
             }
         }
         Ok(rows)
+    }
+
+    /// The value of `p = (a)-[r]->(b)` in `row`: its nodes and the exact
+    /// relationships the row matched, in path order. Unlike a shortest path's
+    /// steps, which name only an edge, a parallel relationship here is the one
+    /// the row bound, not the edge's first record.
+    #[cfg(feature = "opencypher")]
+    async fn named_path_value(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        path: &RowNamedPath,
+        row: &BindingRow,
+    ) -> Result<QueryValue> {
+        // A variable-length segment binds a list of relationships; its
+        // inner nodes are the ends they share, walked from the left node.
+        let mut nodes = Vec::with_capacity(path.nodes.len());
+        let mut relationships = Vec::with_capacity(path.relationships.len());
+        let Some(&first) = path.nodes.first().and_then(|name| row.values.get(name)) else {
+            return Ok(QueryValue::Null);
+        };
+        nodes.push(
+            self.path_node(
+                cell_id,
+                read_epoch,
+                budget,
+                first,
+                path.nodes.first().and_then(|name| row.metadata.get(name)),
+            )
+            .await?,
+        );
+        for (index, name) in path.relationships.iter().enumerate() {
+            let segment = match (row.relationships.get(name), row.scalars.get(name)) {
+                (Some(relationship), _) => {
+                    vec![
+                        self.path_relationship(cell_id, read_epoch, budget, relationship, row)
+                            .await?,
+                    ]
+                }
+                (None, Some(QueryValue::List(list))) => list
+                    .iter()
+                    .map(|value| match value {
+                        QueryValue::Relationship(relationship) => Ok((**relationship).clone()),
+                        _ => Err(GraphError::UnsupportedQuery {
+                            dialect: "OpenCypher",
+                            feature: format!("path segment {name} is not a relationship list"),
+                        }),
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                _ => return Ok(QueryValue::Null),
+            };
+            let end_name = path.nodes.get(index + 1);
+            let Some(&end) = end_name.and_then(|name| row.values.get(name)) else {
+                return Ok(QueryValue::Null);
+            };
+            let mut current = nodes.last().map_or(first, |node| node.id);
+            let last = segment.len().saturating_sub(1);
+            for (step, relationship) in segment.into_iter().enumerate() {
+                let next = if relationship.src == current {
+                    relationship.dst
+                } else {
+                    relationship.src
+                };
+                relationships.push(relationship);
+                let known = (step == last && next == end)
+                    .then(|| end_name.and_then(|name| row.metadata.get(name)))
+                    .flatten();
+                nodes.push(
+                    self.path_node(cell_id, read_epoch, budget, next, known)
+                        .await?,
+                );
+                current = next;
+            }
+        }
+        Ok(QueryValue::Path(Box::new(QueryPath {
+            nodes,
+            relationships,
+        })))
+    }
+
+    #[cfg(feature = "opencypher")]
+    async fn path_node(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        vertex: VertexId,
+        known: Option<&Arc<VertexMetadata>>,
+    ) -> Result<QueryPathNode> {
+        let metadata = match known {
+            Some(metadata) => VertexMetadata::clone(metadata),
+            None => {
+                self.vertex_metadata_at(cell_id, vertex, read_epoch, budget)
+                    .await?
+            }
+        };
+        let mut properties = metadata.properties;
+        if let Some(id) = id_property(vertex) {
+            properties.insert("id".to_string(), VertexPropertyValue::Integer(id));
+        }
+        Ok(QueryPathNode {
+            id: vertex,
+            labels: metadata.labels.into_iter().collect(),
+            properties,
+        })
+    }
+
+    #[cfg(feature = "opencypher")]
+    async fn path_relationship(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        relationship: &BoundRelationship,
+        row: &BindingRow,
+    ) -> Result<QueryPathRelationship> {
+        let properties = match row.relationship_metadata.get(relationship) {
+            Some(metadata) => metadata.properties.clone(),
+            None => match relationship.relationship_id {
+                Some(_) => {
+                    self.relationship_metadata_at(cell_id, relationship, read_epoch, budget)
+                        .await?
+                        .properties
+                }
+                None => {
+                    self.edge_metadata_at(
+                        cell_id,
+                        &relationship.edge_type,
+                        relationship.src,
+                        relationship.dst,
+                        read_epoch,
+                        budget,
+                    )
+                    .await?
+                    .properties
+                }
+            },
+        };
+        Ok(QueryPathRelationship {
+            id: relationship.relationship_id,
+            edge_type: relationship.edge_type.to_string(),
+            src: relationship.src,
+            dst: relationship.dst,
+            properties,
+        })
+    }
+
+    /// Binds each `shortestPath(...)` of a clause for every row: a shortest
+    /// path between the vertices the row binds to its ends, by breadth-first
+    /// search from both ends at once, always growing the smaller frontier
+    /// (Neo4j's bidirectional BFS). A row with no path within the hop limit is
+    /// dropped, which an OPTIONAL clause turns into a null path.
+    #[cfg(feature = "opencypher")]
+    async fn bind_shortest_paths(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        paths: &[RowShortestPath],
+        rows: &mut Vec<BindingRow>,
+    ) -> Result<()> {
+        for path in paths {
+            let edge = &path.edge.edge;
+            let (Some(src), Some(dst)) = (&edge.src.binding, &edge.dst.binding) else {
+                return Err(GraphError::UnsupportedQuery {
+                    dialect: "OpenCypher",
+                    feature: "shortestPath endpoints must be bound".to_string(),
+                });
+            };
+            let edge_types = match &path.edge.edge_types {
+                Some(types) => types.clone(),
+                None => self.edge_types_in_cell(cell_id).await?,
+            };
+            let (min_hops, max_hops) = edge.hop_range.unwrap_or((1, 1));
+            let max_hops = max_hops.min(self.limits.max_traversal_hops);
+            let mut found = Vec::with_capacity(rows.len());
+            for mut row in std::mem::take(rows) {
+                budget.check("cypher_shortest_path")?;
+                let (from, to) = (row.get(src)?, row.get(dst)?);
+                if path.all {
+                    let paths = self
+                        .all_shortest_paths_between(
+                            cell_id,
+                            read_epoch,
+                            budget,
+                            &edge_types,
+                            path.edge.undirected,
+                            (from, to),
+                            (min_hops, max_hops),
+                            path.binding.is_some(),
+                        )
+                        .await?;
+                    for value in paths {
+                        let mut row = row.clone();
+                        if let (Some(binding), Some(mut value)) = (&path.binding, value) {
+                            if path.reversed {
+                                value.nodes.reverse();
+                                value.relationships.reverse();
+                            }
+                            row.scalars
+                                .insert(binding.clone(), QueryValue::Path(Box::new(value)));
+                        }
+                        self.push_binding_row(&mut found, row, "cypher_all_shortest_paths")?;
+                    }
+                    continue;
+                }
+                let Some((nodes, steps)) = self
+                    .shortest_path_between(
+                        cell_id,
+                        read_epoch,
+                        budget,
+                        &edge_types,
+                        path.edge.undirected,
+                        (from, to),
+                        (min_hops, max_hops),
+                    )
+                    .await?
+                else {
+                    continue;
+                };
+                if let Some(binding) = &path.binding {
+                    let (nodes, steps) = if path.reversed {
+                        (
+                            nodes.into_iter().rev().collect(),
+                            steps.into_iter().rev().collect(),
+                        )
+                    } else {
+                        (nodes, steps)
+                    };
+                    let value = self
+                        .hydrate_shortest_path(cell_id, read_epoch, budget, &nodes, &steps)
+                        .await?;
+                    row.scalars
+                        .insert(binding.clone(), QueryValue::Path(Box::new(value)));
+                }
+                found.push(row);
+            }
+            *rows = found;
+        }
+        Ok(())
+    }
+
+    /// Every shortest path `from` → `to` (either direction when
+    /// `undirected`) within `max_hops`, as Neo4j's `allShortestPaths`: a level
+    /// search records each link reaching a vertex at its shortest distance,
+    /// the paths are read back through those links, and each step expands to
+    /// its parallel relationships (each a distinct path). One entry per path:
+    /// its value when `hydrate`, else `None` (only the count matters).
+    #[cfg(feature = "opencypher")]
+    #[allow(clippy::too_many_arguments)]
+    async fn all_shortest_paths_between(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        edge_types: &[String],
+        undirected: bool,
+        (from, to): (VertexId, VertexId),
+        (min_hops, max_hops): (u8, u8),
+        hydrate: bool,
+    ) -> Result<Vec<Option<QueryPath>>> {
+        if from == to {
+            if min_hops > 0 {
+                return Ok(Vec::new());
+            }
+            return Ok(vec![if hydrate {
+                Some(
+                    self.hydrate_shortest_path(cell_id, read_epoch, budget, &[from], &[])
+                        .await?,
+                )
+            } else {
+                None
+            }]);
+        }
+        if undirected && !self.writes_reverse_index() {
+            return Err(GraphError::UnsupportedQuery {
+                dialect: "OpenCypher",
+                feature: "an undirected allShortestPaths needs the reverse index".to_string(),
+            });
+        }
+        let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
+        let snapshot = &snapshot.storage_snapshot;
+        // vertex -> its distance; vertex -> the links reaching it at that distance
+        let mut distance = std::collections::HashMap::from([(from, 0_u8)]);
+        let mut parents: std::collections::HashMap<
+            VertexId,
+            BTreeSet<(VertexId, BoundRelationship)>,
+        > = std::collections::HashMap::new();
+        let mut frontier = vec![from];
+        let mut scanned = 0_u64;
+        let mut reached = false;
+        for depth in 1..=max_hops {
+            if frontier.is_empty() {
+                break;
+            }
+            frontier.sort_unstable();
+            let mut next = BTreeSet::new();
+            for edge_type in edge_types {
+                budget.check("cypher_all_shortest_paths_level")?;
+                for outgoing in [true, false] {
+                    if !undirected && !outgoing {
+                        continue;
+                    }
+                    let lists = if outgoing {
+                        self.out_neighbors_for_sources(
+                            snapshot, cell_id, edge_type, &frontier, read_epoch,
+                        )
+                        .await?
+                    } else {
+                        self.in_neighbors_for_targets(snapshot, cell_id, edge_type, &frontier)
+                            .await?
+                    };
+                    for (&vertex, neighbours) in frontier.iter().zip(lists) {
+                        scanned = scanned.saturating_add(neighbours.len() as u64);
+                        self.ensure_query_scan_edges("cypher_all_shortest_paths_edges", scanned)?;
+                        for neighbour in neighbours {
+                            match distance.get(&neighbour) {
+                                Some(&seen) if seen < depth => continue,
+                                Some(_) => {}
+                                None => {
+                                    distance.insert(neighbour, depth);
+                                    next.insert(neighbour);
+                                }
+                            }
+                            let (src, dst) = if outgoing {
+                                (vertex, neighbour)
+                            } else {
+                                (neighbour, vertex)
+                            };
+                            parents.entry(neighbour).or_default().insert((
+                                vertex,
+                                BoundRelationship {
+                                    edge_type: edge_type.clone().into(),
+                                    src,
+                                    dst,
+                                    relationship_id: None,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            self.ensure_query_intermediate_rows(
+                "cypher_all_shortest_paths_vertices",
+                distance.len(),
+            )?;
+            if next.contains(&to) {
+                reached = true;
+                break;
+            }
+            frontier = next.into_iter().collect();
+        }
+        if !reached {
+            return Ok(Vec::new());
+        }
+        // The structural paths, read back from `to` through the links.
+        let mut structural: Vec<(Vec<VertexId>, Vec<BoundRelationship>)> = Vec::new();
+        let mut stack = vec![(to, Vec::<VertexId>::new(), Vec::<BoundRelationship>::new())];
+        while let Some((vertex, mut nodes, steps)) = stack.pop() {
+            budget.check("cypher_all_shortest_paths_enumerate")?;
+            nodes.push(vertex);
+            if vertex == from {
+                let mut nodes = nodes;
+                nodes.reverse();
+                let mut steps = steps;
+                steps.reverse();
+                structural.push((nodes, steps));
+                self.ensure_query_intermediate_rows("cypher_all_shortest_paths", structural.len())?;
+                continue;
+            }
+            for (parent, step) in parents.get(&vertex).into_iter().flatten() {
+                let mut steps = steps.clone();
+                steps.push(step.clone());
+                stack.push((*parent, nodes.clone(), steps));
+            }
+        }
+        // Each step's relationships: parallel ones are distinct paths.
+        let mut paths = Vec::new();
+        for (nodes, steps) in structural {
+            let mut choices: Vec<Vec<QueryPathRelationship>> = Vec::with_capacity(steps.len());
+            for step in &steps {
+                let records = self
+                    .relationships_for_edge_at(
+                        cell_id,
+                        &step.edge_type,
+                        step.src,
+                        step.dst,
+                        read_epoch,
+                        budget,
+                    )
+                    .await?;
+                let options: Vec<QueryPathRelationship> = if records.is_empty() {
+                    let properties = if hydrate {
+                        self.edge_metadata_at(
+                            cell_id,
+                            &step.edge_type,
+                            step.src,
+                            step.dst,
+                            read_epoch,
+                            budget,
+                        )
+                        .await?
+                        .properties
+                    } else {
+                        BTreeMap::new()
+                    };
+                    vec![QueryPathRelationship {
+                        id: None,
+                        edge_type: step.edge_type.to_string(),
+                        src: step.src,
+                        dst: step.dst,
+                        properties,
+                    }]
+                } else {
+                    records
+                        .into_iter()
+                        .map(|(relationship, metadata)| QueryPathRelationship {
+                            id: relationship.relationship_id,
+                            edge_type: step.edge_type.to_string(),
+                            src: step.src,
+                            dst: step.dst,
+                            properties: metadata.properties,
+                        })
+                        .collect()
+                };
+                choices.push(options);
+            }
+            let combinations = choices
+                .iter()
+                .try_fold(1_usize, |total, options| total.checked_mul(options.len()))
+                .unwrap_or(usize::MAX);
+            self.ensure_query_intermediate_rows(
+                "cypher_all_shortest_paths",
+                paths.len().saturating_add(combinations),
+            )?;
+            if !hydrate {
+                paths.extend(std::iter::repeat_n(None, combinations));
+                continue;
+            }
+            let template = self
+                .hydrate_shortest_path(cell_id, read_epoch, budget, &nodes, &[])
+                .await?;
+            // Every combination of one relationship per step.
+            let mut index = vec![0_usize; choices.len()];
+            loop {
+                budget.check("cypher_all_shortest_paths_expand")?;
+                paths.push(Some(QueryPath {
+                    nodes: template.nodes.clone(),
+                    relationships: index
+                        .iter()
+                        .zip(&choices)
+                        .map(|(&at, options)| options[at].clone())
+                        .collect(),
+                }));
+                let mut position = choices.len();
+                loop {
+                    if position == 0 {
+                        break;
+                    }
+                    position -= 1;
+                    index[position] += 1;
+                    if index[position] < choices[position].len() {
+                        break;
+                    }
+                    index[position] = 0;
+                }
+                if index.iter().all(|&at| at == 0) {
+                    break;
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    /// The vertices and stored edges of one shortest path `from` → `to`
+    /// (either direction when `undirected`), or `None` within `max_hops`.
+    #[cfg(feature = "opencypher")]
+    #[allow(clippy::too_many_arguments)]
+    async fn shortest_path_between(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        edge_types: &[String],
+        undirected: bool,
+        (from, to): (VertexId, VertexId),
+        (min_hops, max_hops): (u8, u8),
+    ) -> Result<Option<(Vec<VertexId>, Vec<BoundRelationship>)>> {
+        if from == to {
+            // A zero-length path, when allowed; Neo4j refuses a shortest
+            // path from a node to itself otherwise.
+            return Ok((min_hops == 0).then(|| (vec![from], Vec::new())));
+        }
+        let backward_possible = self.writes_reverse_index();
+        if !backward_possible && undirected {
+            return Err(GraphError::UnsupportedQuery {
+                dialect: "OpenCypher",
+                feature: "an undirected shortestPath needs the reverse index".to_string(),
+            });
+        }
+        let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
+        let snapshot = &snapshot.storage_snapshot;
+        // vertex -> (the vertex it was reached from, the edge between them)
+        let mut forward: std::collections::HashMap<
+            VertexId,
+            Option<(VertexId, BoundRelationship)>,
+        > = std::collections::HashMap::from([(from, None)]);
+        let mut backward: std::collections::HashMap<
+            VertexId,
+            Option<(VertexId, BoundRelationship)>,
+        > = std::collections::HashMap::from([(to, None)]);
+        let mut forward_frontier = vec![from];
+        let mut backward_frontier = vec![to];
+        let mut scanned = 0_u64;
+        for _ in 0..max_hops {
+            if forward_frontier.is_empty() || backward_frontier.is_empty() {
+                return Ok(None);
+            }
+            // Grow the smaller side; without the reverse index only forward.
+            let grow_forward =
+                !backward_possible || forward_frontier.len() <= backward_frontier.len();
+            let (frontier, seen, other) = if grow_forward {
+                (&mut forward_frontier, &mut forward, &backward)
+            } else {
+                (&mut backward_frontier, &mut backward, &forward)
+            };
+            frontier.sort_unstable();
+            let mut next = Vec::new();
+            let mut meeting = None;
+            for edge_type in edge_types {
+                budget.check("cypher_shortest_path_level")?;
+                // Stored direction of each step: forward follows src -> dst,
+                // backward follows dst -> src; undirected takes both.
+                for outgoing in [true, false] {
+                    if !undirected && outgoing != grow_forward {
+                        continue;
+                    }
+                    let lists = if outgoing {
+                        self.out_neighbors_for_sources(
+                            snapshot, cell_id, edge_type, frontier, read_epoch,
+                        )
+                        .await?
+                    } else {
+                        self.in_neighbors_for_targets(snapshot, cell_id, edge_type, frontier)
+                            .await?
+                    };
+                    for (&vertex, neighbours) in frontier.iter().zip(lists) {
+                        scanned = scanned.saturating_add(neighbours.len() as u64);
+                        self.ensure_query_scan_edges("cypher_shortest_path_edges", scanned)?;
+                        for neighbour in neighbours {
+                            if seen.contains_key(&neighbour) {
+                                continue;
+                            }
+                            let (src, dst) = if outgoing {
+                                (vertex, neighbour)
+                            } else {
+                                (neighbour, vertex)
+                            };
+                            let step = BoundRelationship {
+                                edge_type: edge_type.clone().into(),
+                                src,
+                                dst,
+                                relationship_id: None,
+                            };
+                            seen.insert(neighbour, Some((vertex, step)));
+                            if meeting.is_none() && other.contains_key(&neighbour) {
+                                meeting = Some(neighbour);
+                            }
+                            next.push(neighbour);
+                        }
+                    }
+                }
+            }
+            self.ensure_query_intermediate_rows(
+                "cypher_shortest_path_vertices",
+                forward.len() + backward.len(),
+            )?;
+            if let Some(meeting) = meeting {
+                return Ok(Some(join_shortest_path(&forward, &backward, meeting)));
+            }
+            let frontier = if grow_forward {
+                &mut forward_frontier
+            } else {
+                &mut backward_frontier
+            };
+            *frontier = next;
+        }
+        Ok(None)
+    }
+
+    /// A shortest path's vertices and edges as a path value: each vertex's
+    /// labels and properties, each step's lowest-id live relationship (or
+    /// its structural edge) and properties.
+    #[cfg(feature = "opencypher")]
+    async fn hydrate_shortest_path(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        nodes: &[VertexId],
+        steps: &[BoundRelationship],
+    ) -> Result<QueryPath> {
+        let mut path_nodes = Vec::with_capacity(nodes.len());
+        for &vertex in nodes {
+            let metadata = self
+                .vertex_metadata_at(cell_id, vertex, read_epoch, budget)
+                .await?;
+            // `id` is the vertex's identity, kept apart from its metadata;
+            // a node value carries it as a property, as `RETURN n` does.
+            let mut properties = metadata.properties;
+            if let Some(id) = id_property(vertex) {
+                properties.insert("id".to_string(), VertexPropertyValue::Integer(id));
+            }
+            path_nodes.push(QueryPathNode {
+                id: vertex,
+                labels: metadata.labels.into_iter().collect(),
+                properties,
+            });
+        }
+        let mut relationships = Vec::with_capacity(steps.len());
+        for step in steps {
+            let mut records = self
+                .relationships_for_edge_at(
+                    cell_id,
+                    &step.edge_type,
+                    step.src,
+                    step.dst,
+                    read_epoch,
+                    budget,
+                )
+                .await?;
+            records.sort_by_key(|(relationship, _)| relationship.relationship_id);
+            let (id, properties) = match records.into_iter().next() {
+                Some((relationship, metadata)) => {
+                    (relationship.relationship_id, metadata.properties)
+                }
+                None => (
+                    None,
+                    self.edge_metadata_at(
+                        cell_id,
+                        &step.edge_type,
+                        step.src,
+                        step.dst,
+                        read_epoch,
+                        budget,
+                    )
+                    .await?
+                    .properties,
+                ),
+            };
+            relationships.push(QueryPathRelationship {
+                id,
+                edge_type: step.edge_type.clone().to_string(),
+                src: step.src,
+                dst: step.dst,
+                properties,
+            });
+        }
+        Ok(QueryPath {
+            nodes: path_nodes,
+            relationships,
+        })
+    }
+
+    /// Answers each pattern predicate in `predicate` for every row — false
+    /// when the row binds a variable the pattern references to null — stored
+    /// in the row's scalar for that pattern. Rows binding the
+    /// pattern's variables alike share one check, and the checks of a batch
+    /// run as one pipeline: Neo4j's SemiApply, batched.
+    #[cfg(feature = "opencypher")]
+    async fn resolve_comprehensions(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        projections: &[RowProjection],
+        order_by: &[RowSort],
+        rows: &mut [BindingRow],
+    ) -> Result<()> {
+        for comprehension in pattern_comprehensions(projections, order_by) {
+            let RowExpression::ListComprehension {
+                key,
+                variable,
+                list,
+                predicate,
+                map,
+            } = comprehension
+            else {
+                continue;
+            };
+            let mut map_checks = Vec::new();
+            if let Some(map) = map {
+                expression_pattern_predicates(map, &mut map_checks);
+            }
+            // One row per (row, element), so one batched check answers
+            // every element's pattern at once.
+            let mut scopes = Vec::new();
+            let mut owners = Vec::new();
+            // Per row: the kept elements, or None for a null list.
+            let mut kept: Vec<Option<Vec<QueryValue>>> = vec![None; rows.len()];
+            for (index, row) in rows.iter().enumerate() {
+                budget.check("cypher_comprehension")?;
+                match eval_query_value(row, list)? {
+                    QueryValue::List(elements) => {
+                        for element in elements {
+                            let mut scope = row.clone();
+                            scope.bind_value(variable.clone(), element.clone());
+                            scopes.push(scope);
+                            owners.push((index, element));
+                        }
+                        kept[index] = Some(Vec::new());
+                    }
+                    QueryValue::Null => {}
+                    _ => {
+                        return Err(GraphError::UnsupportedQuery {
+                            dialect: "OpenCypher",
+                            feature: "a list comprehension needs a list".to_string(),
+                        })
+                    }
+                }
+                self.ensure_query_intermediate_rows("cypher_comprehension_rows", scopes.len())?;
+            }
+            if let Some(predicate) = predicate {
+                self.resolve_pattern_predicates(
+                    cell_id,
+                    read_epoch,
+                    budget,
+                    predicate,
+                    &mut scopes,
+                )
+                .await?;
+            }
+            for check in map_checks {
+                self.resolve_pattern_predicates(cell_id, read_epoch, budget, check, &mut scopes)
+                    .await?;
+            }
+            for (scope, (index, element)) in scopes.iter().zip(owners) {
+                if let Some(predicate) = predicate {
+                    if row_predicate_truth(scope, predicate)? != Some(true) {
+                        continue;
+                    }
+                }
+                let value = match map {
+                    Some(map) => eval_query_value(scope, map)?,
+                    None => element,
+                };
+                if let Some(kept) = &mut kept[index] {
+                    kept.push(value);
+                }
+            }
+            for (row, kept) in rows.iter_mut().zip(kept) {
+                row.scalars
+                    .insert(key.clone(), kept.map_or(QueryValue::Null, QueryValue::List));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "opencypher")]
+    async fn resolve_pattern_predicates(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        predicate: &RowPredicate,
+        rows: &mut [BindingRow],
+    ) -> Result<()> {
+        let mut found = Vec::new();
+        pattern_predicates(predicate, &mut found);
+        for check in found {
+            let RowPredicate::Pattern {
+                key,
+                patterns,
+                predicate: condition,
+                subquery,
+            } = check
+            else {
+                continue;
+            };
+            if let Some(subquery) = subquery {
+                // Predicates are not walked by `resolve_untyped_relationships`.
+                let mut subquery = RowSubquery::clone(subquery);
+                let mut groups = Vec::new();
+                for arm in &mut subquery.arms {
+                    stage_match_groups(arm, &mut groups);
+                }
+                self.resolve_untyped_relationship_patterns(
+                    cell_id,
+                    groups
+                        .into_iter()
+                        .flat_map(|group| group.patterns.iter_mut()),
+                )
+                .await?;
+                let subquery = &subquery;
+                if let Some(answers) = self
+                    .degree_count_answers(cell_id, read_epoch, subquery, rows, budget)
+                    .await?
+                {
+                    for (row, answer) in rows.iter_mut().zip(answers) {
+                        row.scalars.insert(key.clone(), answer);
+                    }
+                    continue;
+                }
+                // One run per distinct import. ponytail: an EXISTS stops at
+                // the first UNION arm that answers, not at the first match.
+                let mut memo: BTreeMap<String, QueryValue> = BTreeMap::new();
+                for row in rows.iter_mut() {
+                    budget.check("cypher_exists_subquery")?;
+                    let import = subquery_import_key(row, &subquery.imports);
+                    let answer = match memo.get(&import) {
+                        Some(answer) => answer.clone(),
+                        None => {
+                            let answers = Box::pin(
+                                self.run_call_subquery(cell_id, read_epoch, subquery, row, budget),
+                            )
+                            .await?;
+                            let answer = subquery_answer(subquery, &answers)?;
+                            memo.insert(import, answer.clone());
+                            answer
+                        }
+                    };
+                    row.scalars.insert(key.clone(), answer);
+                }
+                continue;
+            }
+            // `(a)-->(b)` in a WHERE: its types too, whichever query (a read
+            // or a write's MATCH) the predicate came from.
+            let mut resolved = patterns.clone();
+            self.resolve_untyped_relationship_patterns(cell_id, resolved.iter_mut())
+                .await?;
+            let patterns = &resolved;
+            let condition = condition.as_deref();
+            let mut names: BTreeSet<String> =
+                patterns.iter().flat_map(row_pattern_bindings).collect();
+            if let Some(condition) = condition {
+                predicate_references(condition, &mut names);
+            }
+            // One check per distinct binding of the referenced names.
+            let mut checks: BTreeMap<FactorizedRowKey, usize> = BTreeMap::new();
+            let mut seeds: BTreeMap<BTreeSet<String>, Vec<BindingRow>> = BTreeMap::new();
+            let mut row_checks = Vec::with_capacity(rows.len());
+            for row in rows.iter() {
+                if names.iter().any(|name| {
+                    row.null_values.contains(name) || row.null_relationships.contains(name)
+                }) {
+                    row_checks.push(None);
+                    continue;
+                }
+                let values: Vec<(String, VertexId)> = names
+                    .iter()
+                    .filter_map(|name| row.values.get(name).map(|id| (name.clone(), *id)))
+                    .collect();
+                let relationships: Vec<(String, BoundRelationship)> = names
+                    .iter()
+                    .filter_map(|name| {
+                        row.relationships
+                            .get(name)
+                            .map(|relationship| (name.clone(), relationship.clone()))
+                    })
+                    .collect();
+                let next = checks.len();
+                let check = *checks
+                    .entry((values.clone(), relationships.clone()))
+                    .or_insert_with(|| {
+                        let mut seed = BindingRow::default();
+                        let bound: BTreeSet<String> = values
+                            .iter()
+                            .map(|(name, _)| name.clone())
+                            .chain(relationships.iter().map(|(name, _)| name.clone()))
+                            .collect();
+                        for (name, id) in values {
+                            if let Some(metadata) = row.metadata.get(&name) {
+                                seed.metadata.insert(name.clone(), Arc::clone(metadata));
+                            }
+                            seed.values.insert(name, id);
+                        }
+                        for (name, relationship) in relationships {
+                            seed.relationships.insert(name, relationship);
+                        }
+                        // Values a WITH bound that the condition reads.
+                        for name in &names {
+                            if let Some(value) = row.scalars.get(name) {
+                                seed.scalars.insert(name.clone(), value.clone());
+                            }
+                        }
+                        seed.scalars.insert(
+                            PATTERN_CHECK_TAG.to_string(),
+                            QueryValue::Count(next as u64),
+                        );
+                        seeds.entry(bound).or_default().push(seed);
+                        next
+                    });
+                row_checks.push(Some(check));
+            }
+            let mut matched = vec![false; checks.len()];
+            for (bound, seeds) in seeds {
+                budget.check("cypher_pattern_predicate")?;
+                let plan = self
+                    .optimize_row_patterns_with_stats(cell_id, patterns, read_epoch, &bound)
+                    .await?;
+                // ponytail: materialises every match where one per check would
+                // do; an early-exit semi-join would bound it by the checks.
+                for row in self
+                    .match_planned_patterns_from_rows(cell_id, &plan, read_epoch, budget, seeds)
+                    .await?
+                {
+                    if condition.is_some_and(|condition| {
+                        !row_predicate_matches(&row, condition).unwrap_or(false)
+                    }) {
+                        continue;
+                    }
+                    if let Some(QueryValue::Count(check)) = row.scalars.get(PATTERN_CHECK_TAG) {
+                        matched[*check as usize] = true;
+                    }
+                }
+            }
+            for (row, check) in rows.iter_mut().zip(row_checks) {
+                // A null binding matches nothing: false, not null (Neo4j 5).
+                let value = check.is_some_and(|check| matched[check]);
+                row.scalars.insert(key.clone(), QueryValue::Bool(value));
+            }
+        }
+        Ok(())
     }
 
     #[cfg(feature = "opencypher")]
@@ -3165,12 +8836,8 @@ impl GraphShard {
         read_epoch: StorageSequence,
         budget: &QueryBudget,
         input: &BindingRow,
-    ) -> Result<Option<Vec<BindingRow>>> {
-        let Some(constraint) = group
-            .predicate
-            .as_ref()
-            .and_then(row_predicate_relationship_property_constraint)
-        else {
+    ) -> Result<Option<(Vec<BindingRow>, usize)>> {
+        let Some(constraint) = group_relationship_constraint(group) else {
             return Ok(None);
         };
         if input.relationships.contains_key(&constraint.binding)
@@ -3178,19 +8845,34 @@ impl GraphShard {
         {
             return Ok(None);
         }
-        let Some(edge) = group.patterns.iter().find_map(|pattern| match pattern {
-            RowPattern::Edge(edge)
-                if edge.binding.as_deref() == Some(constraint.binding.as_str())
-                    && edge.hop_range.is_none()
-                    && edge.properties.is_empty() =>
-            {
-                Some(edge)
-            }
-            RowPattern::Node(_) | RowPattern::Edge(_) => None,
-        }) else {
+        let Some((seeded, edge)) =
+            group
+                .patterns
+                .iter()
+                .enumerate()
+                .find_map(|(index, pattern)| match pattern {
+                    RowPattern::Edge(edge)
+                        if edge.binding.as_deref() == Some(constraint.binding.as_str())
+                            && edge.hop_range.is_none() =>
+                    {
+                        Some((index, edge))
+                    }
+                    RowPattern::Node(_) | RowPattern::Edge(_) | RowPattern::EdgeAlternatives(_) => {
+                        None
+                    }
+                })
+        else {
             return Ok(None);
         };
+        // An end the row binds already: expanding from it reads its few
+        // relationships, where the index seed read every relationship with the
+        // value and joined them to this one row, once per row (a labelled end
+        // streamed 50k rows into 2,000-pair seeds: past a 20 s timeout).
+        if edge_endpoint_bound(edge, input) {
+            return Ok(None);
+        }
 
+        let seed_reads = crate::core::state::profile_reads();
         let mut pairs = BTreeSet::new();
         for value in &constraint.values {
             for pair in self
@@ -3212,6 +8894,32 @@ impl GraphShard {
             }
         }
 
+        // An end whose WHERE seeks an index (`v.g < 10`, `v.p IN [...]`):
+        // pairs whose end cannot satisfy it go before any of their records is
+        // read (a 2,000-pair seed kept 200). The candidates are a superset of
+        // what the WHERE accepts, which still checks every row; a seek finding
+        // more vertices than a few per pair is abandoned, so the narrowing
+        // never reads more than the rows it saves would have.
+        for (end, source) in [(&edge.src, true), (&edge.dst, false)] {
+            for seek in &end.seeks {
+                if pairs.is_empty() {
+                    break;
+                }
+                let limit = pairs.len().saturating_mul(4).max(256);
+                let Some(candidates) = self
+                    .seek_vertex_candidates_within(cell_id, seek, read_epoch, budget, limit)
+                    .await?
+                else {
+                    continue;
+                };
+                pairs.retain(|(src, dst)| {
+                    candidates
+                        .binary_search(if source { src } else { dst })
+                        .is_ok()
+                });
+            }
+        }
+
         let mut candidates = Vec::new();
         let mut metadata_cache = BTreeMap::new();
         let mut edge_metadata_cache = BTreeMap::new();
@@ -3219,10 +8927,15 @@ impl GraphShard {
             let mut state = EdgeRowMatchState {
                 cell_id,
                 read_epoch,
+                latest_snapshot: self.snapshot_is_latest(read_epoch).await?,
+                source_rows: None,
                 rows: &mut candidates,
                 metadata_cache: &mut metadata_cache,
                 edge_metadata_cache: &mut edge_metadata_cache,
                 budget,
+                relationship_records: None,
+                relationship_cursor: None,
+                pairs_only: false,
             };
             for (src, dst) in pairs {
                 budget.check("cypher_edge_predicate_index_rows")?;
@@ -3231,14 +8944,101 @@ impl GraphShard {
             }
         }
 
+        if let Some(reads) = seed_reads {
+            crate::core::state::record_profile_step(
+                "DirectedRelationshipIndexSeek",
+                format!(
+                    "({})-[{}:{} {{{}}}]->({})",
+                    edge.src.binding.as_deref().unwrap_or(""),
+                    edge.binding.as_deref().unwrap_or(""),
+                    edge.edge_type,
+                    constraint.property,
+                    edge.dst.binding.as_deref().unwrap_or("")
+                ),
+                [&edge.src.binding, &edge.binding, &edge.dst.binding]
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect(),
+                candidates.len() as u64,
+                crate::core::state::profile_reads().unwrap_or(reads) - reads,
+            );
+        }
         let mut rows = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             budget.check("cypher_edge_predicate_index_join")?;
+            // A seed is a whole match of the group's edge pattern
+            // (`row_matches_edge_pattern` checked its ends and properties),
+            // its relationship counted for the clause's uniqueness: the
+            // pattern is not matched again (`seeded`), which re-read every
+            // pair's records (57 ms of a 2,000-relationship filter).
             if let Some(joined) = input.join(&candidate) {
                 self.push_binding_row(&mut rows, joined, "cypher_edge_predicate_index_seed_rows")?;
             }
         }
-        Ok(Some(rows))
+        Ok(Some((rows, seeded)))
+    }
+
+    /// Whether `relationship_predicate_seed_rows` would seed `group` from
+    /// fewer relationships than the candidate limit and than the label its
+    /// unbound source would stream: the cheaper start.
+    #[cfg(feature = "opencypher")]
+    async fn relationship_seed_is_selective(
+        &self,
+        cell_id: &str,
+        group: &RowMatchGroup,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+    ) -> Result<bool> {
+        let Some(constraint) = group_relationship_constraint(group) else {
+            return Ok(false);
+        };
+        let Some(edge) = group.patterns.iter().find_map(|pattern| match pattern {
+            RowPattern::Edge(edge)
+                if edge.binding.as_deref() == Some(constraint.binding.as_str())
+                    && edge.hop_range.is_none()
+                    && edge.src.id.is_none()
+                    && edge.dst.id.is_none() =>
+            {
+                Some(edge)
+            }
+            _ => None,
+        }) else {
+            return Ok(false);
+        };
+        if read_epoch != self.current_epoch(cell_id).await? {
+            return Ok(false);
+        }
+        let limit = self.limits.max_query_index_candidates;
+        let mut pairs = 0usize;
+        for value in &constraint.values {
+            pairs = pairs.saturating_add(
+                self.scan_edge_property_index_at(
+                    cell_id,
+                    &edge.edge_type,
+                    &constraint.property,
+                    value,
+                    read_epoch,
+                    budget,
+                )
+                .await?
+                .len(),
+            );
+            if pairs >= limit {
+                return Ok(false);
+            }
+        }
+        let streamed = match self
+            .label_members(cell_id, &edge.src.labels, read_epoch, budget)
+            .await
+        {
+            Ok(Some(members)) => members.len(),
+            // Unlabelled: the stream is every vertex.
+            Ok(None) => usize::MAX,
+            Err(err) if self.is_label_candidate_rejection(&err) => usize::MAX,
+            Err(err) => return Err(err),
+        };
+        Ok(pairs < streamed)
     }
 
     #[cfg(feature = "opencypher")]
@@ -3262,7 +9062,8 @@ impl GraphShard {
         }
         let binding_is_present = group.patterns.iter().any(|pattern| match pattern {
             RowPattern::Node(node) => node.binding.as_deref() == Some(binding.as_str()),
-            RowPattern::Edge(edge) => {
+            RowPattern::Edge(edge)
+            | RowPattern::EdgeAlternatives(RowEdgeAlternatives { edge, .. }) => {
                 edge.src.binding.as_deref() == Some(binding.as_str())
                     || edge.dst.binding.as_deref() == Some(binding.as_str())
             }
@@ -3313,58 +9114,1437 @@ impl GraphShard {
         patterns: &[RowPattern],
         read_epoch: StorageSequence,
         budget: &QueryBudget,
-        mut rows: Vec<BindingRow>,
+        rows: Vec<BindingRow>,
     ) -> Result<Vec<BindingRow>> {
         let initial_bindings = common_binding_row_bound_names(&rows);
         let patterns = self
             .optimize_row_patterns_with_stats(cell_id, patterns, read_epoch, &initial_bindings)
             .await?;
-        for pattern in &patterns {
+        self.match_planned_patterns_from_rows(cell_id, &patterns, read_epoch, budget, rows)
+            .await
+    }
+
+    /// Runs patterns already put in order by the optimizer.
+    #[cfg(feature = "opencypher")]
+    async fn match_planned_patterns_from_rows(
+        &self,
+        cell_id: &str,
+        patterns: &[RowPattern],
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        mut rows: Vec<BindingRow>,
+    ) -> Result<Vec<BindingRow>> {
+        // A first pattern seeded by an access that proves its node's labels
+        // and properties binds only vertices that have them: later patterns
+        // need not read each one's metadata to check them again.
+        let mut stripped = None;
+        if let ([seed], [first, rest @ ..]) = (rows.as_slice(), patterns) {
+            // Only a seed that binds nothing at all: an UNWIND or WITH row
+            // carries its values in `scalars`, and a pattern reading them
+            // (`{id: row.a}`) is matched per row, not proved label-wide.
+            if seed.values.is_empty()
+                && seed.null_values.0.is_empty()
+                && seed.relationships.is_empty()
+                && seed.null_relationships.0.is_empty()
+                && seed.scalars.is_empty()
+            {
+                if let Some(proof) = self.seed_proof(cell_id, first, read_epoch).await? {
+                    stripped =
+                        Some([&[first.clone()][..], &strip_proven_binding(rest, &proof)].concat());
+                }
+            }
+        }
+        let patterns = stripped.as_deref().unwrap_or(patterns);
+        for pattern in patterns {
             budget.check("cypher_match_pipeline")?;
-            if let Some(next_rows) = self
-                .match_expand_into_pattern_from_rows(cell_id, pattern, read_epoch, budget, &rows)
-                .await?
-            {
-                rows = next_rows;
-                self.ensure_query_intermediate_rows("cypher_expand_into_rows", rows.len())?;
-                if rows.is_empty() {
-                    break;
-                }
-                continue;
-            }
-            if let Some(next_rows) = self
-                .match_hash_join_pattern_from_rows(cell_id, pattern, read_epoch, budget, &rows)
-                .await?
-            {
-                rows = next_rows;
-                self.ensure_query_intermediate_rows("cypher_hash_join_rows", rows.len())?;
-                if rows.is_empty() {
-                    break;
-                }
-                continue;
-            }
-            let mut next_rows = Vec::new();
-            for row in rows {
-                let Some(bound_pattern) = constrain_row_pattern(pattern, &row)? else {
-                    continue;
-                };
-                let matches = self
-                    .match_row_pattern(cell_id, &bound_pattern, read_epoch, budget)
-                    .await?;
-                for matched in matches {
-                    budget.check("cypher_match_join")?;
-                    if let Some(joined) = row.join(&matched) {
-                        self.push_binding_row(&mut next_rows, joined, "cypher_match_join_rows")?;
+            // `PROFILE`: the names bound before the step say how it ran.
+            let profiled = crate::core::state::profile_reads()
+                .map(|reads| (reads, common_binding_row_bound_names(&rows)));
+            rows = match pattern {
+                // Each concrete edge joins the same input rows; the union is
+                // the pattern's result, so `-[:A|B]->` uses whatever strategy
+                // suits `-[:A]->` and `-[:B]->`.
+                RowPattern::EdgeAlternatives(alternatives)
+                    if alternatives.edge.hop_range.is_none() =>
+                {
+                    let mut next_rows = Vec::new();
+                    for edge in resolved_edge_alternatives(alternatives)? {
+                        let edge = RowPattern::Edge(edge);
+                        next_rows.extend(
+                            self.match_pattern_from_rows(cell_id, &edge, read_epoch, budget, &rows)
+                                .await?,
+                        );
+                        self.ensure_query_intermediate_rows(
+                            "cypher_edge_alternative_rows",
+                            next_rows.len(),
+                        )?;
                     }
+                    next_rows
                 }
+                pattern => {
+                    self.match_pattern_from_rows(cell_id, pattern, read_epoch, budget, &rows)
+                        .await?
+                }
+            };
+            if let Some((reads, bound)) = profiled {
+                let (operator, details, identifiers) = profile_operator(pattern, &bound);
+                crate::core::state::record_profile_step(
+                    operator,
+                    details,
+                    identifiers,
+                    rows.len() as u64,
+                    crate::core::state::profile_reads().unwrap_or(reads) - reads,
+                );
             }
-            rows = next_rows;
-            self.ensure_query_intermediate_rows("cypher_match_pipeline_rows", rows.len())?;
             if rows.is_empty() {
                 break;
             }
         }
         Ok(rows)
+    }
+
+    /// A node pattern sharing no binding with the rows, but equal on a
+    /// property to one they carry (`WHERE a.age = b.age`): a hash join on the
+    /// value rather than the cross product, which put two 1,000-vertex sides
+    /// over the intermediate-row limit (Graefe 1993). Missing values never
+    /// satisfy `=`; the WHERE still runs on every joined row.
+    #[cfg(feature = "opencypher")]
+    async fn match_equi_join_from_rows(
+        &self,
+        cell_id: &str,
+        pattern: &RowPattern,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        rows: &[BindingRow],
+    ) -> Result<Option<Vec<BindingRow>>> {
+        let node = match pattern {
+            RowPattern::Node(node) => node,
+            RowPattern::Edge(edge) => {
+                return self
+                    .match_edge_equi_join_from_rows(cell_id, edge, read_epoch, budget, rows)
+                    .await
+            }
+            RowPattern::EdgeAlternatives(_) => return Ok(None),
+        };
+        let Some(binding) = &node.binding else {
+            return Ok(None);
+        };
+        let property_of = |row: &BindingRow, binding: &str, property: &str| {
+            row.metadata
+                .get(binding)
+                .and_then(|metadata| metadata.properties.get(property))
+                .map(|value| equivalence_key(&[QueryValue::Property(value.clone())]))
+        };
+        let Some(key) = join_key_every_row_carries(&node.join_on, rows) else {
+            return Ok(None);
+        };
+        if rows.iter().any(|row| join_key_row_value(row, key).is_err()) {
+            return Ok(None);
+        }
+        let row_value = |row: &BindingRow| join_key_row_value(row, key);
+        let mut by_value = BTreeMap::<Vec<QueryValue>, Vec<BindingRow>>::new();
+        let internal = key.property == crate::query::opencypher::INTERNAL_ID_KEY;
+        if (key.property == "id" || internal) && node.id.is_none() {
+            // Index nested loop: an id is a point read, so seek each distinct
+            // value instead of scanning the pattern once per batch. The seeks
+            // are independent reads: overlapped, as `match_pattern_from_rows`
+            // overlaps rows' (1,000 in turn cost 12 µs each).
+            let mut seeks: Vec<(Vec<QueryValue>, RowPattern)> = Vec::new();
+            let mut sought_values = BTreeSet::new();
+            for row in rows {
+                budget.check("cypher_equi_join")?;
+                let Some(sought) = row_value(row)? else {
+                    continue;
+                };
+                let value = equivalence_key(&[QueryValue::Property(sought.clone())]);
+                if !sought_values.insert(value.clone()) {
+                    continue;
+                }
+                // An integer names the vertex; a text `id` (never the internal
+                // key) is an indexed property, sought like any other.
+                let mut seek = node.clone();
+                match sought {
+                    VertexPropertyValue::Integer(id)
+                        if internal || crate::query::opencypher::pinned_vertex_id(id).is_some() =>
+                    {
+                        seek.id = Some(id);
+                        if !internal {
+                            seek.properties
+                                .insert("id".to_string(), VertexPropertyValue::Integer(id));
+                        }
+                    }
+                    other if !internal => {
+                        seek.properties.insert("id".to_string(), other);
+                    }
+                    _ => continue,
+                }
+                seeks.push((value, RowPattern::Node(seek)));
+            }
+            // Every seek an integer identity: one existence read and one
+            // metadata read for all of them, then each vertex checked against
+            // its seek as `match_row_pattern` checks one (a seek each cost
+            // 12 µs of planning and a point read).
+            let ids: Option<Vec<VertexId>> = seeks
+                .iter()
+                .map(|(_, seek)| match seek {
+                    RowPattern::Node(node) => node.id,
+                    _ => None,
+                })
+                .collect();
+            if let Some(ids) = ids.filter(|ids| !ids.is_empty()) {
+                let existing: BTreeSet<VertexId> = self
+                    .existing_vertex_ids(cell_id, read_epoch, ids, budget)
+                    .await?
+                    .into_iter()
+                    .collect();
+                let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
+                let mut metadata = BTreeMap::new();
+                self.vertex_metadata_for(
+                    &snapshot.storage_snapshot,
+                    cell_id,
+                    seeks.iter().filter_map(|(_, seek)| match seek {
+                        RowPattern::Node(node) => node
+                            .id
+                            .filter(|id| existing.contains(id) && vertex_needs_metadata(node, *id)),
+                        _ => None,
+                    }),
+                    &mut metadata,
+                    budget,
+                )
+                .await?;
+                for (value, seek) in seeks {
+                    budget.check("cypher_equi_join_seek")?;
+                    let RowPattern::Node(node) = seek else {
+                        continue;
+                    };
+                    let mut found = Vec::new();
+                    if let Some(id) = node.id.filter(|id| existing.contains(id)) {
+                        if let Some(mut row) = BindingRow::from_node(&node, id) {
+                            self.hydrate_binding_metadata(
+                                cell_id,
+                                read_epoch,
+                                &mut row,
+                                &mut metadata,
+                                budget,
+                                &[&node],
+                            )
+                            .await?;
+                            if row_matches_node(&row, &node)? {
+                                found.push(row);
+                            }
+                        }
+                    }
+                    by_value.insert(value, found);
+                }
+            } else {
+                let mut matched = stream::iter(seeks)
+                    .map(|(value, seek)| async move {
+                        let matches = self
+                            .match_row_pattern(cell_id, &seek, read_epoch, budget)
+                            .await?;
+                        Ok::<_, GraphError>((value, matches))
+                    })
+                    .buffered(ROW_MATCH_CONCURRENCY);
+                while let Some((value, matches)) = matched.try_next().await? {
+                    by_value.insert(value, matches);
+                }
+            }
+        } else {
+            let matches = self
+                .match_row_pattern(cell_id, pattern, read_epoch, budget)
+                .await?;
+            for matched in matches {
+                let value = if internal {
+                    matched.values.get(binding).map(|id| {
+                        equivalence_key(&[QueryValue::Property(VertexPropertyValue::Integer(*id))])
+                    })
+                } else {
+                    property_of(&matched, binding, &key.property)
+                };
+                if let Some(value) = value {
+                    by_value.entry(value).or_default().push(matched);
+                }
+            }
+        }
+        let mut next_rows = Vec::new();
+        for row in rows {
+            budget.check("cypher_equi_join")?;
+            let Some(value) = row_value(row)? else {
+                continue;
+            };
+            let value = equivalence_key(&[QueryValue::Property(value)]);
+            for matched in by_value.get(&value).into_iter().flatten() {
+                if let Some(joined) = row.join(matched) {
+                    self.push_binding_row(&mut next_rows, joined, "cypher_equi_join_rows")?;
+                }
+            }
+        }
+        Ok(Some(next_rows))
+    }
+
+    /// A relationship pattern a row value constrains (`UNWIND $rows AS row
+    /// MATCH ()-[r:R {k: row.k}]->()`), its endpoints unbound: matched once
+    /// per distinct value, as the constant property it is for those rows (a
+    /// relationship-index seek; per hop on a variable-length pattern), then
+    /// joined back by value. Matching it once for all rows and filtering the
+    /// product was rows × relationships (100 rows over 1,000 relationships:
+    /// 87 ms). A row whose value is null matches nothing, as `r.k = null`
+    /// does; with zero hops allowed it would hold vacuously, so such a
+    /// pattern is left to the product.
+    #[cfg(feature = "opencypher")]
+    async fn match_edge_equi_join_from_rows(
+        &self,
+        cell_id: &str,
+        edge: &RowEdgePattern,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        rows: &[BindingRow],
+    ) -> Result<Option<Vec<BindingRow>>> {
+        let Some(key) = join_key_every_row_carries(&edge.join_on, rows) else {
+            return Ok(None);
+        };
+        // A value that is not a property (a list of maps, a node) is left to
+        // the product and WHERE, which compares any two values.
+        if rows.iter().any(|row| join_key_row_value(row, key).is_err()) {
+            return Ok(None);
+        }
+        let mut values = Vec::with_capacity(rows.len());
+        for row in rows {
+            let value = join_key_row_value(row, key)?;
+            if value.is_none() && edge.hop_range.is_some_and(|(min, _)| min == 0) {
+                return Ok(None);
+            }
+            values.push(value);
+        }
+        let mut by_value = BTreeMap::<Vec<QueryValue>, Vec<BindingRow>>::new();
+        for value in values.iter().flatten() {
+            budget.check("cypher_equi_join")?;
+            let sought = equivalence_key(&[QueryValue::Property(value.clone())]);
+            if by_value.contains_key(&sought) {
+                continue;
+            }
+            let mut seek = edge.clone();
+            seek.properties.insert(key.property.clone(), value.clone());
+            let matches = self
+                .match_row_pattern(cell_id, &RowPattern::Edge(seek), read_epoch, budget)
+                .await?;
+            by_value.insert(sought, matches);
+        }
+        let mut next_rows = Vec::new();
+        for (row, value) in rows.iter().zip(values) {
+            budget.check("cypher_equi_join")?;
+            let Some(value) = value else {
+                continue;
+            };
+            let value = equivalence_key(&[QueryValue::Property(value)]);
+            for matched in by_value.get(&value).into_iter().flatten() {
+                if let Some(joined) = row.join(matched) {
+                    self.push_binding_row(&mut next_rows, joined, "cypher_equi_join_rows")?;
+                }
+            }
+        }
+        Ok(Some(next_rows))
+    }
+
+    /// A node pattern whose binding every row has already bound is a filter,
+    /// not a match: each row is checked against the metadata it carries, and
+    /// rows without it get theirs in one cursor batch. Re-matching it per row
+    /// built a fresh row and read the vertex again — twice per seed on the
+    /// streaming-aggregate path.
+    #[cfg(feature = "opencypher")]
+    async fn filter_bound_node_rows(
+        &self,
+        cell_id: &str,
+        pattern: &RowPattern,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        rows: &[BindingRow],
+    ) -> Result<Option<Vec<BindingRow>>> {
+        let RowPattern::Node(node) = pattern else {
+            return Ok(None);
+        };
+        let Some(binding) = &node.binding else {
+            return Ok(None);
+        };
+        if rows.is_empty() || !rows.iter().all(|row| row.values.contains_key(binding)) {
+            return Ok(None);
+        }
+        let needs_metadata = node.hydrate || node_has_metadata_constraints(node);
+        let mut metadata_cache = BTreeMap::new();
+        if needs_metadata {
+            let missing: Vec<VertexId> = rows
+                .iter()
+                .filter(|row| !row.metadata.contains_key(binding))
+                .filter_map(|row| row.values.get(binding).copied())
+                .filter(|id| vertex_needs_metadata(node, *id))
+                .collect();
+            if !missing.is_empty() {
+                let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
+                self.vertex_metadata_for(
+                    &snapshot.storage_snapshot,
+                    cell_id,
+                    missing,
+                    &mut metadata_cache,
+                    budget,
+                )
+                .await?;
+            }
+        }
+        let mut next_rows = Vec::with_capacity(rows.len());
+        for row in rows {
+            budget.check("cypher_bound_node_filter")?;
+            let Some(id) = row.values.get(binding).copied() else {
+                continue;
+            };
+            if matches!(node.id, Some(pattern_id) if pattern_id != id) {
+                continue;
+            }
+            let mut row = row.clone();
+            if needs_metadata && !row.metadata.contains_key(binding) {
+                if let Some(metadata) = metadata_cache.get(&id) {
+                    row.metadata.insert(binding.clone(), Arc::clone(metadata));
+                }
+            }
+            if row_matches_node(&row, node)? {
+                self.push_binding_row(&mut next_rows, row, "cypher_bound_node_rows")?;
+            }
+        }
+        Ok(Some(next_rows))
+    }
+
+    /// An edge expanded from a source every row has bound: one batched
+    /// expansion of the distinct sources, joined back by source, instead of
+    /// one lookup per row. Every source must be bound and not null, and the
+    /// relationship unbound; a bound destination is checked by the join.
+    #[cfg(feature = "opencypher")]
+    async fn match_edge_from_bound_sources(
+        &self,
+        cell_id: &str,
+        pattern: &RowPattern,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        rows: &[BindingRow],
+    ) -> Result<Option<Vec<BindingRow>>> {
+        let RowPattern::Edge(edge) = pattern else {
+            return Ok(None);
+        };
+        let Some(src_binding) = &edge.src.binding else {
+            return Ok(None);
+        };
+        if edge.hop_range.is_some() || rows.len() < BATCHED_SOURCES {
+            return Ok(None);
+        }
+        // A bound destination is fine: the join keeps only matches that agree
+        // with it, which makes this the batched form of expand-into.
+        let bound_elsewhere = |row: &BindingRow| {
+            edge.dst
+                .binding
+                .as_ref()
+                .is_some_and(|binding| row.null_values.contains(binding))
+                || edge.binding.as_ref().is_some_and(|binding| {
+                    row.relationships.contains_key(binding)
+                        || row.null_relationships.contains(binding)
+                })
+        };
+        let mut sources = Vec::with_capacity(rows.len());
+        for row in rows {
+            match row.values.get(src_binding) {
+                Some(src) if !bound_elsewhere(row) => sources.push(*src),
+                _ => return Ok(None),
+            }
+        }
+        sources.sort_unstable();
+        sources.dedup();
+        let source = RowNodePattern {
+            id: None,
+            ..edge.src.clone()
+        };
+        let edge = RowEdgePattern {
+            src: source,
+            ..edge.clone()
+        };
+        // A destination every row binds closes a cycle (`(a)->(b)->(a)`): key
+        // the matches by both endpoints, so each row probes its one edge
+        // instead of trying a join with every edge of its source (Kùzu's
+        // multiway ASP-Join hashes adjacency by the bound variables).
+        let dst_binding = edge
+            .dst
+            .binding
+            .as_ref()
+            .filter(|binding| rows.iter().all(|row| row.values.contains_key(*binding)));
+        let key_of = |row: &BindingRow| -> Result<(VertexId, Option<VertexId>)> {
+            Ok((
+                row.get(src_binding)?,
+                dst_binding.map(|binding| row.get(binding)).transpose()?,
+            ))
+        };
+        let mut by_key =
+            std::collections::HashMap::<(VertexId, Option<VertexId>), Vec<BindingRow>>::new();
+        for matched in self
+            .match_edge_row_pattern_from_sources(cell_id, &edge, sources, read_epoch, budget)
+            .await?
+        {
+            by_key.entry(key_of(&matched)?).or_default().push(matched);
+        }
+        let mut next_rows = Vec::new();
+        for row in rows {
+            for matched in by_key.get(&key_of(row)?).into_iter().flatten() {
+                budget.check("cypher_batched_expand_join")?;
+                if let Some(joined) = row.join(matched) {
+                    self.push_binding_row(&mut next_rows, joined, "cypher_batched_expand_rows")?;
+                }
+            }
+        }
+        Ok(Some(next_rows))
+    }
+
+    /// `match_edge_from_bound_sources` mirrored: every row binds the edge's
+    /// destination and none its source — `(p)-[:LOCATED_IN]->(city)` reached
+    /// from the city, the reversed half of an undirected pattern. One reverse
+    /// index cursor over all the destinations instead of a lookup, and a
+    /// re-plan with its statistics reads, per row: LSQB q3's row-at-a-time
+    /// in-expansions were most of its time.
+    #[cfg(feature = "opencypher")]
+    async fn match_edge_from_bound_destinations(
+        &self,
+        cell_id: &str,
+        pattern: &RowPattern,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        rows: &[BindingRow],
+    ) -> Result<Option<Vec<BindingRow>>> {
+        let RowPattern::Edge(edge) = pattern else {
+            return Ok(None);
+        };
+        let Some(dst_binding) = &edge.dst.binding else {
+            return Ok(None);
+        };
+        if edge.hop_range.is_some()
+            || rows.len() < BATCHED_SOURCES
+            || !self.writes_reverse_index()
+            || edge.src.id.is_some()
+        {
+            return Ok(None);
+        }
+        let mut destinations = Vec::with_capacity(rows.len());
+        for row in rows {
+            let src_bound = edge.src.binding.as_ref().is_some_and(|binding| {
+                row.values.contains_key(binding) || row.null_values.contains(binding)
+            });
+            let relationship_bound = edge.binding.as_ref().is_some_and(|binding| {
+                row.relationships.contains_key(binding) || row.null_relationships.contains(binding)
+            });
+            match row.values.get(dst_binding) {
+                Some(dst) if !src_bound && !relationship_bound => destinations.push(*dst),
+                _ => return Ok(None),
+            }
+        }
+        destinations.sort_unstable();
+        destinations.dedup();
+        let edge = RowEdgePattern {
+            dst: RowNodePattern {
+                id: None,
+                ..edge.dst.clone()
+            },
+            ..edge.clone()
+        };
+        let mut by_destination = std::collections::HashMap::<VertexId, Vec<BindingRow>>::new();
+        for matched in self
+            .match_edge_row_pattern_from_destinations(
+                cell_id,
+                &edge,
+                destinations,
+                read_epoch,
+                budget,
+            )
+            .await?
+        {
+            by_destination
+                .entry(matched.get(dst_binding)?)
+                .or_default()
+                .push(matched);
+        }
+        let mut next_rows = Vec::new();
+        for row in rows {
+            for matched in by_destination
+                .get(&row.get(dst_binding)?)
+                .into_iter()
+                .flatten()
+            {
+                budget.check("cypher_batched_expand_join")?;
+                if let Some(joined) = row.join(matched) {
+                    self.push_binding_row(&mut next_rows, joined, "cypher_batched_expand_rows")?;
+                }
+            }
+        }
+        Ok(Some(next_rows))
+    }
+
+    /// The node pattern a seeding `pattern` proves for every row it binds:
+    /// its own node, or the endpoint an expansion starts from, when that
+    /// node's access proves all its constraints.
+    #[cfg(feature = "opencypher")]
+    async fn seed_proof(
+        &self,
+        cell_id: &str,
+        pattern: &RowPattern,
+        read_epoch: StorageSequence,
+    ) -> Result<Option<RowNodePattern>> {
+        let node = match pattern {
+            RowPattern::Node(node) => node,
+            RowPattern::Edge(edge) if edge.hop_range.is_none() => {
+                match self
+                    .best_row_edge_access_with_stats(cell_id, edge, read_epoch, &BTreeSet::new())
+                    .await?
+                {
+                    RowQueryAccess::BoundOutExpand { .. } => &edge.src,
+                    RowQueryAccess::BoundInExpand { .. } => &edge.dst,
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        let access = self
+            .best_row_node_access_with_stats(cell_id, node, &BTreeSet::new())
+            .await?;
+        Ok(access_proves_pattern(node, &access).then(|| node.clone()))
+    }
+
+    /// One pattern joined onto the rows so far: expand into bound endpoints,
+    /// hash join, or match per row.
+    #[cfg(feature = "opencypher")]
+    async fn match_pattern_from_rows(
+        &self,
+        cell_id: &str,
+        pattern: &RowPattern,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        rows: &[BindingRow],
+    ) -> Result<Vec<BindingRow>> {
+        if let Some(next_rows) = self
+            .filter_bound_node_rows(cell_id, pattern, read_epoch, budget, rows)
+            .await?
+        {
+            return Ok(next_rows);
+        }
+        if let Some(next_rows) = self
+            .match_edge_from_bound_sources(cell_id, pattern, read_epoch, budget, rows)
+            .await?
+        {
+            self.ensure_query_intermediate_rows("cypher_batched_expand_rows", next_rows.len())?;
+            return Ok(next_rows);
+        }
+        if let Some(next_rows) = self
+            .match_edge_from_bound_destinations(cell_id, pattern, read_epoch, budget, rows)
+            .await?
+        {
+            self.ensure_query_intermediate_rows("cypher_batched_expand_rows", next_rows.len())?;
+            return Ok(next_rows);
+        }
+        if let Some(next_rows) = self
+            .match_expand_into_pattern_from_rows(cell_id, pattern, read_epoch, budget, rows)
+            .await?
+        {
+            self.ensure_query_intermediate_rows("cypher_expand_into_rows", next_rows.len())?;
+            return Ok(next_rows);
+        }
+        if let Some(next_rows) = self
+            .match_hash_join_pattern_from_rows(cell_id, pattern, read_epoch, budget, rows)
+            .await?
+        {
+            self.ensure_query_intermediate_rows("cypher_hash_join_rows", next_rows.len())?;
+            return Ok(next_rows);
+        }
+        let mut bound_patterns = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            if let Some(bound_pattern) = constrain_row_pattern(pattern, row)? {
+                bound_patterns.push((index, bound_pattern));
+            }
+        }
+        // Each row's lookups are independent storage reads: overlap several
+        // rows' instead of awaiting them in turn, keeping input order.
+        let mut matches = stream::iter(bound_patterns)
+            .map(|(index, bound_pattern)| async move {
+                let matches = self
+                    .match_row_pattern(cell_id, &bound_pattern, read_epoch, budget)
+                    .await?;
+                Ok::<_, GraphError>((index, matches))
+            })
+            .buffered(ROW_MATCH_CONCURRENCY);
+        let mut next_rows = Vec::new();
+        while let Some((index, row_matches)) = matches.try_next().await? {
+            for matched in row_matches {
+                budget.check("cypher_match_join")?;
+                if let Some(joined) = rows[index].join(&matched) {
+                    self.push_binding_row(&mut next_rows, joined, "cypher_match_join_rows")?;
+                }
+            }
+        }
+        self.ensure_query_intermediate_rows("cypher_match_pipeline_rows", next_rows.len())?;
+        Ok(next_rows)
+    }
+
+    /// Fills in the types of every untyped relationship pattern from the
+    /// stored graph, once per query, before anything plans or matches.
+    #[cfg(feature = "opencypher")]
+    async fn resolve_untyped_relationships(
+        &self,
+        cell_id: &str,
+        query: &mut ParsedRowQuery,
+    ) -> Result<()> {
+        let mut groups: Vec<&mut RowMatchGroup> = query.pattern_groups.iter_mut().collect();
+        stage_match_groups(&mut query.with_stages, &mut groups);
+        let patterns = query.patterns.iter_mut().chain(
+            groups
+                .into_iter()
+                .flat_map(|group| group.patterns.iter_mut()),
+        );
+        self.resolve_untyped_relationship_patterns(cell_id, patterns)
+            .await
+    }
+
+    #[cfg(feature = "opencypher")]
+    async fn resolve_untyped_relationship_patterns(
+        &self,
+        cell_id: &str,
+        patterns: impl Iterator<Item = &mut RowPattern>,
+    ) -> Result<()> {
+        let mut graph_types = None;
+        for pattern in patterns {
+            let RowPattern::EdgeAlternatives(alternatives) = pattern else {
+                continue;
+            };
+            if alternatives.edge_types.is_some() {
+                continue;
+            }
+            if graph_types.is_none() {
+                graph_types = Some(self.edge_types_in_cell(cell_id).await?);
+            }
+            alternatives.edge_types = graph_types.clone();
+        }
+        Ok(())
+    }
+
+    /// Every relationship record and edge metadata entry of `src` for one
+    /// type, at the latest snapshot, grouped by destination.
+    #[cfg(feature = "opencypher")]
+    async fn source_relationship_rows(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+        src: VertexId,
+        budget: &QueryBudget,
+    ) -> Result<SourceRelationshipRows> {
+        let mut records = Vec::new();
+        let mut iter = self
+            .scan_remote_prefix(&keys::relationship_source_prefix(cell_id, edge_type, src))
+            .await?;
+        while let Some(kv) = iter.next().await? {
+            records.push(kv);
+        }
+        let mut metadata = Vec::new();
+        let mut iter = self
+            .scan_remote_prefix(&keys::edge_metadata_source_prefix(cell_id, edge_type, src))
+            .await?;
+        while let Some(kv) = iter.next().await? {
+            metadata.push(kv);
+        }
+        self.decode_source_relationship_rows(cell_id, edge_type, src, records, metadata, budget)
+    }
+
+    /// `source_relationship_rows` for many ascending sources, through one
+    /// cursor per family (see `out_neighbors_for_sources`).
+    #[cfg(feature = "opencypher")]
+    async fn source_relationship_rows_for(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        edge_type: &str,
+        sources: &[VertexId],
+        budget: &QueryBudget,
+    ) -> Result<Vec<SourceRelationshipRows>> {
+        let runs: Vec<Vec<SourceRelationshipRows>> = stream::iter(cursor_runs(sources))
+            .map(|run| async move {
+                self.source_relationship_rows_for_run(snapshot, cell_id, edge_type, &run, budget)
+                    .await
+            })
+            .buffered(STORAGE_FRONTIER_READ_CONCURRENCY)
+            .try_collect()
+            .await?;
+        Ok(runs.into_iter().flatten().collect())
+    }
+
+    #[cfg(feature = "opencypher")]
+    async fn source_relationship_rows_for_run(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        edge_type: &str,
+        sources: &[VertexId],
+        budget: &QueryBudget,
+    ) -> Result<Vec<SourceRelationshipRows>> {
+        let family = format!(
+            "{}{}/",
+            keys::relationship_cell_prefix(cell_id),
+            crate::codec::name_component(edge_type)
+        );
+        let last = sources.last().copied().unwrap_or_default();
+        let mut records = PrefixCursor::open_until(
+            snapshot,
+            &family,
+            &keys::relationship_source_prefix(cell_id, edge_type, last),
+        )
+        .await?;
+        let mut metadata = PrefixCursor::open_until(
+            snapshot,
+            &keys::edge_metadata_type_prefix(cell_id, edge_type),
+            &keys::edge_metadata_source_prefix(cell_id, edge_type, last),
+        )
+        .await?;
+        let mut out = Vec::with_capacity(sources.len());
+        for &src in sources {
+            let source_records = records
+                .take(&keys::relationship_source_prefix(cell_id, edge_type, src))
+                .await?;
+            let source_metadata = metadata
+                .take(&keys::edge_metadata_source_prefix(cell_id, edge_type, src))
+                .await?;
+            out.push(self.decode_source_relationship_rows(
+                cell_id,
+                edge_type,
+                src,
+                source_records,
+                source_metadata,
+                budget,
+            )?);
+        }
+        Ok(out)
+    }
+
+    /// `source_relationship_rows_for` reading only the `(src, dst)` pairs
+    /// given, ascending: an expansion into a few destinations uses one edge
+    /// of each source, and a source of a hub is often a hub. Read whole, one
+    /// entity's edge from a 285k-edge hub cost all 285k records (ERB: the
+    /// hub-adjacent 6 % of a full read-back took 61 of its 165 minutes).
+    /// Each source's rows hold just its pairs; that is all a row asks for.
+    #[cfg(feature = "opencypher")]
+    async fn source_relationship_rows_for_pairs(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        edge_type: &str,
+        pairs: &[(VertexId, VertexId)],
+        budget: &QueryBudget,
+    ) -> Result<Vec<SourceRelationshipRows>> {
+        let mut by_source: Vec<(VertexId, Vec<VertexId>)> = Vec::new();
+        for &(src, dst) in pairs {
+            match by_source.last_mut() {
+                Some((last, dsts)) if *last == src => dsts.push(dst),
+                _ => by_source.push((src, vec![dst])),
+            }
+        }
+        let runs = (by_source.len() / CURSOR_RUN_MIN).clamp(1, STORAGE_FRONTIER_READ_CONCURRENCY);
+        let runs: Vec<Vec<(VertexId, Vec<VertexId>)>> = by_source
+            .chunks(by_source.len().div_ceil(runs).max(1))
+            .map(<[_]>::to_vec)
+            .collect();
+        let runs: Vec<Vec<SourceRelationshipRows>> = stream::iter(runs)
+            .map(|run| async move {
+                self.source_relationship_rows_for_pair_run(
+                    snapshot, cell_id, edge_type, &run, budget,
+                )
+                .await
+            })
+            .buffered(STORAGE_FRONTIER_READ_CONCURRENCY)
+            .try_collect()
+            .await?;
+        Ok(runs.into_iter().flatten().collect())
+    }
+
+    #[cfg(feature = "opencypher")]
+    async fn source_relationship_rows_for_pair_run(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        edge_type: &str,
+        run: &[(VertexId, Vec<VertexId>)],
+        budget: &QueryBudget,
+    ) -> Result<Vec<SourceRelationshipRows>> {
+        let Some((last_src, last_dsts)) = run.last() else {
+            return Ok(Vec::new());
+        };
+        let last_dst = last_dsts.last().copied().unwrap_or_default();
+        let family = format!(
+            "{}{}/",
+            keys::relationship_cell_prefix(cell_id),
+            crate::codec::name_component(edge_type)
+        );
+        let mut records = PrefixCursor::open_until(
+            snapshot,
+            &family,
+            &keys::relationship_edge_prefix(cell_id, edge_type, *last_src, last_dst),
+        )
+        .await?;
+        let mut metadata = PrefixCursor::open_until(
+            snapshot,
+            &keys::edge_metadata_type_prefix(cell_id, edge_type),
+            &keys::edge_metadata(cell_id, edge_type, *last_src, last_dst),
+        )
+        .await?;
+        let mut out = Vec::with_capacity(run.len());
+        for (src, dsts) in run {
+            let (mut source_records, mut source_metadata) = (Vec::new(), Vec::new());
+            for &dst in dsts {
+                budget.check("cypher_relationship_pair_records")?;
+                source_records.extend(
+                    records
+                        .take(&keys::relationship_edge_prefix(
+                            cell_id, edge_type, *src, dst,
+                        ))
+                        .await?,
+                );
+                // Metadata keys are fixed width: the key as a prefix is the key.
+                source_metadata.extend(
+                    metadata
+                        .take(&keys::edge_metadata(cell_id, edge_type, *src, dst))
+                        .await?,
+                );
+            }
+            out.push(self.decode_source_relationship_rows(
+                cell_id,
+                edge_type,
+                *src,
+                source_records,
+                source_metadata,
+                budget,
+            )?);
+        }
+        Ok(out)
+    }
+
+    #[cfg(feature = "opencypher")]
+    fn decode_source_relationship_rows(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+        src: VertexId,
+        record_entries: Vec<slatedb::KeyValue>,
+        metadata_entries: Vec<slatedb::KeyValue>,
+        budget: &QueryBudget,
+    ) -> Result<SourceRelationshipRows> {
+        let mut rows = SourceRelationshipRows::empty(src);
+        for (count, kv) in record_entries.into_iter().enumerate() {
+            budget.check("cypher_relationship_source_records")?;
+            let key = String::from_utf8_lossy(&kv.key).into_owned();
+            let record = decode_relationship_record(&key, &kv.value)?;
+            self.ensure_query_index_candidates("cypher_relationship_edge_records", count + 1)?;
+            rows.records.entry(record.dst).or_default().push((
+                BoundRelationship {
+                    edge_type: record.edge_type.into(),
+                    src: record.src,
+                    dst: record.dst,
+                    relationship_id: Some(record.relationship_id),
+                },
+                record.metadata,
+            ));
+        }
+        let prefix = keys::edge_metadata_source_prefix(cell_id, edge_type, src);
+        for kv in metadata_entries {
+            budget.check("cypher_edge_source_metadata")?;
+            let key = String::from_utf8_lossy(&kv.key).into_owned();
+            let dst = key
+                .strip_prefix(&prefix)
+                .and_then(|dst| dst.parse::<VertexId>().ok())
+                .ok_or_else(|| GraphError::CorruptValue {
+                    key: key.clone(),
+                    reason: "edge metadata key has no destination id".to_string(),
+                })?;
+            rows.metadata
+                .insert(dst, decode_edge_metadata(&key, &kv.value)?);
+        }
+        Ok(rows)
+    }
+
+    /// `source_relationship_rows` for every source of `edge_type` at once: one
+    /// sequential scan of the type's record and metadata families instead of
+    /// two prefix scans per source, for when most sources are being read.
+    #[cfg(feature = "opencypher")]
+    async fn type_relationship_rows(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+        budget: &QueryBudget,
+    ) -> Result<BTreeMap<VertexId, SourceRelationshipRows>> {
+        let mut sources = BTreeMap::<VertexId, SourceRelationshipRows>::new();
+        let mut count = 0_usize;
+        let prefix = format!(
+            "{}{}/",
+            keys::relationship_cell_prefix(cell_id),
+            crate::codec::name_component(edge_type)
+        );
+        let mut iter = self.scan_remote_prefix(&prefix).await?;
+        while let Some(kv) = iter.next().await? {
+            budget.check("cypher_relationship_type_records")?;
+            let key = String::from_utf8_lossy(&kv.key).into_owned();
+            let record = decode_relationship_record(&key, &kv.value)?;
+            count += 1;
+            self.ensure_query_scan_edges("cypher_relationship_type_records", count as u64)?;
+            SourceRelationshipRows::entry(&mut sources, record.src)
+                .records
+                .entry(record.dst)
+                .or_default()
+                .push((
+                    BoundRelationship {
+                        edge_type: record.edge_type.into(),
+                        src: record.src,
+                        dst: record.dst,
+                        relationship_id: Some(record.relationship_id),
+                    },
+                    record.metadata,
+                ));
+        }
+        let prefix = keys::edge_metadata_type_prefix(cell_id, edge_type);
+        let mut iter = self.scan_remote_prefix(&prefix).await?;
+        while let Some(kv) = iter.next().await? {
+            budget.check("cypher_edge_type_metadata")?;
+            let key = String::from_utf8_lossy(&kv.key).into_owned();
+            let (src, dst) = key
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.split_once('/'))
+                .and_then(|(src, dst)| Some((src.parse::<VertexId>().ok()?, dst.parse().ok()?)))
+                .ok_or_else(|| GraphError::CorruptValue {
+                    key: key.clone(),
+                    reason: "edge metadata key has no source and destination id".to_string(),
+                })?;
+            SourceRelationshipRows::entry(&mut sources, src)
+                .metadata
+                .insert(dst, decode_edge_metadata(&key, &kv.value)?);
+        }
+        Ok(sources)
+    }
+
+    /// Every `edge_type` edge's `property` as a number, by `(src, dst)`: the
+    /// smallest over the edge's relationships and its own properties, read in
+    /// one scan of the type. Edges without a numeric `property` are absent.
+    #[cfg(feature = "opencypher")]
+    pub(super) async fn type_edge_numbers(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+        property: &str,
+        budget: &QueryBudget,
+    ) -> Result<BTreeMap<(VertexId, VertexId), f64>> {
+        let number = |metadata: &EdgeMetadata| match metadata.properties.get(property) {
+            Some(VertexPropertyValue::Integer(value)) => Some(*value as f64),
+            Some(VertexPropertyValue::SignedInteger(value)) => Some(*value as f64),
+            Some(VertexPropertyValue::Float(value)) => Some(value.0),
+            _ => None,
+        };
+        let mut numbers = BTreeMap::new();
+        for (src, rows) in self
+            .type_relationship_rows(cell_id, edge_type, budget)
+            .await?
+        {
+            let records = rows.records.iter().flat_map(|(dst, records)| {
+                records.iter().map(move |(_, metadata)| (*dst, metadata))
+            });
+            for (dst, metadata) in records.chain(rows.metadata.iter().map(|(d, m)| (*d, m))) {
+                if let Some(value) = number(metadata) {
+                    let entry = numbers.entry((src, dst)).or_insert(value);
+                    *entry = value.min(*entry);
+                }
+            }
+        }
+        Ok(numbers)
+    }
+
+    /// Whether `edge`'s rows need the relationship records of its type. A
+    /// pattern that neither names its relationship nor filters on its
+    /// properties needs only how many relationships each edge has, and on a
+    /// simple type that is one: the structural edge is the row, and reading
+    /// the records (a scan per source) was most of LSQB q4 and q7 once bulk
+    /// CREATE wrote them. Kùzu and NebulaGraph keep multiplicity in the
+    /// adjacency itself; here a per-type counter stands in for it.
+    #[cfg(feature = "opencypher")]
+    async fn relationship_records_needed(
+        &self,
+        cell_id: &str,
+        edge: &RowEdgePattern,
+    ) -> Result<bool> {
+        // A pattern whose identity uniqueness needs reads the records too, so
+        // its relationship ids match the ones named patterns bind.
+        if relationship_name_is_read(edge) || !edge.properties.is_empty() || edge.identity_needed {
+            return self
+                .edge_type_has_relationship_records(cell_id, &edge.edge_type)
+                .await;
+        }
+        self.relationship_multiplicity_needs_records(cell_id, &edge.edge_type)
+            .await
+    }
+
+    /// Whether a kernel reach over hops `1..=max` from one source is also the
+    /// trail-semantics answer, each endpoint exactly once.
+    ///
+    /// Every kernel reports `edge_visits` as the out-degree summed over each
+    /// level's deduplicated frontier for levels `0..max`: at least the
+    /// frontier sizes summed over levels `1..=max`, which is at least the
+    /// endpoints reached. Equality rules out a vertex entered twice in one
+    /// level or present in two levels, so each endpoint ends exactly one walk;
+    /// and a walk repeats a relationship only by expanding its source at two
+    /// levels, which puts its target in two. A simple edge type makes each
+    /// structural edge one relationship, checked at the reach's own epoch:
+    /// a fresh snapshot per query costs small queries more than the proof.
+    /// An over-count only sends the query to the trail enumerator.
+    ///
+    /// A type with parallel relationships is not simple, but the proof still
+    /// holds for a query whose walks cross none of them
+    /// (`kernel_walks_avoid_parallel_pairs`): a few duplicate pairs among
+    /// 100k sent every variable-length count of the type to the trail
+    /// enumerator, 10x slower (2.9 against 0.3 ms).
+    #[cfg(feature = "opencypher")]
+    #[allow(clippy::too_many_arguments)]
+    async fn kernel_reach_counts_trails(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+        read_epoch: StorageSequence,
+        reached: u64,
+        edge_visits: u64,
+        src: VertexId,
+        hop_range: (u8, u8),
+        budget: &QueryBudget,
+    ) -> Result<bool> {
+        let proven = edge_visits == reached
+            && (!self
+                .edge_type_has_relationship_records_at(cell_id, edge_type, read_epoch)
+                .await?
+                || self
+                    .edge_type_is_simple(cell_id, edge_type, read_epoch)
+                    .await?
+                || self
+                    .kernel_walks_avoid_parallel_pairs(
+                        cell_id, edge_type, src, hop_range, read_epoch, budget,
+                    )
+                    .await?);
+        if !proven {
+            self.operation_metrics
+                .query_kernel_trail_refusals
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(proven)
+    }
+
+    /// Whether no walk of a proven kernel reach from `src` (each endpoint
+    /// entered once, no structural edge twice) crosses a parallel pair of
+    /// `edge_type`: then each structural edge it walked is one relationship,
+    /// and the reach is the trail answer, as on a simple type.
+    ///
+    /// The walks leave only from `src` and the vertices reached in fewer than
+    /// `max` hops, so none of those may be a parallel pair's source
+    /// (`keys::parallel_pair`, exact once `parallel_pairs_ready`). Read at
+    /// `read_epoch` itself: the query's snapshot, committed data only.
+    /// `false` (the trail enumerator answers, as before) whenever that cannot
+    /// be shown: pairs not known exact, a structural edge with properties,
+    /// more than `PARALLEL_PAIR_CHECK_LIMIT` pairs, or another snapshot.
+    #[cfg(feature = "opencypher")]
+    async fn kernel_walks_avoid_parallel_pairs(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+        src: VertexId,
+        hop_range: (u8, u8),
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+    ) -> Result<bool> {
+        // The pairs are read per query up to the limit; past it, one seek per
+        // walked vertex.
+        const PARALLEL_PAIR_CHECK_LIMIT: usize = 4_096;
+        if !GraphStore::reads_committed_only() {
+            return Ok(false);
+        }
+        let snapshot = self.db.snapshot().await?;
+        if snapshot.seq() != read_epoch {
+            return Ok(false);
+        }
+        // Past the limit each walked source is asked instead, one seek each:
+        // the same answer, at a cost of the walk rather than of the type's
+        // pairs. Never more than the trail enumerator it saves, which reads
+        // every walked vertex.
+        let sources: Option<BTreeSet<VertexId>> = match self
+            .parallel_pairs(
+                &snapshot,
+                cell_id,
+                edge_type,
+                PARALLEL_PAIR_CHECK_LIMIT,
+                budget,
+            )
+            .await?
+        {
+            ParallelPairs::Untrusted => return Ok(false),
+            // A source that starts a pair refuses on its own; only a walk
+            // that may be answered needs the properties looked at.
+            ParallelPairs::TooMany => {
+                budget.check("cypher_parallel_pairs")?;
+                if !self
+                    .parallel_pair_destinations(&snapshot, cell_id, edge_type, src)
+                    .await?
+                    .is_empty()
+                    || self
+                        .edge_type_has_structural_properties(&snapshot, cell_id, edge_type)
+                        .await?
+                {
+                    return Ok(false);
+                }
+                None
+            }
+            ParallelPairs::Exact(pairs) => Some(pairs.into_keys().map(|(src, _)| src).collect()),
+        };
+        let starts_pair = |vertex: VertexId| {
+            let (snapshot, sources) = (&snapshot, &sources);
+            async move {
+                match sources {
+                    Some(sources) => Ok::<_, GraphError>(sources.contains(&vertex)),
+                    None => {
+                        budget.check("cypher_parallel_pairs")?;
+                        Ok(!self
+                            .parallel_pair_destinations(snapshot, cell_id, edge_type, vertex)
+                            .await?
+                            .is_empty())
+                    }
+                }
+            }
+        };
+        // (`TooMany` sought `src` above.)
+        if sources
+            .as_ref()
+            .is_some_and(|sources| sources.contains(&src))
+        {
+            return Ok(false);
+        }
+        if hop_range.1 > 1 {
+            let (expanded, _) = Box::pin(self.reachable_vertices_in_hop_range_at(
+                cell_id,
+                edge_type,
+                src,
+                (1, hop_range.1 - 1),
+                read_epoch,
+                budget,
+            ))
+            .await?;
+            for vertex in expanded {
+                if starts_pair(vertex).await? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// The parallel pairs a trail enumeration may trust in place of reading
+    /// every walked edge's records (`match_trail_row_pattern`), through the
+    /// snapshot it walks. `None` (read them all, as before) for anything
+    /// that would make a pair outside them more than one row: reads that
+    /// include a statement's own writes, out-edge segments, pairs not known
+    /// exact or a structural edge with properties (`parallel_pairs`), or
+    /// more pairs than `TRAIL_PARALLEL_PAIR_LIMIT`.
+    #[cfg(feature = "opencypher")]
+    async fn trail_parallel_pairs(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        edge_type: &str,
+        budget: &QueryBudget,
+    ) -> Result<TrailParallelPairs> {
+        // Read per query up to the limit; past it, one seek per walked source.
+        const TRAIL_PARALLEL_PAIR_LIMIT: usize = 4_096;
+        // A shortcut like the others: `GRAPH_GENERAL_PATH_ONLY` reads every
+        // record, the reference it is checked against.
+        if !crate::core::state::fast_paths_enabled()
+            || !GraphStore::reads_committed_only()
+            || self.has_out_segments(snapshot, cell_id, edge_type).await?
+        {
+            return Ok(TrailParallelPairs::Unknown);
+        }
+        Ok(
+            match self
+                .parallel_pairs(
+                    snapshot,
+                    cell_id,
+                    edge_type,
+                    TRAIL_PARALLEL_PAIR_LIMIT,
+                    budget,
+                )
+                .await?
+            {
+                ParallelPairs::Untrusted => TrailParallelPairs::Unknown,
+                ParallelPairs::TooMany => TrailParallelPairs::BySource {
+                    known: BTreeMap::new(),
+                    seeking: true,
+                    trusted: false,
+                },
+                ParallelPairs::Exact(pairs) => TrailParallelPairs::All(pairs),
+            },
+        )
+    }
+
+    /// Whether counting `edge_type`'s relationships per edge needs its
+    /// records: only when it has some and is not simple.
+    #[cfg(feature = "opencypher")]
+    async fn relationship_multiplicity_needs_records(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+    ) -> Result<bool> {
+        // One snapshot for both checks: taking a snapshot registers it with
+        // the store, which concurrent queries contend on.
+        let sequence = self.db.snapshot().await?.seq();
+        Ok(self
+            .edge_type_has_relationship_records_at(cell_id, edge_type, sequence)
+            .await?
+            && !self
+                .edge_type_is_simple(cell_id, edge_type, sequence)
+                .await?)
+    }
+
+    /// Whether every structural edge of `edge_type` is exactly one row of
+    /// `relationships_for_edge`: no pair carries a second relationship
+    /// (`parallel_relationship_count` is zero) and no edge has structural
+    /// properties, which would add a row beside its record. `false` for a
+    /// cell whose records predate the counts.
+    // ponytail: such a cell keeps reading records; a background backfill of
+    // the counts from `relationship_count` would let it in, once a per-shard
+    // maintenance task exists to run one outside a query's deadline.
+    #[cfg(feature = "opencypher")]
+    pub(crate) async fn edge_type_is_simple(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+        sequence: StorageSequence,
+    ) -> Result<bool> {
+        let key = (cell_id.to_string(), edge_type.to_string());
+        if let Some((cached_at, simple)) = self
+            .simple_relationship_types
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            // A reader of its own uncommitted writes sees another state at
+            // the same sequence: it neither reads nor fills these caches.
+            .filter(|_| GraphStore::reads_committed_only())
+        {
+            if *cached_at == sequence {
+                return Ok(*simple);
+            }
+        }
+        let simple = self
+            .read_remote(&keys::parallel_relationship_counts_ready(cell_id))
+            .await?
+            .is_some()
+            && self
+                .read_remote(&keys::parallel_relationship_count(cell_id, edge_type))
+                .await?
+                .is_none()
+            && self
+                .scan_remote_prefix(&keys::edge_metadata_type_prefix(cell_id, edge_type))
+                .await?
+                .next()
+                .await?
+                .is_none();
+        if self.db.cacheable_at(sequence) {
+            self.simple_relationship_types
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, (sequence, simple));
+        }
+        Ok(simple)
+    }
+
+    /// Whether any relationship record of `edge_type` exists: one prefix
+    /// probe, remembered for the storage sequence it was read at.
+    #[cfg(feature = "opencypher")]
+    async fn edge_type_has_relationship_records(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+    ) -> Result<bool> {
+        let sequence = self.db.snapshot().await?.seq();
+        self.edge_type_has_relationship_records_at(cell_id, edge_type, sequence)
+            .await
+    }
+
+    #[cfg(feature = "opencypher")]
+    async fn edge_type_has_relationship_records_at(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+        sequence: StorageSequence,
+    ) -> Result<bool> {
+        let key = (cell_id.to_string(), edge_type.to_string());
+        if let Some((cached_at, present)) = self
+            .relationship_record_types
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            // A reader of its own uncommitted writes sees another state at
+            // the same sequence: it neither reads nor fills these caches.
+            .filter(|_| GraphStore::reads_committed_only())
+        {
+            if *cached_at == sequence {
+                return Ok(*present);
+            }
+        }
+        let prefix = format!(
+            "{}{}/",
+            keys::relationship_cell_prefix(cell_id),
+            crate::codec::name_component(edge_type)
+        );
+        let present = self
+            .scan_remote_prefix(&prefix)
+            .await?
+            .next()
+            .await?
+            .is_some();
+        if self.db.cacheable_at(sequence) {
+            self.relationship_record_types
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, (sequence, present));
+        }
+        Ok(present)
+    }
+
+    /// Every relationship type the cell has stored, from the edge key
+    /// families, one seek per type.
+    #[cfg(feature = "opencypher")]
+    pub(super) async fn edge_types_in_cell(&self, cell_id: &str) -> Result<Vec<String>> {
+        let sequence = self.db.snapshot().await?.seq();
+        if let Some((cached_at, types)) = self
+            .edge_type_catalog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(cell_id)
+            // A reader of its own uncommitted writes sees another state at
+            // the same sequence: it neither reads nor fills these caches.
+            .filter(|_| GraphStore::reads_committed_only())
+        {
+            if *cached_at == sequence {
+                return Ok(types.as_ref().clone());
+            }
+        }
+        let mut types = self
+            .distinct_key_components(&format!("cell/{cell_id}/e/out/"))
+            .await?;
+        types.extend(
+            self.distinct_key_components(&format!("cell/{cell_id}/seg/out/"))
+                .await?,
+        );
+        let types: Vec<String> = types.into_iter().collect();
+        if self.db.cacheable_at(sequence) {
+            self.edge_type_catalog
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(cell_id.to_string(), (sequence, Arc::new(types.clone())));
+        }
+        Ok(types)
     }
 
     #[cfg(feature = "opencypher")]
@@ -3385,6 +10565,58 @@ impl GraphShard {
 
         let current_epoch = self.current_epoch(cell_id).await?;
         let latest_snapshot = read_epoch == current_epoch;
+        // Every row's pair read together: one per row was a fresh storage
+        // scan (`relationships_for_edge_at`, ~1.6 ms per edge on ERB). The
+        // prefetched rows are `relationships_for_edge`'s at the latest
+        // snapshot, and so is the existence of each pair, checked
+        // concurrently on that snapshot: one after another, with a fresh
+        // snapshot each, they were most of a seeded match (LME `expand`).
+        let mut prefetched = BTreeMap::<VertexId, SourceRelationshipRows>::new();
+        let mut existing: Option<BTreeSet<(VertexId, VertexId)>> = None;
+        if latest_snapshot && edge.properties.is_empty() {
+            let mut pairs = Vec::with_capacity(rows.len());
+            for row in rows {
+                if let Some(RowPattern::Edge(bound)) = constrain_row_pattern(pattern, row)? {
+                    if let (Some(src), Some(dst)) = (bound.src.id, bound.dst.id) {
+                        pairs.push((src, dst));
+                    }
+                }
+            }
+            pairs.sort_unstable();
+            pairs.dedup();
+            if !pairs.is_empty() {
+                let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
+                self.ensure_cell_readable(cell_id, "edge_exists").await?;
+                let snapshot_ref = &snapshot;
+                existing = Some(
+                    stream::iter(pairs.iter().copied())
+                        .map(|(src, dst)| async move {
+                            Ok::<_, GraphError>(
+                                snapshot_ref
+                                    .edge_exists(&edge.edge_type, src, dst)
+                                    .await?
+                                    .then_some((src, dst)),
+                            )
+                        })
+                        .buffered(STORAGE_FRONTIER_READ_CONCURRENCY)
+                        .try_filter_map(|found| async move { Ok(found) })
+                        .try_collect()
+                        .await?,
+                );
+                for read in self
+                    .source_relationship_rows_for_pairs(
+                        &snapshot.storage_snapshot,
+                        cell_id,
+                        &edge.edge_type,
+                        &pairs,
+                        budget,
+                    )
+                    .await?
+                {
+                    prefetched.insert(read.src, read);
+                }
+            }
+        }
         let mut next_rows = Vec::new();
         let mut metadata_cache = BTreeMap::new();
         let mut edge_metadata_cache = BTreeMap::new();
@@ -3396,7 +10628,9 @@ impl GraphShard {
             let (Some(src), Some(dst)) = (bound_edge.src.id, bound_edge.dst.id) else {
                 return Ok(None);
             };
-            let exists = if latest_snapshot {
+            let exists = if let Some(existing) = &existing {
+                existing.contains(&(src, dst))
+            } else if latest_snapshot {
                 self.edge_exists(cell_id, &bound_edge.edge_type, src, dst)
                     .await?
             } else {
@@ -3419,6 +10653,8 @@ impl GraphShard {
                     budget,
                 })
                 .await?
+            } else if let Some(read) = prefetched.get(&src) {
+                read.rows(&bound_edge.edge_type, dst)
             } else {
                 self.relationships_for_edge_at(
                     cell_id,
@@ -3442,6 +10678,7 @@ impl GraphShard {
                     &mut matched,
                     &mut metadata_cache,
                     budget,
+                    &[&bound_edge.src, &bound_edge.dst],
                 )
                 .await?;
                 self.hydrate_row_relationship_metadata(
@@ -3473,6 +10710,18 @@ impl GraphShard {
         rows: &[BindingRow],
     ) -> Result<Option<Vec<BindingRow>>> {
         if rows.len() <= 1 {
+            // One row seeks a value it carries (`UNWIND [..] AS row MATCH
+            // (n {id: row.id})`) the way several rows do: matched per row
+            // instead, the pattern drops its `join_on` key and binds every
+            // vertex of its label, a 1.15M-row intermediate on LongMemEval.
+            if rows.len() == 1
+                && row_pattern_bound_names(pattern)
+                    .is_disjoint(&binding_rows_bound_names_union(rows))
+            {
+                return self
+                    .match_equi_join_from_rows(cell_id, pattern, read_epoch, budget, rows)
+                    .await;
+            }
             return Ok(None);
         }
         let row_bindings = binding_rows_bound_names_union(rows);
@@ -3483,9 +10732,22 @@ impl GraphShard {
             .collect();
 
         if join_bindings.is_empty() {
+            if let Some(next_rows) = self
+                .match_equi_join_from_rows(cell_id, pattern, read_epoch, budget, rows)
+                .await?
+            {
+                return Ok(Some(next_rows));
+            }
             let matches = self
                 .match_row_pattern(cell_id, pattern, read_epoch, budget)
                 .await?;
+            // Nothing is shared, so every pair joins (only relationship
+            // uniqueness can drop one): refuse an oversized product before
+            // building it rather than when its rows reach the limit.
+            self.ensure_query_intermediate_rows(
+                "cypher_precomputed_cross_join_rows",
+                rows.len().saturating_mul(matches.len()),
+            )?;
             let mut next_rows = Vec::new();
             for row in rows {
                 for matched in &matches {
@@ -3552,6 +10814,42 @@ impl GraphShard {
                 self.match_edge_row_pattern(cell_id, edge, read_epoch, budget)
                     .await
             }
+            RowPattern::EdgeAlternatives(alternatives) if alternatives.edge.hop_range.is_some() => {
+                let (min_hops, max_hops) = alternatives.edge.hop_range.unwrap_or_default();
+                let Some(types) = &alternatives.edge_types else {
+                    return resolved_edge_alternatives(alternatives).map(|_| Vec::new());
+                };
+                let mut steps = Vec::new();
+                for edge_type in types {
+                    steps.push((edge_type.clone(), false));
+                    if alternatives.undirected {
+                        steps.push((edge_type.clone(), true));
+                    }
+                }
+                self.match_reachable_row_pattern(
+                    cell_id,
+                    &alternatives.edge,
+                    &steps,
+                    (min_hops, max_hops),
+                    read_epoch,
+                    budget,
+                )
+                .await
+            }
+            RowPattern::EdgeAlternatives(alternatives) => {
+                let mut rows = Vec::new();
+                for edge in resolved_edge_alternatives(alternatives)? {
+                    rows.extend(
+                        self.match_edge_row_pattern(cell_id, &edge, read_epoch, budget)
+                            .await?,
+                    );
+                    self.ensure_query_intermediate_rows(
+                        "cypher_edge_alternative_rows",
+                        rows.len(),
+                    )?;
+                }
+                Ok(rows)
+            }
         }
     }
 
@@ -3563,18 +10861,36 @@ impl GraphShard {
         read_epoch: StorageSequence,
         budget: &QueryBudget,
     ) -> Result<Vec<BindingRow>> {
-        let Some(vertices) = self
-            .candidate_vertex_ids(cell_id, node, read_epoch, budget)
+        // Nothing narrows the candidates (`MATCH (n)`): every vertex record,
+        // Neo4j's AllNodesScan. The candidate limit below still refuses a
+        // scan too large to hold.
+        let (vertices, node) = match self
+            .proven_candidate_vertex_ids(cell_id, node, read_epoch, budget)
             .await?
-        else {
-            return Err(GraphError::UnsupportedQuery {
-                dialect: "OpenCypher",
-                feature: "node-only MATCH requires an id, label, or property predicate".to_string(),
-            });
+        {
+            Some(found) => found,
+            None => (self.vertex_record_ids(cell_id, budget).await?, node.clone()),
         };
+        let node = &node;
         self.ensure_query_index_candidates("cypher_node_candidates", vertices.len())?;
         let mut rows = Vec::with_capacity(vertices.len());
         let mut metadata_cache = BTreeMap::new();
+        if vertices.len() >= BATCHED_SOURCES
+            && (node.hydrate || node_has_metadata_constraints(node))
+        {
+            let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
+            self.vertex_metadata_for(
+                &snapshot.storage_snapshot,
+                cell_id,
+                vertices
+                    .iter()
+                    .copied()
+                    .filter(|id| vertex_needs_metadata(node, *id)),
+                &mut metadata_cache,
+                budget,
+            )
+            .await?;
+        }
         for vertex_id in vertices {
             budget.check("cypher_node_rows")?;
             if let Some(mut row) = BindingRow::from_node(node, vertex_id) {
@@ -3584,6 +10900,7 @@ impl GraphShard {
                     &mut row,
                     &mut metadata_cache,
                     budget,
+                    &[node],
                 )
                 .await?;
                 if row_matches_node(&row, node)? {
@@ -3603,9 +10920,10 @@ impl GraphShard {
         budget: &QueryBudget,
     ) -> Result<Vec<BindingRow>> {
         validate_component("edge_type", &edge.edge_type)?;
-        if let Some((min_hops, max_hops)) = edge.hop_range {
+        if let Some(hop_range) = edge.hop_range {
+            let steps = [(edge.edge_type.clone(), false)];
             return self
-                .match_reachable_row_pattern(cell_id, edge, min_hops, max_hops, read_epoch, budget)
+                .match_reachable_row_pattern(cell_id, edge, &steps, hop_range, read_epoch, budget)
                 .await;
         }
 
@@ -3618,29 +10936,39 @@ impl GraphShard {
                     .await
             }
             RowQueryAccess::BoundOutExpand { .. } => {
-                let Some(sources) = self
-                    .candidate_vertex_ids(cell_id, &edge.src, read_epoch, budget)
+                let Some((sources, src)) = self
+                    .proven_candidate_vertex_ids(cell_id, &edge.src, read_epoch, budget)
                     .await?
                 else {
                     return self
                         .match_edge_row_pattern_full_scan(cell_id, edge, read_epoch, budget)
                         .await;
                 };
-                self.match_edge_row_pattern_from_sources(cell_id, edge, sources, read_epoch, budget)
-                    .await
+                let edge = RowEdgePattern {
+                    src,
+                    ..edge.clone()
+                };
+                self.match_edge_row_pattern_from_sources(
+                    cell_id, &edge, sources, read_epoch, budget,
+                )
+                .await
             }
             RowQueryAccess::BoundInExpand { .. } => {
-                let Some(destinations) = self
-                    .candidate_vertex_ids(cell_id, &edge.dst, read_epoch, budget)
+                let Some((destinations, dst)) = self
+                    .proven_candidate_vertex_ids(cell_id, &edge.dst, read_epoch, budget)
                     .await?
                 else {
                     return self
                         .match_edge_row_pattern_full_scan(cell_id, edge, read_epoch, budget)
                         .await;
+                };
+                let edge = RowEdgePattern {
+                    dst,
+                    ..edge.clone()
                 };
                 self.match_edge_row_pattern_from_destinations(
                     cell_id,
-                    edge,
+                    &edge,
                     destinations,
                     read_epoch,
                     budget,
@@ -3716,10 +11044,15 @@ impl GraphShard {
         let mut state = EdgeRowMatchState {
             cell_id,
             read_epoch,
+            latest_snapshot: self.snapshot_is_latest(read_epoch).await?,
+            source_rows: None,
             rows: &mut rows,
             metadata_cache: &mut metadata_cache,
             edge_metadata_cache: &mut edge_metadata_cache,
             budget,
+            relationship_records: None,
+            relationship_cursor: None,
+            pairs_only: false,
         };
         for src in sources {
             for dst in &destinations {
@@ -3768,10 +11101,15 @@ impl GraphShard {
         let mut state = EdgeRowMatchState {
             cell_id,
             read_epoch,
+            latest_snapshot: self.snapshot_is_latest(read_epoch).await?,
+            source_rows: None,
             rows: &mut rows,
             metadata_cache: &mut metadata_cache,
             edge_metadata_cache: &mut edge_metadata_cache,
             budget,
+            relationship_records: None,
+            relationship_cursor: None,
+            pairs_only: false,
         };
         for (src, dst) in pairs {
             budget.check("cypher_edge_property_rows")?;
@@ -3799,18 +11137,157 @@ impl GraphShard {
             let mut state = EdgeRowMatchState {
                 cell_id,
                 read_epoch,
+                latest_snapshot: self.snapshot_is_latest(read_epoch).await?,
+                source_rows: None,
                 rows: &mut rows,
                 metadata_cache: &mut metadata_cache,
                 edge_metadata_cache: &mut edge_metadata_cache,
                 budget,
+                relationship_records: None,
+                relationship_cursor: None,
+                pairs_only: false,
             };
-            for src in sources {
+            // Many sources: read them through cursors, in key order.
+            let mut batch = None;
+            if sources.len() >= BATCHED_SOURCES {
+                self.operation_metrics
+                    .query_batched_expansions
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut sorted = sources.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
+                let neighbors = self
+                    .out_neighbors_for_sources(
+                        &snapshot.storage_snapshot,
+                        cell_id,
+                        &edge.edge_type,
+                        &sorted,
+                        read_epoch,
+                    )
+                    .await?;
+                let records = if edge.properties.is_empty()
+                    && state.latest_snapshot
+                    && self.relationship_records_needed(cell_id, edge).await?
+                {
+                    Some(
+                        self.source_relationship_rows_for(
+                            &snapshot.storage_snapshot,
+                            cell_id,
+                            &edge.edge_type,
+                            &sorted,
+                            budget,
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
+                let needs =
+                    |node: &RowNodePattern| node.hydrate || node_has_metadata_constraints(node);
+                if needs(&edge.src) {
+                    self.vertex_metadata_for(
+                        &snapshot.storage_snapshot,
+                        cell_id,
+                        sorted
+                            .iter()
+                            .copied()
+                            .filter(|id| vertex_needs_metadata(&edge.src, *id)),
+                        &mut *state.metadata_cache,
+                        budget,
+                    )
+                    .await?;
+                }
+                if needs(&edge.dst)
+                    && !self
+                        .label_only_metadata(
+                            &snapshot.storage_snapshot,
+                            cell_id,
+                            &edge.dst,
+                            neighbors.iter().flatten().copied(),
+                            &mut *state.metadata_cache,
+                            budget,
+                        )
+                        .await?
+                {
+                    self.vertex_metadata_for(
+                        &snapshot.storage_snapshot,
+                        cell_id,
+                        neighbors
+                            .iter()
+                            .flatten()
+                            .copied()
+                            .filter(|id| vertex_needs_metadata(&edge.dst, *id)),
+                        &mut *state.metadata_cache,
+                        budget,
+                    )
+                    .await?;
+                }
+                batch = Some((sorted, neighbors, records));
+            }
+            let sources = match &mut batch {
+                Some((sorted, _, _)) => std::mem::take(sorted),
+                None => sources,
+            };
+            for (index, src) in sources.into_iter().enumerate() {
                 budget.check("cypher_edge_sources")?;
+                if let Some((_, neighbors, records)) = &mut batch {
+                    let neighbors = std::mem::take(&mut neighbors[index]);
+                    for _ in &neighbors {
+                        budget.check("query_out_neighbors_scan")?;
+                    }
+                    scanned_edges = scanned_edges.saturating_add(neighbors.len() as u64);
+                    self.ensure_query_scan_edges("cypher_edge_neighbor_scan", scanned_edges)?;
+                    state.source_rows = records.as_mut().map(|records| {
+                        std::mem::replace(&mut records[index], SourceRelationshipRows::empty(src))
+                    });
+                    for dst in neighbors {
+                        self.push_matching_edge_row(edge, src, dst, &mut state)
+                            .await?;
+                    }
+                    continue;
+                }
                 let neighbors = self
                     .out_neighbors_at_for_query(cell_id, &edge.edge_type, src, read_epoch, budget)
                     .await?;
                 scanned_edges = scanned_edges.saturating_add(neighbors.len() as u64);
                 self.ensure_query_scan_edges("cypher_edge_neighbor_scan", scanned_edges)?;
+                // Relationship records are keyed by source: with more than
+                // one neighbour, one scan of the source beats one per edge.
+                state.source_rows = if neighbors.len() > 1
+                    && edge.properties.is_empty()
+                    && state.latest_snapshot
+                    && self.relationship_records_needed(cell_id, edge).await?
+                {
+                    Some(
+                        self.source_relationship_rows(cell_id, &edge.edge_type, src, budget)
+                            .await?,
+                    )
+                } else {
+                    None
+                };
+                // One source with many neighbours: read the neighbours'
+                // metadata in key order, through cursors, before the rows
+                // need it, not a point read per row.
+                if neighbors.len() >= BATCHED_SOURCES
+                    && (edge.dst.hydrate || node_has_metadata_constraints(&edge.dst))
+                {
+                    self.operation_metrics
+                        .query_batched_expansions
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
+                    self.vertex_metadata_for(
+                        &snapshot.storage_snapshot,
+                        cell_id,
+                        neighbors
+                            .iter()
+                            .copied()
+                            .filter(|id| vertex_needs_metadata(&edge.dst, *id)),
+                        &mut *state.metadata_cache,
+                        budget,
+                    )
+                    .await?;
+                }
                 for dst in neighbors {
                     self.push_matching_edge_row(edge, src, dst, &mut state)
                         .await?;
@@ -3841,16 +11318,187 @@ impl GraphShard {
             let mut state = EdgeRowMatchState {
                 cell_id,
                 read_epoch,
+                latest_snapshot: self.snapshot_is_latest(read_epoch).await?,
+                source_rows: None,
                 rows: &mut rows,
                 metadata_cache: &mut metadata_cache,
                 edge_metadata_cache: &mut edge_metadata_cache,
                 budget,
+                relationship_records: None,
+                relationship_cursor: None,
+                pairs_only: true,
+            };
+            // Few destinations: read their in-lists first. Batching is decided
+            // by edges, not destinations, so one hub (an entity mentioned by
+            // 5k chunks) is not matched a point read per edge.
+            let few_lists = if destinations.len() < BATCHED_SOURCES && self.writes_reverse_index() {
+                let mut sorted = destinations.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                let mut lists = Vec::with_capacity(sorted.len());
+                for dst in &sorted {
+                    lists.push(
+                        self.in_neighbors_at_for_query(
+                            cell_id,
+                            &edge.edge_type,
+                            *dst,
+                            read_epoch,
+                            budget,
+                        )
+                        .await?,
+                    );
+                }
+                Some((sorted, lists))
+            } else {
+                None
+            };
+            let few_edges = few_lists
+                .as_ref()
+                .map_or(0, |(_, lists)| lists.iter().map(Vec::len).sum::<usize>());
+            // Many destinations — the reversed half of an undirected pattern
+            // seeded from a label or property — or a few holding many edges:
+            // the forward half's batching, mirrored. One cursor over the
+            // reverse index instead of a scan per destination, and the
+            // sources' records and metadata read together instead of a
+            // point read per edge.
+            if (destinations.len() >= BATCHED_SOURCES && self.writes_reverse_index())
+                || few_edges >= BATCHED_SOURCES
+            {
+                self.operation_metrics
+                    .query_batched_expansions
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
+                // A few destinations with many edges (a hub) prefetch only
+                // metadata. Their sources' whole out-records would be read to
+                // use the edges into the hub alone, and sources of a hub are
+                // often hubs: `expand` on EnterpriseRAG went 12.9 -> 22.7 s.
+                let hub = few_lists.is_some();
+                let (sorted, sources_of) = match few_lists {
+                    Some(lists) => lists,
+                    None => {
+                        let mut sorted = destinations;
+                        sorted.sort_unstable();
+                        sorted.dedup();
+                        let sources_of = self
+                            .in_neighbors_for_targets(
+                                &snapshot.storage_snapshot,
+                                cell_id,
+                                &edge.edge_type,
+                                &sorted,
+                            )
+                            .await?;
+                        (sorted, sources_of)
+                    }
+                };
+                let mut sources: Vec<VertexId> = sources_of.iter().flatten().copied().collect();
+                sources.sort_unstable();
+                sources.dedup();
+                let mut records = BTreeMap::new();
+                // A pinned destination reads each source's one pair through a
+                // forward cursor already (`push_matching_edge_row`).
+                let pinned_destination = edge.src.id.is_none() && edge.dst.id.is_some();
+                if edge.properties.is_empty()
+                    && !pinned_destination
+                    && state.latest_snapshot
+                    && self.relationship_records_needed(cell_id, edge).await?
+                {
+                    let read = if hub {
+                        let mut pairs: Vec<(VertexId, VertexId)> = sorted
+                            .iter()
+                            .zip(&sources_of)
+                            .flat_map(|(dst, srcs)| srcs.iter().map(move |src| (*src, *dst)))
+                            .collect();
+                        pairs.sort_unstable();
+                        pairs.dedup();
+                        self.source_relationship_rows_for_pairs(
+                            &snapshot.storage_snapshot,
+                            cell_id,
+                            &edge.edge_type,
+                            &pairs,
+                            budget,
+                        )
+                        .await?
+                    } else {
+                        self.source_relationship_rows_for(
+                            &snapshot.storage_snapshot,
+                            cell_id,
+                            &edge.edge_type,
+                            &sources,
+                            budget,
+                        )
+                        .await?
+                    };
+                    for rows in read {
+                        records.insert(rows.src, rows);
+                    }
+                }
+                let needs =
+                    |node: &RowNodePattern| node.hydrate || node_has_metadata_constraints(node);
+                if needs(&edge.src) {
+                    self.vertex_metadata_for(
+                        &snapshot.storage_snapshot,
+                        cell_id,
+                        sources
+                            .iter()
+                            .copied()
+                            .filter(|id| vertex_needs_metadata(&edge.src, *id)),
+                        &mut *state.metadata_cache,
+                        budget,
+                    )
+                    .await?;
+                }
+                if needs(&edge.dst) {
+                    self.vertex_metadata_for(
+                        &snapshot.storage_snapshot,
+                        cell_id,
+                        sorted
+                            .iter()
+                            .copied()
+                            .filter(|id| vertex_needs_metadata(&edge.dst, *id)),
+                        &mut *state.metadata_cache,
+                        budget,
+                    )
+                    .await?;
+                }
+                for (dst, srcs) in sorted.into_iter().zip(sources_of) {
+                    budget.check("cypher_edge_destinations")?;
+                    scanned_edges = scanned_edges.saturating_add(srcs.len() as u64);
+                    self.ensure_query_scan_edges(
+                        "cypher_edge_reverse_neighbor_scan",
+                        scanned_edges,
+                    )?;
+                    for src in srcs {
+                        state.source_rows = records.remove(&src);
+                        let pushed = self
+                            .push_matching_edge_row(edge, src, dst, &mut state)
+                            .await;
+                        if let Some(rows) = state.source_rows.take() {
+                            records.insert(src, rows);
+                        }
+                        pushed?;
+                    }
+                }
+                return Ok(rows);
+            }
+            let (destinations, mut read_lists) = match few_lists {
+                Some((sorted, lists)) => (sorted, Some(lists.into_iter())),
+                None => (destinations, None),
             };
             for dst in destinations {
                 budget.check("cypher_edge_destinations")?;
-                let neighbors = self
-                    .in_neighbors_at_for_query(cell_id, &edge.edge_type, dst, read_epoch, budget)
-                    .await?;
+                let neighbors = match read_lists.as_mut().and_then(Iterator::next) {
+                    Some(neighbors) => neighbors,
+                    None => {
+                        self.in_neighbors_at_for_query(
+                            cell_id,
+                            &edge.edge_type,
+                            dst,
+                            read_epoch,
+                            budget,
+                        )
+                        .await?
+                    }
+                };
                 scanned_edges = scanned_edges.saturating_add(neighbors.len() as u64);
                 self.ensure_query_scan_edges("cypher_edge_reverse_neighbor_scan", scanned_edges)?;
                 for src in neighbors {
@@ -3878,21 +11526,136 @@ impl GraphShard {
             .await?;
         self.ensure_query_scan_edges("cypher_edge_full_scan", records.len() as u64)?;
         {
+            let latest_snapshot = self.snapshot_is_latest(read_epoch).await?;
+            // Every edge of the type is read, so its relationship records are
+            // too: two sequential scans instead of a lookup per edge.
+            let mut type_rows = if edge.properties.is_empty()
+                && latest_snapshot
+                && self.relationship_records_needed(cell_id, edge).await?
+            {
+                Some(
+                    self.type_relationship_rows(cell_id, &edge.edge_type, budget)
+                        .await?,
+                )
+            } else {
+                None
+            };
             let mut state = EdgeRowMatchState {
                 cell_id,
                 read_epoch,
+                latest_snapshot,
+                source_rows: None,
                 rows: &mut rows,
                 metadata_cache: &mut metadata_cache,
                 edge_metadata_cache: &mut edge_metadata_cache,
                 budget,
+                relationship_records: None,
+                relationship_cursor: None,
+                pairs_only: false,
             };
+            let needs = |node: &RowNodePattern| node.hydrate || node_has_metadata_constraints(node);
+            if records.len() >= BATCHED_SOURCES && (needs(&edge.src) || needs(&edge.dst)) {
+                let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
+                let ids = records.iter().flat_map(|record| {
+                    [
+                        vertex_needs_metadata(&edge.src, record.src).then_some(record.src),
+                        vertex_needs_metadata(&edge.dst, record.dst).then_some(record.dst),
+                    ]
+                    .into_iter()
+                    .flatten()
+                });
+                self.vertex_metadata_for(
+                    &snapshot.storage_snapshot,
+                    cell_id,
+                    ids,
+                    &mut *state.metadata_cache,
+                    budget,
+                )
+                .await?;
+            }
             for record in records {
                 budget.check("cypher_edge_full_scan")?;
+                // Edges come grouped by source, so each source's rows are
+                // taken once.
+                if let Some(type_rows) = &mut type_rows {
+                    if state.source_rows.as_ref().map(|rows| rows.src) != Some(record.src) {
+                        state.source_rows = Some(
+                            type_rows
+                                .remove(&record.src)
+                                .unwrap_or_else(|| SourceRelationshipRows::empty(record.src)),
+                        );
+                    }
+                }
                 self.push_matching_edge_row(edge, record.src, record.dst, &mut state)
                     .await?;
             }
         }
         Ok(rows)
+    }
+
+    /// `src`'s relationship records and edge metadata for a known edge no
+    /// batch read: through the pattern's cursor pair at its snapshot, so
+    /// ascending sources (a destination's in-neighbours, a source list) cost
+    /// a seek each rather than a new storage iterator per edge, which was
+    /// most of SNB short-2 once bulk CREATE wrote relationship records
+    /// (RocksDB: reuse iterators, seek instead of re-creating; LiveGraph,
+    /// VLDB 2020: keep adjacency scans sequential). A source behind the
+    /// cursor reopens it.
+    #[cfg(feature = "opencypher")]
+    /// `only_dst`: read just the `(src, dst)` pair. An expansion into a known
+    /// destination visits each source for that one edge, and taking the
+    /// source's whole out-list decoded every record of every in-neighbour
+    /// to keep one: FinBench TSR5 spent 6 ms on the edges and 25 ms on that.
+    async fn source_rows_through_cursor(
+        &self,
+        edge_type: &str,
+        src: VertexId,
+        only_dst: Option<VertexId>,
+        state: &mut EdgeRowMatchState<'_>,
+    ) -> Result<SourceRelationshipRows> {
+        let cell_id = state.cell_id;
+        if !matches!(&state.relationship_cursor, Some(cursor) if cursor.last_src < src) {
+            let snapshot = self.snapshot_at(cell_id, state.read_epoch).await?;
+            let family = format!(
+                "{}{}/",
+                keys::relationship_cell_prefix(cell_id),
+                crate::codec::name_component(edge_type)
+            );
+            state.relationship_cursor = Some(RelationshipCursor {
+                last_src: src,
+                records: PrefixCursor::open(&snapshot.storage_snapshot, &family).await?,
+                metadata: PrefixCursor::open(
+                    &snapshot.storage_snapshot,
+                    &keys::edge_metadata_type_prefix(cell_id, edge_type),
+                )
+                .await?,
+            });
+        }
+        let cursor = state
+            .relationship_cursor
+            .as_mut()
+            .expect("relationship cursor was just opened");
+        cursor.last_src = src;
+        let (records_prefix, metadata_prefix) = match only_dst {
+            Some(dst) => (
+                keys::relationship_edge_prefix(cell_id, edge_type, src, dst),
+                keys::edge_metadata(cell_id, edge_type, src, dst),
+            ),
+            None => (
+                keys::relationship_source_prefix(cell_id, edge_type, src),
+                keys::edge_metadata_source_prefix(cell_id, edge_type, src),
+            ),
+        };
+        let records = cursor.records.take(&records_prefix).await?;
+        let metadata = cursor.metadata.take(&metadata_prefix).await?;
+        self.decode_source_relationship_rows(
+            cell_id,
+            edge_type,
+            src,
+            records,
+            metadata,
+            state.budget,
+        )
     }
 
     #[cfg(feature = "opencypher")]
@@ -3909,28 +11672,60 @@ impl GraphShard {
         {
             return Ok(());
         }
-        let relationships = if let Some((property, value)) = edge.properties.iter().next() {
-            self.relationships_for_edge_property_at(RelationshipPropertyLookup {
-                cell_id: state.cell_id,
-                edge_type: &edge.edge_type,
-                src,
-                dst,
-                property,
-                value,
-                read_epoch: state.read_epoch,
-                budget: state.budget,
-            })
-            .await?
+        // A pattern's property map is checked on each row below
+        // (`row_matches_edge_pattern`, numbers equal across kinds), so its
+        // relationships come the way any edge's do: a per-pair index lookup
+        // here (an existence read and a scan per encoding of the value) made
+        // `-[:F {w: 3}]->` over 2,000 pairs 1.1 s against the WHERE form's
+        // 0.17 s.
+        let relationships = if !match &state.relationship_records {
+            Some((edge_type, present)) if *edge_type == edge.edge_type => *present,
+            _ => {
+                let present = self
+                    .relationship_records_needed(state.cell_id, edge)
+                    .await?;
+                state.relationship_records = Some((edge.edge_type.clone(), present));
+                present
+            }
+        } {
+            // Structural edges only: the edge is its one row. Its metadata
+            // matters only when the pattern names the relationship or checks
+            // its properties.
+            let metadata = if relationship_name_is_read(edge) || !edge.properties.is_empty() {
+                self.edge_metadata_at(
+                    state.cell_id,
+                    &edge.edge_type,
+                    src,
+                    dst,
+                    state.read_epoch,
+                    state.budget,
+                )
+                .await?
+            } else {
+                EdgeMetadata::default()
+            };
+            vec![(
+                BoundRelationship {
+                    edge_type: edge.edge_type.clone().into(),
+                    src,
+                    dst,
+                    relationship_id: None,
+                },
+                metadata,
+            )]
+        } else if let Some(rows) = state.source_rows.as_ref().filter(|rows| rows.src == src) {
+            // Read ahead for this source (a batch read, or this source's
+            // previous row).
+            rows.rows(&edge.edge_type, dst)
+        } else if state.pairs_only || (edge.src.id.is_none() && edge.dst.id == Some(dst)) {
+            self.source_rows_through_cursor(&edge.edge_type, src, Some(dst), state)
+                .await?
+                .rows(&edge.edge_type, dst)
         } else {
-            self.relationships_for_edge_at(
-                state.cell_id,
-                &edge.edge_type,
-                src,
-                dst,
-                state.read_epoch,
-                state.budget,
-            )
-            .await?
+            let rows = self
+                .source_rows_through_cursor(&edge.edge_type, src, None, state)
+                .await?;
+            state.source_rows.insert(rows).rows(&edge.edge_type, dst)
         };
         for (relationship, metadata) in relationships {
             let Some(mut row) = BindingRow::from_relationship(edge, relationship, metadata) else {
@@ -3942,6 +11737,7 @@ impl GraphShard {
                 &mut row,
                 state.metadata_cache,
                 state.budget,
+                &[&edge.src, &edge.dst],
             )
             .await?;
             self.hydrate_row_relationship_metadata(
@@ -3960,39 +11756,948 @@ impl GraphShard {
         Ok(())
     }
 
+    /// A variable-length pattern as Cypher defines it: one row per trail (a
+    /// path that uses no relationship twice), each with its endpoint, its
+    /// relationships as the list a bound `[r*..]` names, and those
+    /// relationships added to the clause's uniqueness set. Neo4j's
+    /// VarLengthExpand returns these rows; reachability returned one per
+    /// endpoint, so `*1..2` over parallel or converging paths undercounted
+    /// (A11: 3 rows where Neo4j has 5). Paths grow a level at a time with one
+    /// adjacency lookup per level for all their ends, as the reachability BFS
+    /// does; parallel relationships are told apart only where the type has
+    /// them or the pattern reads them (`relationship_multiplicity_needs_records`).
+    #[cfg(feature = "opencypher")]
+    #[allow(clippy::too_many_arguments)]
+    async fn match_trail_row_pattern(
+        &self,
+        cell_id: &str,
+        edge: &RowEdgePattern,
+        steps: &[(String, bool)],
+        sources: &[VertexId],
+        (min_hops, max_hops): (u8, u8),
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+    ) -> Result<Vec<BindingRow>> {
+        validate_component("cell_id", cell_id)?;
+        let limit = self.limits.max_traversal_hops;
+        let unbounded = max_hops == UNBOUNDED_HOPS;
+        if !unbounded || min_hops > limit {
+            ensure_limit(
+                "cypher_match_reachable",
+                u64::from(if unbounded { min_hops } else { max_hops }),
+                u64::from(limit),
+            )?;
+        }
+        let levels: u16 = if unbounded {
+            self.limits.max_unbounded_traversal_levels
+        } else {
+            u16::from(max_hops)
+        };
+        let snapshot = self.db.snapshot().await?;
+        let latest_snapshot = self.snapshot_is_latest(read_epoch).await?;
+        let compiled = self
+            .compiled_step_topologies(cell_id, steps, read_epoch, budget)
+            .await?;
+        // `identity_needed`: another pattern of the clause binds record ids,
+        // so this one must too or uniqueness never sees the same relationship.
+        let reads_relationships =
+            edge.binding.is_some() || !edge.properties.is_empty() || edge.identity_needed;
+        let mut records_needed = Vec::with_capacity(steps.len());
+        // Per step, when the records are needed only for multiplicity: the
+        // type's parallel pairs. An edge outside them is one relationship,
+        // its structural edge standing for it as on a simple type, so only
+        // the pairs' records are read: a few duplicate pairs read every
+        // walked edge's records, 10x slower (2.9 against 0.3 ms). `None`:
+        // every edge's records, as before (see `trail_parallel_pairs`).
+        // One per type, not per step: an undirected step is two steps of a
+        // type that must bind the same relationship for the same edge, or
+        // trail uniqueness sees two (a record id against a structural one).
+        let mut parallel_only = BTreeMap::<&str, TrailParallelPairs>::new();
+        for (edge_type, _) in steps {
+            let needed = reads_relationships
+                || self
+                    .relationship_multiplicity_needs_records(cell_id, edge_type)
+                    .await?;
+            records_needed.push(needed);
+            if needed && !reads_relationships && !parallel_only.contains_key(edge_type.as_str()) {
+                let pairs = self
+                    .trail_parallel_pairs(&snapshot, cell_id, edge_type, budget)
+                    .await?;
+                parallel_only.insert(edge_type, pairs);
+            }
+        }
+        let reads_records = |parallel_only: &BTreeMap<&str, TrailParallelPairs>,
+                             step: usize,
+                             pair: (VertexId, VertexId)| {
+            records_needed[step]
+                && parallel_only
+                    .get(steps[step].0.as_str())
+                    .is_none_or(|pairs| pairs.may_be_parallel(pair))
+        };
+        // The relationships of one stored edge, read once per query.
+        let mut edge_relationships = TrailEdgeRelationships::new();
+        struct Trail {
+            src: VertexId,
+            end: VertexId,
+            relationships: Vec<(BoundRelationship, EdgeMetadata)>,
+        }
+        impl TrailEnd for Trail {
+            fn end(&self) -> VertexId {
+                self.end
+            }
+        }
+        let mut rows = Vec::new();
+        let mut metadata_cache = BTreeMap::new();
+        let emit = |trail: &Trail| -> Result<Option<BindingRow>> {
+            if matches!(edge.dst.id, Some(fixed) if fixed != trail.end) {
+                return Ok(None);
+            }
+            let mut row = BindingRow::default();
+            if !row.bind(edge.src.binding.as_deref(), trail.src)
+                || !row.bind(edge.dst.binding.as_deref(), trail.end)
+            {
+                return Ok(None);
+            }
+            for (relationship, _) in &trail.relationships {
+                row.match_relationships.insert(relationship.clone());
+            }
+            if let Some(binding) = &edge.binding {
+                row.scalars.insert(
+                    binding.clone(),
+                    QueryValue::List(
+                        trail
+                            .relationships
+                            .iter()
+                            .map(|(relationship, metadata)| {
+                                QueryValue::Relationship(Box::new(QueryPathRelationship {
+                                    id: relationship.relationship_id,
+                                    edge_type: relationship.edge_type.to_string(),
+                                    src: relationship.src,
+                                    dst: relationship.dst,
+                                    properties: metadata.properties.clone(),
+                                }))
+                            })
+                            .collect(),
+                    ),
+                );
+            }
+            Ok(Some(row))
+        };
+        let mut trails: Vec<Trail> = sources
+            .iter()
+            .map(|&src| Trail {
+                src,
+                end: src,
+                relationships: Vec::new(),
+            })
+            .collect();
+        let mut found = Vec::new();
+        if min_hops == 0 {
+            for trail in &trails {
+                if let Some(row) = emit(trail)? {
+                    found.push(row);
+                }
+            }
+        }
+        let mut edge_visits = 0_u64;
+        for level in 1..=levels {
+            if trails.is_empty() {
+                break;
+            }
+            budget.check("cypher_trails")?;
+            let ends: Vec<VertexId> = trails
+                .iter()
+                .map(|trail| trail.end)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let mut next = Vec::new();
+            for (step, ((edge_type, incoming), compiled)) in steps.iter().zip(&compiled).enumerate()
+            {
+                let (neighbors_of, visits) = self
+                    .level_neighbors(
+                        &snapshot,
+                        cell_id,
+                        std::slice::from_ref(&steps[step]),
+                        std::slice::from_ref(compiled),
+                        &ends,
+                        read_epoch,
+                        budget,
+                    )
+                    .await?;
+                edge_visits = edge_visits.saturating_add(visits);
+                ensure_limit(
+                    "graph_storage_frontier_edges",
+                    edge_visits,
+                    self.limits.max_query_scan_edges,
+                )?;
+                // An undirected step is an outgoing and an incoming step of
+                // the type; a self-loop is in both lists but is traversed once.
+                let loops_seen_outgoing = *incoming && steps.contains(&(edge_type.clone(), false));
+                if let Some(TrailParallelPairs::BySource {
+                    known,
+                    seeking: seeking @ true,
+                    trusted,
+                }) = parallel_only.get_mut(edge_type.as_str())
+                {
+                    let sources: BTreeSet<VertexId> = if *incoming {
+                        neighbors_of.values().flatten().copied().collect()
+                    } else {
+                        neighbors_of
+                            .iter()
+                            .filter(|(_, neighbors)| !neighbors.is_empty())
+                            .map(|(&end, _)| end)
+                            .collect()
+                    };
+                    let (mut sought, mut starting) = (0_usize, 0_usize);
+                    for src in sources {
+                        if let std::collections::btree_map::Entry::Vacant(slot) = known.entry(src) {
+                            budget.check("cypher_parallel_pairs")?;
+                            let destinations = self
+                                .parallel_pair_destinations(&snapshot, cell_id, edge_type, src)
+                                .await?;
+                            sought += 1;
+                            starting += usize::from(!destinations.is_empty());
+                            slot.insert(destinations);
+                        }
+                    }
+                    // Where many walked sources start pairs, their records are
+                    // read anyway and the seeks only add to it (a type of
+                    // nothing but parallel pairs: 28% fewer queries a second):
+                    // seek no more. Sources already sought keep their answer
+                    // and the rest read every record, so each edge binds the
+                    // same relationships on every step for the whole walk.
+                    if starting * 4 > sought {
+                        *seeking = false;
+                    } else if !*trusted && starting < sought {
+                        // A source without pairs is about to be trusted as
+                        // one relationship per edge: only now are the
+                        // properties looked at. Until then every edge read
+                        // its records, so no edge has bound otherwise.
+                        if self
+                            .edge_type_has_structural_properties(&snapshot, cell_id, edge_type)
+                            .await?
+                        {
+                            *seeking = false;
+                        } else {
+                            *trusted = true;
+                        }
+                    }
+                }
+                if records_needed[step] && latest_snapshot {
+                    let pairs = level_pairs(
+                        &trails,
+                        &neighbors_of,
+                        *incoming,
+                        loops_seen_outgoing,
+                        |pair| {
+                            reads_records(&parallel_only, step, pair)
+                                && !edge_relationships.contains_key(&(step, pair.0, pair.1))
+                        },
+                    );
+                    // A level of a few edges reads them one by one, below:
+                    // the level read opens a cursor per key family, which
+                    // costs more than a few point reads (LME `paths`, mostly
+                    // two-edge walks: p50 0.81 -> 0.95 ms with every level
+                    // batched, for less storage work).
+                    if pairs.values().map(BTreeSet::len).sum::<usize>()
+                        > TRAIL_LEVEL_BATCH_MIN_PAIRS
+                    {
+                        self.read_level_relationships(
+                            &snapshot,
+                            cell_id,
+                            edge,
+                            (step, edge_type, *incoming),
+                            compiled.is_some(),
+                            read_epoch,
+                            pairs,
+                            &mut edge_relationships,
+                            budget,
+                        )
+                        .await?;
+                    }
+                }
+                for trail in &trails {
+                    for &neighbor in neighbors_of.get(&trail.end).into_iter().flatten() {
+                        if loops_seen_outgoing && neighbor == trail.end {
+                            continue;
+                        }
+                        let (src, dst) = if *incoming {
+                            (neighbor, trail.end)
+                        } else {
+                            (trail.end, neighbor)
+                        };
+                        if let std::collections::btree_map::Entry::Vacant(slot) =
+                            edge_relationships.entry((step, src, dst))
+                        {
+                            let relationships = if reads_records(&parallel_only, step, (src, dst)) {
+                                self.relationships_for_edge_at(
+                                    cell_id, edge_type, src, dst, read_epoch, budget,
+                                )
+                                .await?
+                                .into_iter()
+                                .filter(|(_, metadata)| {
+                                    relationship_metadata_matches(metadata, edge)
+                                })
+                                .collect()
+                            } else {
+                                vec![(
+                                    BoundRelationship {
+                                        edge_type: edge_type.as_str().into(),
+                                        src,
+                                        dst,
+                                        relationship_id: None,
+                                    },
+                                    EdgeMetadata::default(),
+                                )]
+                            };
+                            slot.insert(relationships);
+                        }
+                        for (relationship, metadata) in &edge_relationships[&(step, src, dst)] {
+                            budget.check("cypher_trail_step")?;
+                            if trail
+                                .relationships
+                                .iter()
+                                .any(|(used, _)| used == relationship)
+                            {
+                                continue;
+                            }
+                            let mut relationships = trail.relationships.clone();
+                            relationships.push((relationship.clone(), metadata.clone()));
+                            next.push(Trail {
+                                src: trail.src,
+                                end: neighbor,
+                                relationships,
+                            });
+                        }
+                    }
+                }
+            }
+            self.ensure_query_intermediate_rows("cypher_trails", next.len())?;
+            if unbounded && level == levels && !next.is_empty() {
+                return Err(GraphError::AdmissionRejected {
+                    operation: "cypher_unbounded_traversal_hops",
+                    actual: u64::from(level) + 1,
+                    limit: u64::from(levels),
+                });
+            }
+            if level >= u16::from(min_hops) {
+                for trail in &next {
+                    if let Some(row) = emit(trail)? {
+                        self.push_binding_row(&mut found, row, "cypher_trail_rows")?;
+                    }
+                }
+            }
+            trails = next;
+        }
+        self.ensure_query_scan_edges("cypher_reachable_edge_visits", edge_visits)?;
+        for mut row in found {
+            budget.check("cypher_trail_rows")?;
+            self.hydrate_binding_metadata(
+                cell_id,
+                read_epoch,
+                &mut row,
+                &mut metadata_cache,
+                budget,
+                &[&edge.src, &edge.dst],
+            )
+            .await?;
+            if row_matches_node(&row, &edge.src)? && row_matches_node(&row, &edge.dst)? {
+                self.push_binding_row(&mut rows, row, "cypher_reachable_rows")?;
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The relationships of one trail level's edges, read together: each
+    /// edge was its own `relationships_for_edge_at`, a fresh storage scan
+    /// plus point reads, one after another (ERB `paths`: 87 % of a 4.3 s
+    /// two-hop walk from a nine-edge seed, ~1.6 ms per edge). An outgoing
+    /// step visits every out-edge of each frontier vertex, so it reads each
+    /// source's whole record list; an incoming step reads just its pairs.
+    /// Latest snapshot only (`relationships_for_edge` reads older ones'
+    /// metadata as of the epoch). Rows are `relationships_for_edge`'s: the
+    /// records plus a structural row with metadata, or the structural row.
+    /// Its existence check is implied for neighbours read from storage (the
+    /// same keys) and kept for a compiled topology's.
+    #[cfg(feature = "opencypher")]
+    #[allow(clippy::too_many_arguments)]
+    async fn read_level_relationships(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        edge: &RowEdgePattern,
+        (step, edge_type, incoming): (usize, &str, bool),
+        neighbors_compiled: bool,
+        read_epoch: StorageSequence,
+        pairs: BTreeMap<VertexId, BTreeSet<VertexId>>,
+        edge_relationships: &mut TrailEdgeRelationships,
+        budget: &QueryBudget,
+    ) -> Result<()> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        self.operation_metrics
+            .query_batched_expansions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let sources: Vec<VertexId> = pairs.keys().copied().collect();
+        // Chunks bound the records held at once to a chunk's sources.
+        for chunk in sources.chunks(LEVEL_RELATIONSHIP_SOURCES) {
+            budget.check("cypher_trail_level_records")?;
+            let read = if incoming {
+                let wanted: Vec<(VertexId, VertexId)> = chunk
+                    .iter()
+                    .flat_map(|src| pairs[src].iter().map(move |dst| (*src, *dst)))
+                    .collect();
+                self.source_relationship_rows_for_pairs(
+                    snapshot, cell_id, edge_type, &wanted, budget,
+                )
+                .await?
+            } else {
+                self.source_relationship_rows_for(snapshot, cell_id, edge_type, chunk, budget)
+                    .await?
+            };
+            let exists: BTreeSet<(VertexId, VertexId)> = if neighbors_compiled && !incoming {
+                // An outgoing step's pairs are each source's whole list, so
+                // one storage read of the lists (as a walk without a compiled
+                // topology does, at this snapshot) checks them all: per pair
+                // it was a fresh snapshot and a get, ~7k a query (ERB paths).
+                self.out_neighbors_for_sources(snapshot, cell_id, edge_type, chunk, read_epoch)
+                    .await?
+                    .into_iter()
+                    .zip(chunk)
+                    .flat_map(|(dsts, &src)| dsts.into_iter().map(move |dst| (src, dst)))
+                    .collect()
+            } else if neighbors_compiled {
+                let wanted: Vec<(VertexId, VertexId)> = chunk
+                    .iter()
+                    .flat_map(|src| pairs[src].iter().map(move |dst| (*src, *dst)))
+                    .collect();
+                stream::iter(wanted)
+                    .map(|(src, dst)| async move {
+                        Ok::<_, GraphError>(
+                            self.edge_exists(cell_id, edge_type, src, dst)
+                                .await?
+                                .then_some((src, dst)),
+                        )
+                    })
+                    .buffered(STORAGE_FRONTIER_READ_CONCURRENCY)
+                    .try_filter_map(|found| async move { Ok(found) })
+                    .try_collect()
+                    .await?
+            } else {
+                BTreeSet::new()
+            };
+            for rows in read {
+                for &dst in &pairs[&rows.src] {
+                    let relationships = if neighbors_compiled && !exists.contains(&(rows.src, dst))
+                    {
+                        Vec::new()
+                    } else {
+                        rows.rows(edge_type, dst)
+                            .into_iter()
+                            .filter(|(_, metadata)| relationship_metadata_matches(metadata, edge))
+                            .collect()
+                    };
+                    edge_relationships.insert((step, rows.src, dst), relationships);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `edge_type`'s parallel pairs (`keys::parallel_pair`) as `(src, dst)` to
+    /// their relationship count, read through `snapshot` (`Exact`).
+    /// `Untrusted` when the pairs are not known exact (both ready marks:
+    /// every writer sets them together, but a store with only one, from a
+    /// partial backfill or an older layout, trusts neither) or a structural
+    /// edge carries properties (a row beside its records). `TooMany` past
+    /// `limit` pairs, not read whole, and before the properties are looked
+    /// at: a pair found is one, but an absence is trusted only once
+    /// `edge_type_has_structural_properties` says there are none (a seek
+    /// the caller makes only when the absence would be used).
+    #[cfg(feature = "opencypher")]
+    async fn parallel_pairs(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        edge_type: &str,
+        limit: usize,
+        budget: &QueryBudget,
+    ) -> Result<ParallelPairs> {
+        for ready in [
+            keys::parallel_pairs_ready(cell_id),
+            keys::parallel_relationship_counts_ready(cell_id),
+        ] {
+            if snapshot
+                .get_with_options(ready.as_bytes(), &remote_read_options())
+                .await?
+                .is_none()
+            {
+                return Ok(ParallelPairs::Untrusted);
+            }
+        }
+        // How many pairs there are, from the counter every write keeps: past
+        // `limit` they are not read. A type of nothing but parallel pairs
+        // read 4,096 of them per query only to give up (3.5x slower than
+        // before the pairs were used at all).
+        let count_key = keys::parallel_relationship_count(cell_id, edge_type);
+        if let Some(value) = snapshot
+            .get_with_options(count_key.as_bytes(), &remote_read_options())
+            .await?
+        {
+            if decode_u64(&count_key, &value)? > limit as u64 {
+                return Ok(ParallelPairs::TooMany);
+            }
+        }
+        if self
+            .edge_type_has_structural_properties(snapshot, cell_id, edge_type)
+            .await?
+        {
+            return Ok(ParallelPairs::Untrusted);
+        }
+        let prefix = keys::parallel_pair_type_prefix(cell_id, edge_type);
+        let mut iter = snapshot
+            .scan_prefix_with_options(prefix.as_bytes(), .., &remote_scan_options())
+            .await?;
+        let mut pairs = BTreeMap::new();
+        while let Some(kv) = iter.next().await? {
+            budget.check("cypher_parallel_pairs")?;
+            if pairs.len() >= limit {
+                return Ok(ParallelPairs::TooMany);
+            }
+            let key = String::from_utf8_lossy(&kv.key).into_owned();
+            let count = decode_u64(&key, &kv.value)?;
+            let mut ends = key
+                .strip_prefix(prefix.as_str())
+                .unwrap_or_default()
+                .split('/')
+                .map(str::parse::<VertexId>);
+            let (Some(Ok(src)), Some(Ok(dst))) = (ends.next(), ends.next()) else {
+                return Err(GraphError::CorruptValue {
+                    key,
+                    reason: "parallel pair key has no source and destination".to_string(),
+                });
+            };
+            pairs.insert((src, dst), count);
+        }
+        Ok(ParallelPairs::Exact(pairs))
+    }
+
+    /// Whether a structural edge of `edge_type` carries properties: a row
+    /// beside its records, so its relationships are not its pairs alone.
+    #[cfg(feature = "opencypher")]
+    async fn edge_type_has_structural_properties(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        edge_type: &str,
+    ) -> Result<bool> {
+        let properties = keys::edge_metadata_type_prefix(cell_id, edge_type);
+        Ok(snapshot
+            .scan_prefix_with_options(properties.as_bytes(), .., &remote_scan_options())
+            .await?
+            .next()
+            .await?
+            .is_some())
+    }
+
+    /// The destinations of the parallel pairs `src` starts, of `edge_type`:
+    /// one seek. A pair found is one; an absence is trusted only as
+    /// `parallel_pairs`' `TooMany` says.
+    #[cfg(feature = "opencypher")]
+    async fn parallel_pair_destinations(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        edge_type: &str,
+        src: VertexId,
+    ) -> Result<BTreeSet<VertexId>> {
+        let prefix = keys::parallel_pair_source_prefix(cell_id, edge_type, src);
+        let mut iter = snapshot
+            .scan_prefix_with_options(prefix.as_bytes(), .., &remote_scan_options())
+            .await?;
+        let mut destinations = BTreeSet::new();
+        while let Some(kv) = iter.next().await? {
+            let key = String::from_utf8_lossy(&kv.key).into_owned();
+            let Some(Ok(dst)) = key
+                .strip_prefix(prefix.as_str())
+                .map(str::parse::<VertexId>)
+            else {
+                return Err(GraphError::CorruptValue {
+                    key,
+                    reason: "parallel pair key has no destination".to_string(),
+                });
+            };
+            destinations.insert(dst);
+        }
+        Ok(destinations)
+    }
+
+    /// Per vertex, the relationships of `edge_type`'s parallel pairs beyond
+    /// one each, at the pairs' source (`outgoing`) or destination: what a
+    /// degree counter of structural edges misses. `None` unless
+    /// `parallel_pairs` is `Exact`.
+    #[cfg(feature = "opencypher")]
+    async fn parallel_pair_extras(
+        &self,
+        snapshot: &GraphStorageSnapshot,
+        cell_id: &str,
+        edge_type: &str,
+        outgoing: bool,
+        limit: usize,
+        budget: &QueryBudget,
+    ) -> Result<Option<BTreeMap<VertexId, u64>>> {
+        let ParallelPairs::Exact(pairs) = self
+            .parallel_pairs(snapshot, cell_id, edge_type, limit, budget)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let mut extra = BTreeMap::<VertexId, u64>::new();
+        for ((src, dst), count) in pairs {
+            *extra.entry(if outgoing { src } else { dst }).or_default() += count.saturating_sub(1);
+        }
+        Ok(Some(extra))
+    }
+
+    /// Each vertex's count of `edge_type` relationships out of it (or into
+    /// it), from the degree counters: a structural edge each, plus each
+    /// parallel pair's extra relationships. Vertices with none are left out;
+    /// with `members`, only those. `None` where the counters are not exactly
+    /// the match count, under the rules of `degree_count_answers`: committed
+    /// data at the latest snapshot, no out-edge segments, exact parallel
+    /// pairs, and the reverse index for incoming.
+    #[cfg(feature = "opencypher")]
+    async fn counted_degrees(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+        outgoing: bool,
+        members: Option<&[VertexId]>,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+    ) -> Result<Option<Vec<(VertexId, u64)>>> {
+        if !GraphStore::reads_committed_only()
+            || (!outgoing && !self.writes_reverse_index())
+            || !self.snapshot_is_latest(read_epoch).await?
+        {
+            return Ok(None);
+        }
+        let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
+        let storage = snapshot.storage_snapshot.as_ref();
+        if self.has_out_segments(storage, cell_id, edge_type).await? {
+            return Ok(None);
+        }
+        let extra = if self
+            .relationship_multiplicity_needs_records(cell_id, edge_type)
+            .await?
+        {
+            match self
+                .parallel_pair_extras(
+                    storage,
+                    cell_id,
+                    edge_type,
+                    outgoing,
+                    self.limits.max_query_index_candidates,
+                    budget,
+                )
+                .await?
+            {
+                Some(extra) => extra,
+                None => return Ok(None),
+            }
+        } else {
+            BTreeMap::new()
+        };
+        let counters = self
+            .degree_counters(cell_id, edge_type, outgoing, budget)
+            .await?;
+        let mut degrees = Vec::new();
+        for (vertex, counter) in counters.iter() {
+            if members.is_some_and(|members| members.binary_search(vertex).is_err()) {
+                continue;
+            }
+            let degree = counter.saturating_add(extra.get(vertex).copied().unwrap_or(0));
+            if degree > 0 {
+                degrees.push((*vertex, degree));
+            }
+        }
+        Ok(Some(degrees))
+    }
+
+    /// Every vertex's `edge_type` degree counter, out (or in), memoised per
+    /// sequence as `scan_vertex_label_index_at` memoises a label.
+    #[cfg(feature = "opencypher")]
+    async fn degree_counters(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+        outgoing: bool,
+        budget: &QueryBudget,
+    ) -> Result<Arc<Vec<(VertexId, u64)>>> {
+        let memo = self.db.memo_sequence().await?;
+        let key = (cell_id.to_string(), edge_type.to_string(), outgoing);
+        if let Some(sequence) = memo {
+            let hit = self
+                .degree_scan_memo
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .filter(|(at, _)| *at == sequence)
+                .map(|(_, counters)| Arc::clone(counters));
+            if let Some(counters) = hit {
+                return Ok(counters);
+            }
+        }
+        let prefix = if outgoing {
+            keys::degree_out_prefix(cell_id, edge_type)
+        } else {
+            keys::degree_in_prefix(cell_id, edge_type)
+        };
+        let mut counters = Vec::new();
+        let mut iter = self.scan_remote_prefix(&prefix).await?;
+        while let Some(kv) = iter.next().await? {
+            budget.check("cypher_counted_degrees")?;
+            let key = String::from_utf8_lossy(&kv.key).into_owned();
+            let Some(vertex) = key
+                .rsplit('/')
+                .next()
+                .and_then(|vertex| vertex.parse::<VertexId>().ok())
+            else {
+                continue;
+            };
+            counters.push((vertex, decode_u64(&key, &kv.value)?));
+        }
+        let counters = Arc::new(counters);
+        if let Some(sequence) = memo {
+            if self.db.snapshot().await?.seq() == sequence {
+                let mut memo = self
+                    .degree_scan_memo
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                crate::core::state::memo_insert(&mut memo, key, sequence, Arc::clone(&counters));
+            }
+        }
+        Ok(counters)
+    }
+
+    /// `COUNT { (n)-[:T]->() }` / `COUNT { (n)<-[:T]-() }` per row, as `n`'s
+    /// degree counter (Neo4j's `getDegree`): one read per distinct `n`
+    /// instead of a subquery each (scale "in-degree hist": 300k of them past
+    /// the 30 s limit). Only where the counter is exactly the match count:
+    /// committed data at the latest snapshot, one row per structural edge
+    /// (no parallel relationships, no structural properties beside records),
+    /// no out-edge segments (which the counters may not cover), and for an
+    /// incoming step the reverse index that keeps `degree_in`. `None`
+    /// otherwise: the subquery runs.
+    #[cfg(feature = "opencypher")]
+    async fn degree_count_answers(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        subquery: &RowSubquery,
+        rows: &[BindingRow],
+        budget: &QueryBudget,
+    ) -> Result<Option<Vec<QueryValue>>> {
+        let Some((edge_type, outgoing, import)) = degree_count_step(subquery) else {
+            return Ok(None);
+        };
+        if !GraphStore::reads_committed_only()
+            || (!outgoing && !self.writes_reverse_index())
+            || !self.snapshot_is_latest(read_epoch).await?
+        {
+            return Ok(None);
+        }
+        let parallel = self
+            .relationship_multiplicity_needs_records(cell_id, edge_type)
+            .await?;
+        let mut vertices = Vec::with_capacity(rows.len());
+        for row in rows {
+            match row.values.get(import) {
+                Some(vertex) if !row.null_values.contains(import) => vertices.push(*vertex),
+                _ => return Ok(None),
+            }
+        }
+        let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
+        let storage = snapshot.storage_snapshot.as_ref();
+        if self.has_out_segments(storage, cell_id, edge_type).await? {
+            return Ok(None);
+        }
+        // Parallel relationships: a counter of structural edges plus each
+        // parallel pair's extra relationships, when the pairs are exact and no
+        // structural edge carries properties (which would add a row).
+        let extra = if parallel {
+            match self
+                .parallel_pair_extras(
+                    storage,
+                    cell_id,
+                    edge_type,
+                    outgoing,
+                    self.limits.max_query_index_candidates,
+                    budget,
+                )
+                .await?
+            {
+                Some(extra) => extra,
+                None => return Ok(None),
+            }
+        } else {
+            BTreeMap::new()
+        };
+        let distinct: Vec<VertexId> = vertices
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let degrees: Vec<u64> = stream::iter(distinct.iter().copied())
+            .map(|vertex| async move {
+                budget.check("cypher_degree_count")?;
+                let key = if outgoing {
+                    keys::degree_out(cell_id, edge_type, vertex)
+                } else {
+                    keys::degree_in(cell_id, edge_type, vertex)
+                };
+                match storage
+                    .get_with_options(key.as_bytes(), &remote_read_options())
+                    .await?
+                {
+                    Some(value) => decode_u64(&key, &value),
+                    None => Ok(0),
+                }
+            })
+            .buffered(STORAGE_FRONTIER_READ_CONCURRENCY)
+            .try_collect()
+            .await?;
+        let by_vertex: BTreeMap<VertexId, u64> = distinct
+            .into_iter()
+            .zip(degrees)
+            .map(|(vertex, degree)| {
+                let extra = extra.get(&vertex).copied().unwrap_or(0);
+                (vertex, degree.saturating_add(extra))
+            })
+            .collect();
+        Ok(Some(
+            vertices
+                .iter()
+                .map(|vertex| QueryValue::Count(by_vertex[vertex]))
+                .collect(),
+        ))
+    }
+
     #[cfg(feature = "opencypher")]
     async fn match_reachable_row_pattern(
         &self,
         cell_id: &str,
         edge: &RowEdgePattern,
-        min_hops: u8,
-        max_hops: u8,
+        steps: &[(String, bool)],
+        hop_range: (u8, u8),
         read_epoch: StorageSequence,
         budget: &QueryBudget,
     ) -> Result<Vec<BindingRow>> {
-        let Some(src) = edge.src.id else {
-            return Err(GraphError::UnsupportedQuery {
-                dialect: "OpenCypher",
-                feature: "variable-length MATCH requires a fixed source id".to_string(),
-            });
+        let candidates = match edge.src.id {
+            Some(src) => Some(vec![src]),
+            None => {
+                self.candidate_vertex_ids(cell_id, &edge.src, read_epoch, budget)
+                    .await?
+            }
         };
-        let (vertices, edge_visits) = self
-            .reachable_vertices_in_hop_range_at(
-                cell_id,
-                &edge.edge_type,
-                src,
-                (min_hops, max_hops),
-                read_epoch,
-                budget,
-            )
-            .await?;
+        let sources = match candidates {
+            Some(sources) => sources,
+            None => {
+                // `(a {id: 5})<-[:T*2]-(b)`: only the far end is pinned. Walk
+                // from it with every step reversed, then turn each relationship
+                // list back to the pattern's left-to-right order.
+                let dst_pinned = edge.dst.id.is_some()
+                    || self
+                        .candidate_vertex_ids(cell_id, &edge.dst, read_epoch, budget)
+                        .await?
+                        .is_some();
+                if dst_pinned {
+                    let mut reversed = edge.clone();
+                    std::mem::swap(&mut reversed.src, &mut reversed.dst);
+                    reversed.reversed = !edge.reversed;
+                    let reversed_steps: Vec<(String, bool)> = steps
+                        .iter()
+                        .map(|(edge_type, incoming)| (edge_type.clone(), !incoming))
+                        .collect();
+                    return Box::pin(self.match_reachable_row_pattern(
+                        cell_id,
+                        &reversed,
+                        &reversed_steps,
+                        hop_range,
+                        read_epoch,
+                        budget,
+                    ))
+                    .await;
+                }
+                // Neither end narrows the walk (`MATCH (a)-[:T*1..2]->(b)`):
+                // it starts at every vertex, Neo4j's AllNodesScan under a
+                // VarLengthExpand, behind the same candidate limit as `MATCH (n)`.
+                // The planner runs such a pattern after any other that could
+                // bind one of its ends.
+                let mut all = self.vertex_record_ids(cell_id, budget).await?;
+                self.ensure_query_index_candidates("cypher_node_candidates", all.len())?;
+                // Keys order ids as text; the frontier cursors need them ascending.
+                all.sort_unstable();
+                all
+            }
+        };
+        if !edge.distinct_endpoints {
+            let mut rows = self
+                .match_trail_row_pattern(
+                    cell_id, edge, steps, &sources, hop_range, read_epoch, budget,
+                )
+                .await?;
+            // Trails list relationships from `src`; the binding lists them
+            // as written.
+            if let (true, Some(binding)) = (edge.reversed, &edge.binding) {
+                for row in &mut rows {
+                    if let Some(QueryValue::List(list)) = row.scalars.get(binding) {
+                        let written = list.iter().rev().cloned().collect();
+                        row.scalars
+                            .insert(binding.clone(), QueryValue::List(written));
+                    }
+                }
+            }
+            return Ok(rows);
+        }
+        let mut reached = Vec::new();
+        let mut edge_visits = 0_u64;
+        if sources.len() > 1 {
+            (reached, edge_visits) = self
+                .reachable_from_sources(cell_id, steps, &sources, hop_range, read_epoch, budget)
+                .await?;
+        }
+        let single_source = if sources.len() == 1 {
+            sources
+        } else {
+            Vec::new()
+        };
+        for src in single_source {
+            let (vertices, visits) = match steps {
+                [(edge_type, false)] if hop_range.1 != UNBOUNDED_HOPS => {
+                    self.reachable_vertices_in_hop_range_at(
+                        cell_id, edge_type, src, hop_range, read_epoch, budget,
+                    )
+                    .await?
+                }
+                _ => {
+                    self.reachable_over_steps(cell_id, steps, src, hop_range, read_epoch, budget)
+                        .await?
+                }
+            };
+            edge_visits = edge_visits.saturating_add(visits);
+            reached.extend(vertices.into_iter().map(|dst| (src, dst)));
+        }
         budget.check("cypher_reachable")?;
         self.ensure_query_scan_edges("cypher_reachable_edge_visits", edge_visits)?;
-        self.ensure_query_intermediate_rows("cypher_reachable_rows", vertices.len())?;
-        let mut rows = Vec::with_capacity(vertices.len());
+        self.ensure_query_intermediate_rows("cypher_reachable_rows", reached.len())?;
+        let mut rows = Vec::with_capacity(reached.len());
         let mut metadata_cache = BTreeMap::new();
         let mut edge_metadata_cache = BTreeMap::new();
-        for dst in vertices {
+        for (src, dst) in reached {
             budget.check("cypher_reachable_rows")?;
             if matches!(edge.dst.id, Some(fixed_dst) if fixed_dst != dst) {
                 continue;
@@ -4004,6 +12709,7 @@ impl GraphShard {
                     &mut row,
                     &mut metadata_cache,
                     budget,
+                    &[&edge.src, &edge.dst],
                 )
                 .await?;
                 self.hydrate_row_relationship_metadata(
@@ -4031,25 +12737,64 @@ impl GraphShard {
         read_epoch: StorageSequence,
         budget: &QueryBudget,
     ) -> Result<Option<Vec<VertexId>>> {
+        Ok(self
+            .proven_candidate_vertex_ids(cell_id, pattern, read_epoch, budget)
+            .await?
+            .map(|(vertices, _)| vertices))
+    }
+
+    /// The candidates, and the part of `pattern` they still have to be checked
+    /// against: a label scan proves the label it scanned and a property seek
+    /// the value it sought, so a node constrained by nothing else matches
+    /// every candidate without a metadata read.
+    #[cfg(feature = "opencypher")]
+    async fn proven_candidate_vertex_ids(
+        &self,
+        cell_id: &str,
+        pattern: &RowNodePattern,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+    ) -> Result<Option<(Vec<VertexId>, RowNodePattern)>> {
         budget.check("cypher_candidate_vertices")?;
         let access = self
             .best_row_node_access_with_stats(cell_id, pattern, &BTreeSet::new())
             .await?;
-        match access {
-            RowQueryAccess::VertexIdSeek => Ok(pattern.id.map(|id| vec![id])),
+        let mut unproven = pattern.clone();
+        if access_proves_pattern(pattern, &access) {
+            strip_proven_constraints(&mut unproven, pattern);
+        }
+        let vertices = match access {
+            // An id names a vertex only if it has one: an id seek checks.
+            RowQueryAccess::VertexIdSeek => match pattern.id {
+                Some(id) => Ok(Some(
+                    self.existing_vertex_ids(cell_id, read_epoch, vec![id], budget)
+                        .await?,
+                )),
+                None => Ok(None),
+            },
             RowQueryAccess::VertexPropertyIndex { property } => {
-                let Some(value) = pattern.properties.get(&property) else {
-                    return Err(GraphError::CorruptValue {
+                if let Some(value) = pattern.properties.get(&property) {
+                    Ok(Some(
+                        self.scan_vertex_property_index_at(
+                            cell_id, &property, value, read_epoch, budget,
+                        )
+                        .await?,
+                    ))
+                } else if let Some(seek) = pattern
+                    .seeks
+                    .iter()
+                    .find(|seek| seek.property() == property)
+                {
+                    Ok(Some(
+                        self.seek_vertex_candidates(cell_id, seek, read_epoch, budget)
+                            .await?,
+                    ))
+                } else {
+                    Err(GraphError::CorruptValue {
                         key: format!("cell/{cell_id}/query/node-access/{property}"),
                         reason: "optimizer selected missing vertex property".to_string(),
-                    });
-                };
-                Ok(Some(
-                    self.scan_vertex_property_index_at(
-                        cell_id, &property, value, read_epoch, budget,
-                    )
-                    .await?,
-                ))
+                    })
+                }
             }
             RowQueryAccess::VertexLabelScan { label } => Ok(Some(
                 self.scan_vertex_label_index_at(cell_id, &label, read_epoch, budget)
@@ -4065,7 +12810,8 @@ impl GraphShard {
                 key: format!("cell/{cell_id}/query/node-access"),
                 reason: "optimizer selected edge access for node pattern".to_string(),
             }),
-        }
+        }?;
+        Ok(vertices.map(|vertices| (vertices, unproven)))
     }
 
     #[cfg(feature = "opencypher")]
@@ -4077,11 +12823,66 @@ impl GraphShard {
         _budget: &QueryBudget,
     ) -> Result<VertexMetadata> {
         validate_component("cell_id", cell_id)?;
-        let key = keys::vertex(cell_id, vertex_id);
-        match self.read_remote(&key).await? {
-            Some(value) => decode_vertex_metadata(&key, &value),
-            None => Ok(VertexMetadata::default()),
+        #[cfg(feature = "opencypher")]
+        let shared = QueryVertexMetadata::in_write_match();
+        #[cfg(feature = "opencypher")]
+        if shared {
+            if let Some(Some(cached)) =
+                QueryVertexMetadata::with_active(|cache| cache.get(&vertex_id).cloned())
+            {
+                return Ok((*cached).clone());
+            }
         }
+        // The cross-query memo (`recall_vertex_records`), inside a scoped
+        // snapshot or transaction only: there the sequence costs nothing to
+        // read, where an unscoped snapshot registers with the store.
+        #[cfg(feature = "opencypher")]
+        let memo_sequence = if !shared && !crate::core::state::reads_durable_store() {
+            self.db.memo_sequence().await?
+        } else {
+            None
+        };
+        #[cfg(feature = "opencypher")]
+        if let Some(sequence) = memo_sequence {
+            let memo = self
+                .vertex_record_memo
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if memo.holds(cell_id, sequence) {
+                if let Some((metadata, None)) = memo.entries.get(&vertex_id) {
+                    return Ok((**metadata).clone());
+                }
+            }
+        }
+        let key = keys::vertex(cell_id, vertex_id);
+        let metadata = match self.read_remote(&key).await? {
+            Some(value) => {
+                let metadata = decode_vertex_metadata(&key, &value)?;
+                #[cfg(feature = "opencypher")]
+                if shared {
+                    QueryVertexMetadata::remember_present(vertex_id, &metadata);
+                }
+                metadata
+            }
+            None => VertexMetadata::default(),
+        };
+        #[cfg(feature = "opencypher")]
+        if let Some(sequence) = memo_sequence {
+            if self.db.snapshot().await?.seq() == sequence {
+                let mut memo = self
+                    .vertex_record_memo
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if memo.holds(cell_id, sequence)
+                    || memo.admit(cell_id, sequence)
+                        && memo.entries.len() < crate::core::state::VertexRecordMemo::MAX_ENTRIES
+                {
+                    memo.entries
+                        .insert(vertex_id, (Arc::new(metadata.clone()), None));
+                }
+            }
+        }
+        Ok(metadata)
     }
 
     #[cfg(feature = "opencypher")]
@@ -4193,8 +12994,30 @@ impl GraphShard {
         read_epoch: StorageSequence,
         budget: &QueryBudget,
     ) -> Result<Vec<(BoundRelationship, EdgeMetadata)>> {
+        self.relationships_for_edge(cell_id, edge_type, src, dst, read_epoch, budget)
+            .await
+    }
+
+    #[cfg(feature = "opencypher")]
+    #[allow(clippy::too_many_arguments)]
+    async fn relationships_for_edge(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+        src: VertexId,
+        dst: VertexId,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+    ) -> Result<Vec<(BoundRelationship, EdgeMetadata)>> {
         let cache_key = RelationshipRowsCacheKey::new(cell_id, edge_type, src, dst, read_epoch);
-        if let Some(cached) = self.relationship_rows_cache.lock().await.get(&cache_key) {
+        if let Some(cached) = if GraphStore::reads_committed_only() {
+            self.relationship_rows_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&cache_key)
+        } else {
+            None
+        } {
             self.cache_metrics
                 .record_hit(GraphCacheKind::RelationshipRows);
             return Ok(relationship_rows_from_cache_value(
@@ -4204,8 +13027,7 @@ impl GraphShard {
         self.cache_metrics
             .record_miss(GraphCacheKind::RelationshipRows);
 
-        let current_epoch = self.current_epoch(cell_id).await?;
-        let latest_snapshot = read_epoch == current_epoch;
+        let latest_snapshot = read_epoch == self.current_epoch(cell_id).await?;
         let structural_exists = if latest_snapshot {
             self.edge_exists(cell_id, edge_type, src, dst).await?
         } else {
@@ -4217,14 +13039,19 @@ impl GraphShard {
             let resident_bytes = cache_key
                 .estimated_resident_bytes()
                 .saturating_add(cache_value.estimated_resident_bytes());
-            self.relationship_rows_cache.lock().await.insert_sized(
-                cache_key,
-                cache_value,
-                cell_id.to_string(),
-                false,
-                resident_bytes,
-                &self.cache_metrics,
-            );
+            if self.db.cacheable_at(read_epoch) {
+                self.relationship_rows_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert_sized(
+                        cache_key,
+                        cache_value,
+                        cell_id.to_string(),
+                        false,
+                        resident_bytes,
+                        &self.cache_metrics,
+                    );
+            }
             return Ok(Vec::new());
         }
 
@@ -4238,7 +13065,7 @@ impl GraphShard {
             let record = decode_relationship_record(&key, &kv.value)?;
             saw_live_relationship_record = true;
             let relationship = BoundRelationship {
-                edge_type: record.edge_type,
+                edge_type: record.edge_type.into(),
                 src: record.src,
                 dst: record.dst,
                 relationship_id: Some(record.relationship_id),
@@ -4259,7 +13086,7 @@ impl GraphShard {
             if !structural_metadata.properties.is_empty() {
                 rows.push((
                     BoundRelationship {
-                        edge_type: edge_type.to_string(),
+                        edge_type: edge_type.to_string().into(),
                         src,
                         dst,
                         relationship_id: None,
@@ -4274,7 +13101,7 @@ impl GraphShard {
                 .await?;
             rows.push((
                 BoundRelationship {
-                    edge_type: edge_type.to_string(),
+                    edge_type: edge_type.to_string().into(),
                     src,
                     dst,
                     relationship_id: None,
@@ -4286,30 +13113,20 @@ impl GraphShard {
         let resident_bytes = cache_key
             .estimated_resident_bytes()
             .saturating_add(cache_value.estimated_resident_bytes());
-        self.relationship_rows_cache.lock().await.insert_sized(
-            cache_key,
-            cache_value,
-            cell_id.to_string(),
-            false,
-            resident_bytes,
-            &self.cache_metrics,
-        );
+        if self.db.cacheable_at(read_epoch) {
+            self.relationship_rows_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert_sized(
+                    cache_key,
+                    cache_value,
+                    cell_id.to_string(),
+                    false,
+                    resident_bytes,
+                    &self.cache_metrics,
+                );
+        }
         Ok(rows)
-    }
-
-    #[cfg(feature = "opencypher")]
-    async fn source_relationship_id_bindings_at(
-        &self,
-        cell_id: &str,
-        edge: &RowEdgePattern,
-        src: VertexId,
-        read_epoch: StorageSequence,
-        budget: &QueryBudget,
-    ) -> Result<Vec<BindingRow>> {
-        let cached = self
-            .source_relationship_dsts_at(cell_id, edge, src, read_epoch, budget)
-            .await?;
-        source_relationship_id_bindings_from_dsts(edge, src, cached.as_slice(), self, budget)
     }
 
     #[cfg(feature = "opencypher")]
@@ -4323,12 +13140,14 @@ impl GraphShard {
     ) -> Result<Arc<Vec<VertexId>>> {
         let cache_key =
             SourceRelationshipRowsCacheKey::new(cell_id, &edge.edge_type, src, read_epoch);
-        if let Some(cached) = self
-            .source_relationship_rows_cache
-            .lock()
-            .await
-            .get(&cache_key)
-        {
+        if let Some(cached) = if GraphStore::reads_committed_only() {
+            self.source_relationship_rows_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&cache_key)
+        } else {
+            None
+        } {
             self.cache_metrics
                 .record_hit(GraphCacheKind::RelationshipRows);
             return Ok(cached);
@@ -4365,17 +13184,19 @@ impl GraphShard {
         }
         let cached = Arc::new(dsts);
         let resident_bytes = source_relationship_rows_resident_bytes(&cache_key, &cached);
-        self.source_relationship_rows_cache
-            .lock()
-            .await
-            .insert_sized(
-                cache_key,
-                Arc::clone(&cached),
-                cell_id.to_string(),
-                false,
-                resident_bytes,
-                &self.cache_metrics,
-            );
+        if self.db.cacheable_at(read_epoch) {
+            self.source_relationship_rows_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert_sized(
+                    cache_key,
+                    Arc::clone(&cached),
+                    cell_id.to_string(),
+                    false,
+                    resident_bytes,
+                    &self.cache_metrics,
+                );
+        }
         Ok(cached)
     }
 
@@ -4449,7 +13270,7 @@ impl GraphShard {
         {
             rows.push((
                 BoundRelationship {
-                    edge_type: edge_type.to_string(),
+                    edge_type: edge_type.to_string().into(),
                     src,
                     dst,
                     relationship_id: None,
@@ -4479,12 +13300,14 @@ impl GraphShard {
         let cache_key = RelationshipPropertyRowsCacheKey::new(
             cell_id, edge_type, src, dst, property, encoded, read_epoch,
         );
-        if let Some(cached) = self
-            .relationship_property_rows_cache
-            .lock()
-            .await
-            .get(&cache_key)
-        {
+        if let Some(cached) = if GraphStore::reads_committed_only() {
+            self.relationship_property_rows_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&cache_key)
+        } else {
+            None
+        } {
             self.cache_metrics
                 .record_hit(GraphCacheKind::RelationshipPropertyRows);
             return Ok(relationship_rows_from_cache_value(
@@ -4512,7 +13335,7 @@ impl GraphShard {
         for relationship_id in relationship_ids {
             budget.check("cypher_relationship_property_edge_candidates")?;
             let relationship = BoundRelationship {
-                edge_type: edge_type.to_string(),
+                edge_type: edge_type.to_string().into(),
                 src,
                 dst,
                 relationship_id: Some(relationship_id),
@@ -4538,17 +13361,19 @@ impl GraphShard {
         let resident_bytes = cache_key
             .estimated_resident_bytes()
             .saturating_add(cache_value.estimated_resident_bytes());
-        self.relationship_property_rows_cache
-            .lock()
-            .await
-            .insert_sized(
-                cache_key,
-                cache_value,
-                cell_id.to_string(),
-                false,
-                resident_bytes,
-                &self.cache_metrics,
-            );
+        if self.db.cacheable_at(read_epoch) {
+            self.relationship_property_rows_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert_sized(
+                    cache_key,
+                    cache_value,
+                    cell_id.to_string(),
+                    false,
+                    resident_bytes,
+                    &self.cache_metrics,
+                );
+        }
         Ok(rows)
     }
 
@@ -4625,6 +13450,55 @@ impl GraphShard {
         validate_component("cell_id", cell_id)?;
         validate_component("edge_type", edge_type)?;
         validate_component("property", property)?;
+        // The same index entries at the same sequence: a seed's selectivity
+        // check and the seed itself read them once (`label_scan_memo`).
+        let memo = self.db.memo_sequence().await?;
+        let key = (
+            cell_id.to_string(),
+            edge_type.to_string(),
+            property.to_string(),
+            format!("{value:?}"),
+        );
+        if let Some(sequence) = memo {
+            let hit = self
+                .edge_index_memo
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .filter(|(at, _)| *at == sequence)
+                .map(|(_, pairs)| Arc::clone(pairs));
+            if let Some(pairs) = hit {
+                self.ensure_query_index_candidates(
+                    "cypher_edge_property_index_candidates",
+                    pairs.len(),
+                )?;
+                return Ok(pairs.as_ref().clone());
+            }
+        }
+        let edges = self
+            .scan_edge_property_index_uncached(cell_id, edge_type, property, value, budget)
+            .await?;
+        if let Some(sequence) = memo {
+            if self.db.snapshot().await?.seq() == sequence {
+                let mut memo = self
+                    .edge_index_memo
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                crate::core::state::memo_insert(&mut memo, key, sequence, Arc::new(edges.clone()));
+            }
+        }
+        Ok(edges)
+    }
+
+    #[cfg(feature = "opencypher")]
+    async fn scan_edge_property_index_uncached(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+        property: &str,
+        value: &VertexPropertyValue,
+        budget: &QueryBudget,
+    ) -> Result<Vec<(VertexId, VertexId)>> {
         let mut edges = BTreeSet::<(VertexId, VertexId)>::new();
         for encoded in equivalent_property_index_keys(value) {
             for edge in self
@@ -4770,8 +13644,47 @@ impl GraphShard {
     ) -> Result<Vec<VertexId>> {
         validate_component("cell_id", cell_id)?;
         validate_component("label", label)?;
-        self.scan_vertex_label_index_current(cell_id, label, budget)
-            .await
+        // The same label at the same sequence is the same members: a repeated
+        // scan of 50k cost ~40 ms, most of a label-scan query, each time.
+        let memo = self.db.memo_sequence().await?;
+        let key = (cell_id.to_string(), label.to_string());
+        if let Some(sequence) = memo {
+            let hit = self
+                .label_scan_memo
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .filter(|(at, _)| *at == sequence)
+                .map(|(_, members)| Arc::clone(members));
+            if let Some(members) = hit {
+                budget.check("cypher_vertex_label_index")?;
+                self.ensure_query_index_candidates(
+                    "cypher_vertex_label_index_candidates",
+                    members.len(),
+                )?;
+                return Ok(members.as_ref().clone());
+            }
+        }
+        let vertices = self
+            .scan_vertex_label_index_current(cell_id, label, budget)
+            .await?;
+        // Kept only if nothing became durable during the scan: then it read
+        // exactly `sequence`.
+        if let Some(sequence) = memo {
+            if self.db.snapshot().await?.seq() == sequence {
+                let mut memo = self
+                    .label_scan_memo
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                crate::core::state::memo_insert(
+                    &mut memo,
+                    key,
+                    sequence,
+                    Arc::new(vertices.clone()),
+                );
+            }
+        }
+        Ok(vertices)
     }
 
     #[cfg(feature = "opencypher")]
@@ -4809,6 +13722,20 @@ impl GraphShard {
         validate_component("cell_id", cell_id)?;
         validate_component("property", property)?;
         let mut vertices = BTreeSet::<VertexId>::new();
+        // A node whose `id` is the integer N is the vertex N, which stores no
+        // `id` (its identity is the value): the index holds only the nodes
+        // that store one (text ids, and integer ids another node held first).
+        if property == "id" {
+            if let Some(id) = integer_id_value(value) {
+                vertices.extend(
+                    self.existing_vertex_ids(cell_id, _read_epoch, vec![id], budget)
+                        .await?,
+                );
+                if !self.integer_ids_shared_in_query(cell_id).await? {
+                    return Ok(vertices.into_iter().collect());
+                }
+            }
+        }
         for encoded in equivalent_property_index_keys(value) {
             for vertex_id in self
                 .scan_vertex_property_index_current(cell_id, property, &encoded, budget)
@@ -4822,6 +13749,316 @@ impl GraphShard {
             }
         }
         Ok(vertices.into_iter().collect())
+    }
+
+    /// The ids among `ids` that are vertices: those with a vertex record.
+    /// Every vertex has one — an edge's write gives its endpoints one too
+    /// (`ensure_vertex_records_txn`) — so an id seek checks this instead of
+    /// answering with whatever id it was asked for.
+    #[cfg(feature = "opencypher")]
+    async fn existing_vertex_ids(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        mut ids: Vec<VertexId>,
+        budget: &QueryBudget,
+    ) -> Result<Vec<VertexId>> {
+        ids.sort_unstable();
+        ids.dedup();
+        let Some(&last) = ids.last() else {
+            return Ok(ids);
+        };
+        // A few ids (an `{id: $k}` seek): point reads, which a bloom filter
+        // answers. A scan cursor's seek walks the memtable from the family's
+        // start, so one per point read was 3.6x slower (0.17 -> 0.61 ms).
+        if ids.len() <= POINT_READ_IDS {
+            let shared = QueryVertexMetadata::in_write_match();
+            let mut existing = Vec::with_capacity(ids.len());
+            for id in ids {
+                budget.check("cypher_vertex_exists")?;
+                if shared && QueryVertexMetadata::known_present(id) {
+                    existing.push(id);
+                    continue;
+                }
+                let key = keys::vertex(cell_id, id);
+                if let Some(value) = self.read_remote(&key).await? {
+                    // In a write's MATCH, the record proving it exists is the
+                    // one the match reads next (`hydrate_binding_metadata`).
+                    if shared {
+                        QueryVertexMetadata::remember_present(
+                            id,
+                            &decode_vertex_metadata(&key, &value)?,
+                        );
+                    }
+                    existing.push(id);
+                }
+            }
+            return Ok(existing);
+        }
+        let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
+        let mut cursor = PrefixCursor::open_until(
+            &snapshot.storage_snapshot,
+            &keys::vertex_prefix(cell_id),
+            &keys::vertex(cell_id, last),
+        )
+        .await?;
+        let mut existing = Vec::with_capacity(ids.len());
+        for id in ids {
+            budget.check("cypher_vertex_exists")?;
+            let key = keys::vertex(cell_id, id);
+            if cursor
+                .take(&key)
+                .await?
+                .iter()
+                .any(|kv| kv.key.as_ref() == key.as_bytes())
+            {
+                existing.push(id);
+            }
+        }
+        Ok(existing)
+    }
+
+    /// Candidates for an `IN` list or a numeric range, ascending and
+    /// distinct. They may include vertices the WHERE then rejects (bounds are
+    /// widened where types differ) but never miss one it accepts.
+    #[cfg(feature = "opencypher")]
+    async fn seek_vertex_candidates(
+        &self,
+        cell_id: &str,
+        seek: &RowPropertySeek,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+    ) -> Result<Vec<VertexId>> {
+        // The same seek at the same sequence finds the same vertices
+        // (`label_scan_memo`): a range over the index decoded every entry
+        // each time (most of a 50k-node range filter).
+        let memo = self.db.memo_sequence().await?;
+        let key = (cell_id.to_string(), format!("{seek:?}"));
+        if let Some(sequence) = memo {
+            let hit = self
+                .seek_memo
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .filter(|(at, _)| *at == sequence)
+                .map(|(_, vertices)| Arc::clone(vertices));
+            if let Some(vertices) = hit {
+                budget.check("cypher_property_seek")?;
+                return Ok(vertices.as_ref().clone());
+            }
+        }
+        let vertices = self
+            .seek_vertex_candidates_uncached(cell_id, seek, read_epoch, budget)
+            .await?;
+        if let Some(sequence) = memo {
+            if self.db.snapshot().await?.seq() == sequence {
+                let mut memo = self
+                    .seek_memo
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                crate::core::state::memo_insert(
+                    &mut memo,
+                    key,
+                    sequence,
+                    Arc::new(vertices.clone()),
+                );
+            }
+        }
+        Ok(vertices)
+    }
+
+    /// `seek_vertex_candidates` when it finds at most `limit` vertices
+    /// (a memoised answer whatever its size), else `None`: a caller that only
+    /// narrows rows it already holds never scans past what the rows cost.
+    #[cfg(feature = "opencypher")]
+    async fn seek_vertex_candidates_within(
+        &self,
+        cell_id: &str,
+        seek: &RowPropertySeek,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        limit: usize,
+    ) -> Result<Option<Arc<Vec<VertexId>>>> {
+        let memo = self.db.memo_sequence().await?;
+        let key = (cell_id.to_string(), format!("{seek:?}"));
+        if let Some(sequence) = memo {
+            let hit = self
+                .seek_memo
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .filter(|(at, _)| *at == sequence)
+                .map(|(_, vertices)| Arc::clone(vertices));
+            if hit.is_some() {
+                budget.check("cypher_property_seek")?;
+                return Ok(hit);
+            }
+        }
+        // A seek that found more than this limit allows, last time it ran:
+        // skipped (sizes drift with writes, but only the speed depends on it).
+        let hinted = self
+            .seek_size_hints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .copied();
+        if hinted.is_some_and(|size| size > limit) {
+            return Ok(None);
+        }
+        let found = self
+            .seek_vertex_candidates_limited(cell_id, seek, read_epoch, budget, limit)
+            .await?;
+        {
+            let mut hints = self
+                .seek_size_hints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // ponytail: cleared when full; an LRU if hint churn ever matters.
+            if hints.len() >= 1024 {
+                hints.clear();
+            }
+            hints.insert(
+                key.clone(),
+                found.as_ref().map_or(limit.saturating_add(1), Vec::len),
+            );
+        }
+        let Some(vertices) = found else {
+            return Ok(None);
+        };
+        let vertices = Arc::new(vertices);
+        if let Some(sequence) = memo {
+            if self.db.snapshot().await?.seq() == sequence {
+                let mut memo = self
+                    .seek_memo
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                crate::core::state::memo_insert(&mut memo, key, sequence, Arc::clone(&vertices));
+            }
+        }
+        Ok(Some(vertices))
+    }
+
+    #[cfg(feature = "opencypher")]
+    async fn seek_vertex_candidates_uncached(
+        &self,
+        cell_id: &str,
+        seek: &RowPropertySeek,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+    ) -> Result<Vec<VertexId>> {
+        Ok(self
+            .seek_vertex_candidates_limited(cell_id, seek, read_epoch, budget, usize::MAX)
+            .await?
+            .unwrap_or_default())
+    }
+
+    /// `seek_vertex_candidates_uncached`, giving up (`None`) once more than
+    /// `limit` candidates turn up.
+    #[cfg(feature = "opencypher")]
+    async fn seek_vertex_candidates_limited(
+        &self,
+        cell_id: &str,
+        seek: &RowPropertySeek,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        limit: usize,
+    ) -> Result<Option<Vec<VertexId>>> {
+        let mut vertices = BTreeSet::new();
+        match seek {
+            RowPropertySeek::In { property, values } => {
+                for value in values {
+                    vertices.extend(
+                        self.scan_vertex_property_index_at(
+                            cell_id, property, value, read_epoch, budget,
+                        )
+                        .await?,
+                    );
+                    if vertices.len() > limit {
+                        return Ok(None);
+                    }
+                }
+            }
+            RowPropertySeek::Range { property, bound } => {
+                // An `id` range: the vertices it names by identity, and, where
+                // nodes share integer ids, those storing one (the index below).
+                if property == "id" {
+                    // Vertex records, by id; the planner only allows this for
+                    // labelled nodes, which always have one.
+                    let Some((lo, hi)) = unsigned_interval(bound) else {
+                        return Ok(Some(Vec::new()));
+                    };
+                    let prefix = keys::vertex_prefix(cell_id);
+                    let mut iter = self
+                        .db
+                        .scan_prefix_with_options(
+                            prefix.as_bytes(),
+                            Some(format!("{lo:020}").into_bytes()),
+                            &remote_scan_options(),
+                        )
+                        .await?;
+                    while let Some(kv) = iter.next().await? {
+                        budget.check("cypher_vertex_id_range")?;
+                        let key = String::from_utf8_lossy(&kv.key);
+                        let Some(id) = key
+                            .strip_prefix(&prefix)
+                            .and_then(|id| id.parse::<VertexId>().ok())
+                        else {
+                            continue;
+                        };
+                        if id > hi {
+                            break;
+                        }
+                        vertices.insert(id);
+                        if vertices.len() > limit {
+                            return Ok(None);
+                        }
+                        self.ensure_query_index_candidates(
+                            "cypher_vertex_id_range",
+                            vertices.len(),
+                        )?;
+                    }
+                    if !self.integer_ids_shared_in_query(cell_id).await? {
+                        return Ok(Some(vertices.into_iter().collect()));
+                    }
+                }
+                validate_component("property", property)?;
+                let prefix = keys::vertex_property_index_property_prefix(cell_id, property);
+                for (lo, hi) in numeric_index_ranges(bound) {
+                    let mut iter = self
+                        .db
+                        .scan_prefix_with_options(
+                            prefix.as_bytes(),
+                            Some(lo.into_bytes()),
+                            &remote_scan_options(),
+                        )
+                        .await?;
+                    while let Some(kv) = iter.next().await? {
+                        budget.check("cypher_vertex_property_range")?;
+                        let key = String::from_utf8_lossy(&kv.key);
+                        let Some((encoded, id)) = key
+                            .strip_prefix(&prefix)
+                            .and_then(|rest| rest.split_once('/'))
+                        else {
+                            continue;
+                        };
+                        if encoded > hi.as_str() {
+                            break;
+                        }
+                        if let Ok(id) = id.parse::<VertexId>() {
+                            vertices.insert(id);
+                            if vertices.len() > limit {
+                                return Ok(None);
+                            }
+                            self.ensure_query_index_candidates(
+                                "cypher_vertex_property_range",
+                                vertices.len(),
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some(vertices.into_iter().collect()))
     }
 
     #[cfg(feature = "opencypher")]
@@ -4856,23 +14093,30 @@ impl GraphShard {
         cell_id: &str,
         read_epoch: StorageSequence,
         row: &mut BindingRow,
-        cache: &mut BTreeMap<VertexId, VertexMetadata>,
+        cache: &mut BTreeMap<VertexId, Arc<VertexMetadata>>,
         budget: &QueryBudget,
+        nodes: &[&RowNodePattern],
     ) -> Result<()> {
-        let bindings: Vec<_> = row
-            .values
+        // Only the pattern's nodes whose labels or properties are read, or
+        // whose own labels and properties are still to be checked.
+        let bindings: Vec<_> = nodes
             .iter()
-            .map(|(name, id)| (name.clone(), *id))
+            .filter_map(|node| {
+                let binding = node.binding.as_ref()?;
+                let id = *row.values.get(binding)?;
+                vertex_needs_metadata(node, id).then(|| (binding.clone(), id))
+            })
             .collect();
         for (binding, vertex_id) in bindings {
             budget.check("cypher_metadata_hydration")?;
             let metadata = match cache.get(&vertex_id) {
-                Some(metadata) => metadata.clone(),
+                Some(metadata) => Arc::clone(metadata),
                 None => {
-                    let metadata = self
-                        .vertex_metadata_at(cell_id, vertex_id, read_epoch, budget)
-                        .await?;
-                    cache.insert(vertex_id, metadata.clone());
+                    let metadata = Arc::new(
+                        self.vertex_metadata_at(cell_id, vertex_id, read_epoch, budget)
+                            .await?,
+                    );
+                    cache.insert(vertex_id, Arc::clone(&metadata));
                     metadata
                 }
             };
@@ -4888,10 +14132,10 @@ impl GraphShard {
         read_epoch: StorageSequence,
         row: &mut BindingRow,
         pattern: &RowEdgePattern,
-        cache: &mut BTreeMap<BoundRelationship, EdgeMetadata>,
+        cache: &mut BTreeMap<BoundRelationship, Arc<EdgeMetadata>>,
         budget: &QueryBudget,
     ) -> Result<()> {
-        if pattern.binding.is_none() && pattern.properties.is_empty() {
+        if pattern.properties.is_empty() && !relationship_name_is_read(pattern) {
             return Ok(());
         }
         let relationship = relationship_identity_for_pattern(row, pattern)?;
@@ -4900,11 +14144,11 @@ impl GraphShard {
             Some(metadata) => metadata.clone(),
             None => {
                 let metadata = match row.relationship_metadata.get(&relationship) {
-                    Some(metadata) => metadata.clone(),
-                    None => {
+                    Some(metadata) => Arc::clone(metadata),
+                    None => Arc::new(
                         self.relationship_metadata_at(cell_id, &relationship, read_epoch, budget)
-                            .await?
-                    }
+                            .await?,
+                    ),
                 };
                 cache.insert(relationship.clone(), metadata.clone());
                 metadata
@@ -4918,36 +14162,29 @@ impl GraphShard {
     fn finish_projected_rows(
         &self,
         columns: Vec<QueryColumn>,
-        mut projected: Vec<ProjectedQueryRow>,
+        projected: Vec<ProjectedQueryRow>,
         order_by: &[RowSort],
         distinct: bool,
         window: QueryWindow,
         budget: &QueryBudget,
     ) -> Result<QueryResultSet> {
         budget.check("cypher_finish_rows")?;
-        if distinct {
-            let mut deduped = Vec::with_capacity(projected.len());
-            let mut seen = BTreeSet::new();
-            for row in projected {
-                budget.check("cypher_distinct_rows")?;
-                if seen.insert(row.row.values.clone()) {
-                    deduped.push(row);
-                }
-            }
-            projected = deduped;
-            self.ensure_query_intermediate_rows("cypher_distinct_rows", projected.len())?;
-        }
-        if !order_by.is_empty() {
-            projected.sort_by(|left, right| compare_projected_rows(left, right, order_by));
-        }
-        budget.check("cypher_sort_rows")?;
-
         let skip = usize::try_from(window.skip).map_err(|_| GraphError::AdmissionRejected {
             operation: "query_result_skip",
             actual: window.skip,
             limit: usize::MAX as u64,
         })?;
-        let max = self.limits.max_query_result_vertices;
+        let keep = window.limit.map(|limit| skip.saturating_add(limit));
+        let projected = self.order_projected_rows(projected, order_by, distinct, keep, budget)?;
+        // A client read carries a result byte budget, charged per row as rows
+        // are produced: that bounds the memory, and a row count on top
+        // refused a 200k-row, ~5 MB `ORDER BY id` read that Neo4j returns.
+        // The count stays for callers without one.
+        let max = if budget.bounds_result_bytes() {
+            usize::MAX
+        } else {
+            self.limits.max_query_result_vertices
+        };
         let mut rows: Vec<_> = projected
             .into_iter()
             .skip(skip)
@@ -4960,6 +14197,3201 @@ impl GraphShard {
             ensure_limit("query_result_rows", rows.len() as u64, max as u64)?;
         }
         Ok(QueryResultSet::new(columns, rows))
+    }
+
+    /// An aggregate over many seed candidates, matched a chunk of candidates
+    /// at a time and folded into the aggregate as it goes, so memory holds
+    /// one chunk's rows rather than every row of the query. Aggregates are
+    /// order-independent except `collect`, whose list order follows the rows,
+    /// so a query with `collect` takes the ordinary path.
+    #[cfg(feature = "opencypher")]
+    async fn try_execute_streaming_aggregate(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        query: &ParsedRowQuery,
+        window: QueryWindow,
+        budget: &QueryBudget,
+    ) -> Result<Option<QueryResultSet>> {
+        if !crate::core::state::fast_paths_enabled() {
+            return Ok(None);
+        }
+        self.streaming_aggregate(cell_id, read_epoch, query, window, budget, false)
+            .await
+    }
+
+    /// Whether `err` is the intermediate-row limit refusing a query — the
+    /// one refusal that streaming in smaller pieces can avoid. Not a cross
+    /// product of patterns sharing nothing: streamed, that would hold its
+    /// memory but spend the whole runtime limit computing (2.5 billion pairs
+    /// for two 50k labels), so it stays refused up front.
+    #[cfg(feature = "opencypher")]
+    fn is_intermediate_row_rejection(&self, err: &GraphError) -> bool {
+        matches!(err, GraphError::AdmissionRejected { operation, limit, .. }
+            if *limit == self.limits.max_query_intermediate_rows as u64
+                && *operation != "cypher_precomputed_cross_join_rows")
+    }
+
+    /// Whether `err` is a label's index scan refused for holding more
+    /// candidates than the limit: a plan that holds the label is refused, not
+    /// the query, which can page the label (the streaming paths).
+    #[cfg(feature = "opencypher")]
+    fn is_label_candidate_rejection(&self, err: &GraphError) -> bool {
+        matches!(err, GraphError::AdmissionRejected { operation, limit, .. }
+            if *operation == "cypher_vertex_label_index_candidates"
+                && *limit == self.limits.max_query_index_candidates as u64)
+    }
+
+    /// A specialised plan's answer, or `None` when it was refused for holding
+    /// a whole label: the next plan may page it instead. `MATCH (a:P) RETURN
+    /// count(*)` over more `P` than the candidate limit was refused outright.
+    #[cfg(feature = "opencypher")]
+    fn unless_label_candidates_refused(
+        &self,
+        result: Result<Option<QueryResultSet>>,
+    ) -> Result<Option<QueryResultSet>> {
+        match result {
+            Err(err) if self.is_label_candidate_rejection(&err) => Ok(None),
+            result => result,
+        }
+    }
+
+    /// The streaming aggregate. `forced` streams even a seed set that fits
+    /// one chunk — the materialised path has already been refused for
+    /// holding too many rows — and either way a chunk whose rows exceed the
+    /// intermediate-row limit is halved and retried, so memory stays within
+    /// the limit while the answer stays exact.
+    #[cfg(feature = "opencypher")]
+    async fn streaming_aggregate(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        query: &ParsedRowQuery,
+        window: QueryWindow,
+        budget: &QueryBudget,
+        forced: bool,
+    ) -> Result<Option<QueryResultSet>> {
+        let [group] = query.pattern_groups.as_slice() else {
+            return Ok(None);
+        };
+        // WITH stages that each pass rows on one at a time (no aggregate,
+        // DISTINCT, ORDER BY, SKIP or LIMIT) before an aggregating RETURN run
+        // on each chunk's rows too: the RETURN sees every row either way.
+        // Without it `MATCH (n:Person) WITH n, COUNT {…} AS d RETURN d,
+        // count(*)` bound all 300k candidates at once and was refused.
+        let row_wise_stages = !query.with_stages.is_empty()
+            && query.with_stages.iter().all(|stage| {
+                !row_projections_have_aggregates(&stage.projections)
+                    && !stage.distinct
+                    && stage.order_by.is_empty()
+                    && stage.window.is_default()
+            })
+            && streams_into_aggregate(&query.projections, &query.order_by);
+        // The aggregate streamed: the first WITH's when one comes first
+        // (eager aggregation: its groups, not its rows, go on), else the
+        // RETURN's.
+        let (projections, columns, order_by) = match query.with_stages.first() {
+            Some(stage) if !row_wise_stages => {
+                (&stage.projections, &stage.columns, &stage.order_by)
+            }
+            _ => (&query.projections, &query.columns, &query.order_by),
+        };
+        let collects = projections.iter().any(|projection| {
+            matches!(
+                projection,
+                RowProjection::Aggregate {
+                    function: RowAggregateFunction::Collect | RowAggregateFunction::CollectDistinct,
+                    ..
+                }
+            )
+        });
+        // Unforced, an anchored group runs planned: from its pinned vertex.
+        if group.optional
+            || !row_projections_have_aggregates(projections)
+            || collects
+            || (!forced && group_is_anchored(group))
+        {
+            return Ok(None);
+        }
+        // An equality on a relationship property the index answers with few
+        // relationships: the planned path seeds from them
+        // (`relationship_predicate_seed_rows`) instead of every source
+        // (`MATCH (u:U)-[f:F]->(v) WHERE f.w = 3 … RETURN count(*)`: 318 ms
+        // streaming 50k sources for 2,000 relationships). Too many rows there
+        // and it streams after all (`forced`).
+        if !forced
+            && self
+                .relationship_seed_is_selective(cell_id, group, read_epoch, budget)
+                .await?
+        {
+            return Ok(None);
+        }
+        let Some(seed) = self.streaming_seed_node(cell_id, group).await? else {
+            if !query.with_stages.is_empty() {
+                return Ok(None);
+            }
+            return self
+                .try_stream_aggregate_by_edge_sources(cell_id, read_epoch, query, window, budget)
+                .await;
+        };
+        let Some((candidates, seed, groups)) = self
+            .streaming_seed(cell_id, query, seed, read_epoch, budget, forced)
+            .await?
+        else {
+            return Ok(None);
+        };
+        // Late materialisation, as the streaming top-k does: a lone node
+        // pattern whose every use reads named properties decodes just those
+        // (`MATCH (u:U) RETURN count(DISTINCT u.g)` decoded every property of
+        // 50k records, a third of its time).
+        let keep_properties = match groups.as_slice() {
+            [group] if matches!(group.patterns.as_slice(), [RowPattern::Node(_)]) => seed
+                .binding
+                .as_deref()
+                .and_then(|binding| properties_read_by(query, binding))
+                .map(|mut keep| {
+                    keep.extend(seed.properties.keys().cloned());
+                    keep
+                }),
+            _ => None,
+        };
+        let mut aggregation = Aggregation::new(projections);
+        let mut candidates = candidates;
+        // A lone seed node whose WHERE needs no pattern resolved: each
+        // candidate is checked and aggregated in one reused row, none kept
+        // (a row per node, its map entries and binding names allocated and
+        // dropped, was most of a 50k-node scan after the memos).
+        let reused = match groups.as_slice() {
+            [group]
+                if !row_wise_stages
+                    && !group.optional
+                    && !group.binds_paths()
+                    && group.predicate.as_ref().is_none_or(|predicate| {
+                        let mut found = Vec::new();
+                        pattern_predicates(predicate, &mut found);
+                        found.is_empty()
+                    })
+                    && matches!(group.patterns.as_slice(), [RowPattern::Node(node)]
+                        if node_constraints_within(node, &seed)) =>
+            {
+                seed.binding
+                    .clone()
+                    .map(|binding| (binding, group.predicate.clone()))
+            }
+            _ => None,
+        };
+        let streamed_whole = reused.is_some();
+        if let Some((binding, predicate)) = reused {
+            let mut row = BindingRow::default();
+            row.values.insert(binding.clone(), 0);
+            loop {
+                let page = candidates.next_chunk(budget).await?;
+                if page.is_empty() {
+                    break;
+                }
+                budget.check("cypher_streaming_aggregate")?;
+                let metadata = self
+                    .seed_chunk_metadata(
+                        cell_id,
+                        &seed,
+                        &page,
+                        read_epoch,
+                        keep_properties.as_ref(),
+                        budget,
+                    )
+                    .await?;
+                for vertex_id in page {
+                    budget.check("cypher_streaming_aggregate_row")?;
+                    if let Some(slot) = row.values.get_mut(binding.as_str()) {
+                        *slot = vertex_id;
+                    }
+                    let needed = vertex_needs_metadata(&seed, vertex_id)
+                        .then(|| metadata.get(&vertex_id))
+                        .flatten();
+                    match (needed, row.metadata.get_mut(binding.as_str())) {
+                        (Some(found), Some(slot)) => *slot = Arc::clone(found),
+                        (Some(found), None) => {
+                            row.metadata.insert(binding.clone(), Arc::clone(found));
+                        }
+                        (None, _) => {
+                            row.metadata.remove(binding.as_str());
+                            // Needed but not read for the chunk: the
+                            // per-row path reads it.
+                            if vertex_needs_metadata(&seed, vertex_id) {
+                                let read = Arc::new(
+                                    self.vertex_metadata_at(cell_id, vertex_id, read_epoch, budget)
+                                        .await?,
+                                );
+                                row.metadata.insert(binding.clone(), read);
+                            }
+                        }
+                    }
+                    if !row_matches_node(&row, &seed)? {
+                        continue;
+                    }
+                    if let Some(predicate) = &predicate {
+                        if !row_predicate_matches(&row, predicate)? {
+                            continue;
+                        }
+                    }
+                    aggregation.add(&row, budget)?;
+                }
+            }
+        }
+        loop {
+            if streamed_whole {
+                break;
+            }
+            let page = candidates.next_chunk(budget).await?;
+            if page.is_empty() {
+                break;
+            }
+            let mut pending: Vec<&[VertexId]> = vec![&page];
+            while let Some(chunk) = pending.pop() {
+                budget.check("cypher_streaming_aggregate")?;
+                let seeds = self
+                    .streaming_seed_rows(
+                        cell_id,
+                        &seed,
+                        chunk,
+                        read_epoch,
+                        keep_properties.as_ref(),
+                        budget,
+                    )
+                    .await?;
+                let rows = match self
+                    .streamed_chunk_rows(
+                        cell_id,
+                        read_epoch,
+                        &groups,
+                        &seed,
+                        seeds,
+                        row_wise_stages.then_some(query),
+                        budget,
+                    )
+                    .await
+                {
+                    Ok(rows) => rows,
+                    Err(err) if chunk.len() > 1 && self.is_intermediate_row_rejection(&err) => {
+                        let (first, second) = chunk.split_at(chunk.len() / 2);
+                        pending.push(second);
+                        pending.push(first);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+                for row in &rows {
+                    aggregation.add(row, budget)?;
+                }
+            }
+        }
+        let projected = aggregation.finish(columns, order_by, budget)?;
+        let Some((stage, stages)) = query.with_stages.split_first().filter(|_| !row_wise_stages)
+        else {
+            return Ok(Some(self.finish_projected_rows(
+                query.columns.clone(),
+                projected,
+                &query.order_by,
+                query.distinct,
+                window,
+                budget,
+            )?));
+        };
+        let return_top = top_k_after_final_with(query, window)
+            .filter(|_| stages.is_empty())
+            .map(|keep| (query, keep));
+        let mut bindings = self
+            .finish_with_stage(
+                cell_id,
+                read_epoch,
+                projected,
+                stage,
+                &unwind_source_drops(query, 0),
+                return_top,
+                budget,
+            )
+            .await?;
+        bindings = self
+            .match_after_with_stage(cell_id, read_epoch, stage, bindings, budget)
+            .await?;
+        for (index, stage) in stages.iter().enumerate() {
+            let drops = unwind_source_drops(query, index + 1);
+            bindings = self
+                .apply_with_stage(cell_id, read_epoch, bindings, stage, &drops, budget)
+                .await?;
+            bindings = self
+                .match_after_with_stage(cell_id, read_epoch, stage, bindings, budget)
+                .await?;
+        }
+        Ok(Some(self.finish_opencypher_rows(
+            query.clone(),
+            bindings,
+            window,
+            budget,
+        )?))
+    }
+
+    /// A streamed chunk's matches from its seeds. A group that is the seed
+    /// node alone has the seeds as its matches (`streaming_seed_rows` checked
+    /// each against `seed`, which carries every constraint the group's node
+    /// does; seeks are access hints, its WHERE checks them), so only its
+    /// WHERE is left: matching them again planned the group and re-checked
+    /// and cloned every row, per chunk (a third of a 50k-node scan).
+    #[cfg(feature = "opencypher")]
+    async fn match_streamed_seeds(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        groups: &[RowMatchGroup],
+        seed: &RowNodePattern,
+        seeds: Vec<BindingRow>,
+        budget: &QueryBudget,
+    ) -> Result<Vec<BindingRow>> {
+        let lone_seed = match groups {
+            [group]
+                if !group.optional
+                    && !group.binds_paths()
+                    && matches!(group.patterns.as_slice(), [RowPattern::Node(node)]
+                        if node_constraints_within(node, seed)) =>
+            {
+                Some(group)
+            }
+            _ => None,
+        };
+        let Some(group) = lone_seed else {
+            return self
+                .match_row_pattern_groups(cell_id, groups, read_epoch, budget, seeds)
+                .await;
+        };
+        let mut rows = seeds;
+        if let Some(predicate) = &group.predicate {
+            self.resolve_pattern_predicates(cell_id, read_epoch, budget, predicate, &mut rows)
+                .await?;
+            let mut kept = Vec::with_capacity(rows.len());
+            for row in rows {
+                budget.check("cypher_group_where")?;
+                if row_predicate_matches(&row, predicate)? {
+                    kept.push(row);
+                }
+            }
+            rows = kept;
+        }
+        Ok(rows)
+    }
+
+    /// One streamed chunk's rows: its matches, passed through `stages`'s
+    /// row-wise WITH stages when given, as `continue_row_pipeline` would.
+    #[cfg(feature = "opencypher")]
+    #[allow(clippy::too_many_arguments)]
+    async fn streamed_chunk_rows(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        groups: &[RowMatchGroup],
+        seed: &RowNodePattern,
+        seeds: Vec<BindingRow>,
+        stages: Option<&ParsedRowQuery>,
+        budget: &QueryBudget,
+    ) -> Result<Vec<BindingRow>> {
+        let mut rows = self
+            .match_streamed_seeds(cell_id, read_epoch, groups, seed, seeds, budget)
+            .await?;
+        let Some(query) = stages else {
+            return Ok(rows);
+        };
+        for (index, stage) in query.with_stages.iter().enumerate() {
+            let drops = unwind_source_drops(query, index);
+            rows = self
+                .apply_with_stage(cell_id, read_epoch, rows, stage, &drops, budget)
+                .await?;
+            rows = self
+                .match_after_with_stage(cell_id, read_epoch, stage, rows, budget)
+                .await?;
+        }
+        Ok(rows)
+    }
+
+    /// `MATCH (…)-…->(e)-[r]-(x) … ORDER BY e, x, … LIMIT k`: PartialTop over
+    /// the order the adjacency lists already give (Neo4j's PartialTop: "the
+    /// first n rows sorted by multiple columns if there is already an
+    /// ordering"). Rows are produced a whole `(e, x)` pair group at a time,
+    /// `e` then `x` ascending, by matching the whole group again from seeds
+    /// binding the prefix's nodes and a chunk of `x`; once `skip + limit`
+    /// rows are in, every row not yet produced has a larger `(e, x)` and
+    /// sorts after all of them, so the final sort returns exactly the full
+    /// query's rows. ERB `expand` read every relationship version of a
+    /// chunk's twelve entities (≈9 µs each, 1.8 s for 196k) to return 50.
+    /// The gate (`ordered_pair_top_k_plan`) keeps every other shape on the
+    /// general path.
+    #[cfg(feature = "opencypher")]
+    async fn try_execute_ordered_pair_top_k(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        query: &ParsedRowQuery,
+        window: QueryWindow,
+        budget: &QueryBudget,
+    ) -> Result<Option<QueryResultSet>> {
+        if !crate::core::state::fast_paths_enabled() {
+            return Ok(None);
+        }
+        let Some(plan) = ordered_pair_top_k_plan(query, window) else {
+            return Ok(None);
+        };
+        let group = &query.pattern_groups[0];
+        let prefix = RowMatchGroup {
+            patterns: group
+                .patterns
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != plan.pattern)
+                .map(|(_, pattern)| pattern.clone())
+                .collect(),
+            predicate: None,
+            optional: false,
+            shortest_paths: Vec::new(),
+            named_paths: Vec::new(),
+        };
+        // An unanchored prefix would bind every candidate first.
+        if prefix.patterns.is_empty() || !group_is_anchored(&prefix) {
+            return Ok(None);
+        }
+        let prefix_rows = self
+            .match_row_pattern_groups(
+                cell_id,
+                std::slice::from_ref(&prefix),
+                read_epoch,
+                budget,
+                vec![BindingRow::default()],
+            )
+            .await?;
+        // The prefix's distinct node bindings, by `e`. The whole group is
+        // matched again from them, so relationships, predicates and
+        // multiplicity are the general path's own.
+        let mut by_e = BTreeMap::<VertexId, BTreeSet<Vec<(String, VertexId)>>>::new();
+        for row in &prefix_rows {
+            if let Some(&e) = row.values.get(&plan.e) {
+                by_e.entry(e).or_default().insert(
+                    row.values
+                        .iter()
+                        .map(|(binding, vertex)| (binding.clone(), *vertex))
+                        .collect(),
+                );
+            }
+        }
+        let keep = usize::try_from(window.skip)
+            .unwrap_or(usize::MAX)
+            .saturating_add(window.limit.unwrap_or(usize::MAX));
+        // Cost-based, as a planner would choose: stopping early pays only
+        // when `e`'s edges are many times the rows kept. Otherwise every pair
+        // is matched anyway and the seeded matches, which recheck each pair,
+        // cost more than the general path's one batched expansion (LME
+        // `expand`: two dozen entities, ~57 edges, for 50 rows: +15 %). The
+        // degree counters only choose the plan; either plan's rows are exact.
+        // ponytail: fixed 4x factor; derive it from measured per-pair costs
+        // if a workload sits near the boundary.
+        let degree_keys: Vec<String> = by_e
+            .keys()
+            .flat_map(|e| {
+                plan.steps.iter().map(move |(edge_type, e_is_source)| {
+                    if *e_is_source {
+                        keys::degree_out(cell_id, edge_type, *e)
+                    } else {
+                        keys::degree_in(cell_id, edge_type, *e)
+                    }
+                })
+            })
+            .collect();
+        // A compiled topology has every degree in memory; without one, the
+        // counters (a read per `e` and step). Recent writes in its overlay are
+        // left out: this only picks the plan.
+        let compiled = self
+            .compiled_step_topologies(cell_id, &plan.steps, read_epoch, budget)
+            .await?;
+        let in_memory: Option<u64> = compiled.iter().all(Option::is_some).then(|| {
+            let mut edges = 0_u64;
+            for e in by_e.keys() {
+                for ((_, e_is_source), topology) in plan.steps.iter().zip(&compiled) {
+                    if let Some((matrix, _)) = topology {
+                        edges = edges.saturating_add(if *e_is_source {
+                            crate::sparse_kernel::compiled_graphblas_out_degree(matrix, *e)
+                        } else {
+                            crate::sparse_kernel::compiled_graphblas_in_degree(matrix, *e)
+                        });
+                    }
+                }
+            }
+            edges
+        });
+        let counted = in_memory.is_some()
+            || self.writes_reverse_index()
+            || plan.steps.iter().all(|(_, out)| *out);
+        if counted {
+            let edges: u64 = match in_memory {
+                Some(edges) => edges,
+                None => {
+                    stream::iter(degree_keys)
+                        .map(|key| async move { self.read_counter(&key).await })
+                        .buffered(STORAGE_FRONTIER_READ_CONCURRENCY)
+                        .try_fold(0_u64, |sum, degree| async move {
+                            Ok(sum.saturating_add(degree))
+                        })
+                        .await?
+                }
+            };
+            if edges <= (keep as u64).saturating_mul(ORDERED_PAIR_TOP_K_EDGES_PER_ROW) {
+                // The general path from here: the prefix's rows (with their
+                // multiplicity and relationships) joined with the pattern
+                // left, as the group's own match would, then the predicate.
+                let rest = RowMatchGroup {
+                    patterns: vec![group.patterns[plan.pattern].clone()],
+                    predicate: group.predicate.clone(),
+                    optional: false,
+                    shortest_paths: Vec::new(),
+                    named_paths: Vec::new(),
+                };
+                let bindings = self
+                    .match_row_pattern_groups(
+                        cell_id,
+                        std::slice::from_ref(&rest),
+                        read_epoch,
+                        budget,
+                        prefix_rows,
+                    )
+                    .await?;
+                return Box::pin(self.continue_row_pipeline(
+                    cell_id,
+                    read_epoch,
+                    query.clone(),
+                    bindings,
+                    window,
+                    budget,
+                ))
+                .await
+                .map(Some);
+            }
+        }
+        self.operation_metrics
+            .query_batched_expansions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut projected = Vec::new();
+        // Seeds of consecutive `(e, x)` groups share one match: fewer seed
+        // rows than `BATCHED_SOURCES`, so it probes each pair (expand-into)
+        // instead of expanding `e`'s whole list and joining. A match per `e`
+        // ran a chunk's small entities one after another (LME `expand`: +32 %
+        // against the general path's one batched expansion).
+        let mut seeds: Vec<BindingRow> = Vec::new();
+        // `e`'s candidate lists, read a window at a time, each window twice
+        // the last and read concurrently: one `e` after another, a chunk's
+        // two dozen small entities paid two round trips each; read all up
+        // front, a hub's first `e` (which usually fills the limit) would wait
+        // on every other hub's list. Doubling reads at most twice the lists
+        // the rows need.
+        let by_e: Vec<_> = by_e.into_iter().collect();
+        let (mut start, mut width) = (0, 1);
+        'pairs: while start < by_e.len() {
+            let window = &by_e[start..(start + width).min(by_e.len())];
+            (start, width) = (start + window.len(), width * 2);
+            let steps = &plan.steps;
+            let window_es: Vec<VertexId> = window.iter().map(|(e, _)| *e).collect();
+            let lists: Vec<BTreeSet<VertexId>> = stream::iter(window_es)
+                .map(|e| async move {
+                    let mut candidates = BTreeSet::new();
+                    for (edge_type, e_is_source) in steps {
+                        candidates.extend(if *e_is_source {
+                            self.out_neighbors_at_for_query(
+                                cell_id, edge_type, e, read_epoch, budget,
+                            )
+                            .await?
+                        } else {
+                            self.in_neighbors_at_for_query(
+                                cell_id, edge_type, e, read_epoch, budget,
+                            )
+                            .await?
+                        });
+                    }
+                    Ok::<_, GraphError>(candidates)
+                })
+                .buffered(STORAGE_FRONTIER_READ_CONCURRENCY)
+                .try_collect()
+                .await?;
+            for ((_, tuples), candidates) in window.iter().zip(lists) {
+                for x in candidates {
+                    // Whole `(e, x)` groups only: a match ends at a group boundary.
+                    if !seeds.is_empty() && seeds.len() + tuples.len() >= BATCHED_SOURCES {
+                        self.ordered_pair_top_k_rows(
+                            cell_id,
+                            read_epoch,
+                            query,
+                            group,
+                            std::mem::take(&mut seeds),
+                            &mut projected,
+                            budget,
+                        )
+                        .await?;
+                        if projected.len() >= keep {
+                            break 'pairs;
+                        }
+                    }
+                    for tuple in tuples {
+                        let mut seed = BindingRow::default();
+                        let bound = tuple
+                            .iter()
+                            .all(|(binding, vertex)| seed.bind(Some(binding), *vertex))
+                            && seed.bind(Some(&plan.x), x);
+                        if bound {
+                            seeds.push(seed);
+                        }
+                    }
+                }
+            }
+        }
+        if !seeds.is_empty() {
+            self.ordered_pair_top_k_rows(
+                cell_id,
+                read_epoch,
+                query,
+                group,
+                seeds,
+                &mut projected,
+                budget,
+            )
+            .await?;
+        }
+        Ok(Some(self.finish_projected_rows(
+            query.columns.clone(),
+            projected,
+            &query.order_by,
+            false,
+            window,
+            budget,
+        )?))
+    }
+
+    /// One match of `ordered_pair_top_k`'s seeds, its rows projected.
+    #[cfg(feature = "opencypher")]
+    #[allow(clippy::too_many_arguments)]
+    async fn ordered_pair_top_k_rows(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        query: &ParsedRowQuery,
+        group: &RowMatchGroup,
+        seeds: Vec<BindingRow>,
+        projected: &mut Vec<ProjectedQueryRow>,
+        budget: &QueryBudget,
+    ) -> Result<()> {
+        budget.check("cypher_ordered_pair_top_k")?;
+        let rows = self
+            .match_row_pattern_groups(
+                cell_id,
+                std::slice::from_ref(group),
+                read_epoch,
+                budget,
+                seeds,
+            )
+            .await?;
+        for binding in &rows {
+            budget.check("cypher_project")?;
+            let row = project_binding_row(binding, &query.projections)?;
+            let sort_keys = sort_keys_for_row(binding, &row, &query.columns, &query.order_by)?;
+            push_projected_query_row(projected, row, sort_keys, budget)?;
+        }
+        Ok(())
+    }
+
+    /// `ORDER BY … LIMIT` over more seed candidates than one chunk: each
+    /// chunk's rows are projected and only the best `skip + limit` kept, the
+    /// rows kept so far ahead of the chunk's so ties fall exactly as the full
+    /// stable sort would. Materialising every row first refused an ordered
+    /// 5-row page over 500k relationships at the intermediate-row limit.
+    #[cfg(feature = "opencypher")]
+    async fn try_execute_streaming_top_k(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        query: &ParsedRowQuery,
+        window: QueryWindow,
+        budget: &QueryBudget,
+    ) -> Result<Option<QueryResultSet>> {
+        if !crate::core::state::fast_paths_enabled() {
+            return Ok(None);
+        }
+        let ([group], Some(limit)) = (query.pattern_groups.as_slice(), window.limit) else {
+            return Ok(None);
+        };
+        if group.optional
+            || !query.with_stages.is_empty()
+            || query.distinct
+            || query.order_by.is_empty()
+            || row_projections_have_aggregates(&query.projections)
+            || group_is_anchored(group)
+        {
+            return Ok(None);
+        }
+        let Some(seed) = self.streaming_seed_node(cell_id, group).await? else {
+            return Ok(None);
+        };
+        let Some((candidates, seed, groups)) = self
+            .streaming_seed(cell_id, query, seed, read_epoch, budget, false)
+            .await?
+        else {
+            return Ok(None);
+        };
+        // Late materialisation: a lone node pattern whose every use reads
+        // named properties decodes just those, not the whole record, for the
+        // thousands of candidates the top-k throws away.
+        let keep_properties = match groups.as_slice() {
+            [group] if matches!(group.patterns.as_slice(), [RowPattern::Node(_)]) => seed
+                .binding
+                .as_deref()
+                .and_then(|binding| properties_read_by(query, binding))
+                .map(|mut keep| {
+                    keep.extend(seed.properties.keys().cloned());
+                    keep
+                }),
+            _ => None,
+        };
+        let keep = usize::try_from(window.skip)
+            .unwrap_or(usize::MAX)
+            .saturating_add(limit);
+        let mut kept: Vec<ProjectedQueryRow> = Vec::new();
+        let mut candidates = candidates;
+        // A lone seed node whose WHERE needs no pattern resolved: one reused
+        // row per candidate, as the streaming aggregate does.
+        let reused = match groups.as_slice() {
+            [group]
+                if !group.optional
+                    && !group.binds_paths()
+                    && group.predicate.as_ref().is_none_or(|predicate| {
+                        let mut found = Vec::new();
+                        pattern_predicates(predicate, &mut found);
+                        found.is_empty()
+                    })
+                    && matches!(group.patterns.as_slice(), [RowPattern::Node(node)]
+                        if node_constraints_within(node, &seed)) =>
+            {
+                seed.binding
+                    .clone()
+                    .map(|binding| (binding, group.predicate.clone()))
+            }
+            _ => None,
+        };
+        let mut reused_row = reused.as_ref().map(|(binding, _)| {
+            let mut row = BindingRow::default();
+            row.values.insert(binding.clone(), 0);
+            row
+        });
+        loop {
+            let chunk = candidates.next_chunk(budget).await?;
+            if chunk.is_empty() {
+                break;
+            }
+            budget.check("cypher_streaming_top_k")?;
+            // Once `keep` rows are kept, a row that does not sort strictly
+            // before the last of them cannot enter: a tie loses to it, as the
+            // stable sort keeps the earlier row.
+            let threshold = (kept.len() >= keep)
+                .then(|| kept.last().map(|row| row.sort_keys.clone()))
+                .flatten();
+            let qualifies = |sort_keys: &[QueryValue]| {
+                threshold.as_ref().is_none_or(|threshold| {
+                    compare_sort_keys(sort_keys, threshold, &query.order_by)
+                        == std::cmp::Ordering::Less
+                })
+            };
+            let mut projected = std::mem::take(&mut kept);
+            if let (Some((binding, predicate)), Some(row)) = (&reused, reused_row.as_mut()) {
+                let metadata = self
+                    .seed_chunk_metadata(
+                        cell_id,
+                        &seed,
+                        &chunk,
+                        read_epoch,
+                        keep_properties.as_ref(),
+                        budget,
+                    )
+                    .await?;
+                for vertex_id in chunk {
+                    budget.check("cypher_project")?;
+                    if let Some(slot) = row.values.get_mut(binding.as_str()) {
+                        *slot = vertex_id;
+                    }
+                    let needed = vertex_needs_metadata(&seed, vertex_id)
+                        .then(|| metadata.get(&vertex_id))
+                        .flatten();
+                    match (needed, row.metadata.get_mut(binding.as_str())) {
+                        (Some(found), Some(slot)) => *slot = Arc::clone(found),
+                        (Some(found), None) => {
+                            row.metadata.insert(binding.clone(), Arc::clone(found));
+                        }
+                        (None, _) => {
+                            row.metadata.remove(binding.as_str());
+                            if vertex_needs_metadata(&seed, vertex_id) {
+                                let read = Arc::new(
+                                    self.vertex_metadata_at(cell_id, vertex_id, read_epoch, budget)
+                                        .await?,
+                                );
+                                row.metadata.insert(binding.clone(), read);
+                            }
+                        }
+                    }
+                    if !row_matches_node(row, &seed)? {
+                        continue;
+                    }
+                    if let Some(predicate) = predicate {
+                        if !row_predicate_matches(row, predicate)? {
+                            continue;
+                        }
+                    }
+                    let projected_row = project_binding_row(row, &query.projections)?;
+                    let sort_keys =
+                        sort_keys_for_row(row, &projected_row, &query.columns, &query.order_by)?;
+                    if qualifies(&sort_keys) {
+                        push_projected_query_row(&mut projected, projected_row, sort_keys, budget)?;
+                    }
+                }
+            } else {
+                let seeds = self
+                    .streaming_seed_rows(
+                        cell_id,
+                        &seed,
+                        &chunk,
+                        read_epoch,
+                        keep_properties.as_ref(),
+                        budget,
+                    )
+                    .await?;
+                let rows = self
+                    .match_streamed_seeds(cell_id, read_epoch, &groups, &seed, seeds, budget)
+                    .await?;
+                for binding in &rows {
+                    budget.check("cypher_project")?;
+                    let row = project_binding_row(binding, &query.projections)?;
+                    let sort_keys =
+                        sort_keys_for_row(binding, &row, &query.columns, &query.order_by)?;
+                    if qualifies(&sort_keys) {
+                        push_projected_query_row(&mut projected, row, sort_keys, budget)?;
+                    }
+                }
+            }
+            kept = self.retain_top_projected_rows(projected, &query.order_by, keep, budget)?;
+        }
+        Ok(Some(self.finish_projected_rows(
+            query.columns.clone(),
+            kept,
+            &query.order_by,
+            false,
+            window,
+            budget,
+        )?))
+    }
+
+    /// `MATCH … RETURN … [SKIP s] LIMIT k` with no ORDER BY, DISTINCT,
+    /// aggregate or WITH stage. Cypher leaves the order open, so the first
+    /// s + k rows found are an answer, and the seed's candidates are read
+    /// only until they are found: collecting the whole label first made
+    /// `LIMIT 1` cost what `LIMIT 4096` does (35 ms over 20k members). This
+    /// is the early exit of a pipelined engine (Neo4j's lazy runtime stops
+    /// pulling once its Limit is satisfied). Chunks start at the rows wanted
+    /// and double, because a filter may reject most seeds.
+    #[cfg(feature = "opencypher")]
+    async fn try_execute_streaming_limit(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        query: &ParsedRowQuery,
+        window: QueryWindow,
+        budget: &QueryBudget,
+    ) -> Result<Option<QueryResultSet>> {
+        if !crate::core::state::fast_paths_enabled() {
+            return Ok(None);
+        }
+        let ([group], Some(limit)) = (query.pattern_groups.as_slice(), window.limit) else {
+            return Ok(None);
+        };
+        if group.optional
+            || !query.with_stages.is_empty()
+            || query.distinct
+            || !query.order_by.is_empty()
+            || row_projections_have_aggregates(&query.projections)
+            || group_is_anchored(group)
+        {
+            return Ok(None);
+        }
+        let Some(seed) = self.streaming_seed_node(cell_id, group).await? else {
+            return Ok(None);
+        };
+        let Some((mut candidates, seed, groups)) = self
+            .streaming_seed(cell_id, query, seed, read_epoch, budget, true)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let keep = usize::try_from(window.skip)
+            .unwrap_or(usize::MAX)
+            .saturating_add(limit);
+        let mut projected: Vec<ProjectedQueryRow> = Vec::new();
+        let mut chunk_len = keep.clamp(1, AGGREGATE_STREAM_CHUNK);
+        while projected.len() < keep {
+            let chunk = candidates.next_chunk_of(chunk_len, budget).await?;
+            if chunk.is_empty() {
+                break;
+            }
+            budget.check("cypher_streaming_limit")?;
+            let seeds = self
+                .streaming_seed_rows(cell_id, &seed, &chunk, read_epoch, None, budget)
+                .await?;
+            let mut rows = self
+                .match_streamed_seeds(cell_id, read_epoch, &groups, &seed, seeds, budget)
+                .await?;
+            rows.truncate(keep - projected.len());
+            // What `continue_row_pipeline` resolves before projecting.
+            self.resolve_comprehensions(
+                cell_id,
+                read_epoch,
+                budget,
+                &query.projections,
+                &query.order_by,
+                &mut rows,
+            )
+            .await?;
+            if let Some(patterns) =
+                projection_pattern_predicates(&query.projections, &query.order_by)
+            {
+                self.resolve_pattern_predicates(cell_id, read_epoch, budget, &patterns, &mut rows)
+                    .await?;
+            }
+            for binding in &rows {
+                budget.check("cypher_project")?;
+                let row = project_binding_row(binding, &query.projections)?;
+                push_projected_query_row(&mut projected, row, Vec::new(), budget)?;
+            }
+            chunk_len = (chunk_len * 2).min(AGGREGATE_STREAM_CHUNK);
+        }
+        Ok(Some(self.finish_projected_rows(
+            query.columns.clone(),
+            projected,
+            &query.order_by,
+            false,
+            window,
+            budget,
+        )?))
+    }
+
+    /// `count(*)`, `count(x)` and `count(DISTINCT x)` over required MATCH
+    /// clauses, counted with multiplicities instead of rows. After each step
+    /// the WHERE conjuncts whose variables are all bound are applied, every
+    /// variable nothing later reads is dropped, and rows left equal are merged
+    /// with their weights summed — eager aggregation in the join (Birler et
+    /// al., VLDB 2024), the variable elimination of FAQ (Abo Khamis et al.,
+    /// PODS 2016). A chain then holds one row per frontier vertex, not one per
+    /// path: LSQB q1's 8.8M matches were 300 s of rows.
+    ///
+    /// Merging forgets which relationships a row used, which Cypher's
+    /// uniqueness (one relationship at most once per clause) needs. Two
+    /// patterns a conjunct or their types prove apart need nothing; any other
+    /// pair keeps its relationships under hidden names until both are matched,
+    /// and each step's rows carry exactly those of its own clause as the set
+    /// the matcher checks. Queries with such pairs run here only when
+    /// `allow_conflicts` — after the row path was refused for its rows.
+    ///
+    /// A step that binds a vertex other patterns also tie to bound vertices
+    /// takes its candidates from the intersection of their adjacency lists,
+    /// then matches all those patterns at once: Generic Join's extension
+    /// (Ngo et al.), Graphflow's EXTEND/INTERSECT (Mhedhbi and Salihoglu,
+    /// VLDB 2019). A triangle then costs its two ends' lists, not every wedge.
+    #[cfg(feature = "opencypher")]
+    async fn try_execute_factorized_count(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        query: &ParsedRowQuery,
+        window: QueryWindow,
+        budget: &QueryBudget,
+        allow_conflicts: bool,
+    ) -> Result<Option<QueryResultSet>> {
+        if !crate::core::state::fast_paths_enabled() {
+            return Ok(None);
+        }
+        // Required clauses, then OPTIONAL ones: an OPTIONAL clause before a
+        // required one would have its nulls filtered by it.
+        let required_count = query
+            .pattern_groups
+            .iter()
+            .take_while(|group| !group.optional)
+            .count();
+        if required_count == 0
+            || !query.with_stages.is_empty()
+            || query.distinct
+            || !query.order_by.is_empty()
+            || query.projections.is_empty()
+            || query.pattern_groups[required_count..]
+                .iter()
+                .any(|group| !group.optional)
+            || query.pattern_groups.iter().any(RowMatchGroup::binds_paths)
+        {
+            return Ok(None);
+        }
+        let optional_groups: Vec<RowMatchGroup> = query.pattern_groups[required_count..].to_vec();
+        let mut query = query.clone();
+        query.pattern_groups.truncate(required_count);
+        let query = &query;
+        let all_patterns: Vec<&RowPattern> = query
+            .pattern_groups
+            .iter()
+            .flat_map(|group| group.patterns.iter())
+            .collect();
+        if all_patterns.len() + optional_groups.len() < 2 {
+            return Ok(None);
+        }
+        let group_names: BTreeSet<String> = all_patterns
+            .iter()
+            .flat_map(|pattern| row_pattern_bindings(pattern))
+            .collect();
+        let mut distinct_names = BTreeSet::new();
+        for projection in &query.projections {
+            match projection {
+                RowProjection::CountAll => {}
+                RowProjection::Aggregate {
+                    function: RowAggregateFunction::Count,
+                    expression:
+                        RowExpression::Variable { binding } | RowExpression::NodeId { binding },
+                } if group_names.contains(binding) => {}
+                RowProjection::Aggregate {
+                    function: RowAggregateFunction::CountDistinct,
+                    expression:
+                        RowExpression::Variable { binding } | RowExpression::NodeId { binding },
+                } if all_patterns
+                    .iter()
+                    .any(|pattern| binds_node(pattern, binding)) =>
+                {
+                    distinct_names.insert(binding.clone());
+                }
+                _ => return Ok(None),
+            }
+        }
+        let mut conjuncts = Vec::new();
+        for group in &query.pattern_groups {
+            if let Some(predicate) = &group.predicate {
+                predicate_conjuncts(predicate, &mut conjuncts);
+            }
+        }
+        // Pairs of one clause's relationship patterns nothing proves apart get
+        // names (their own, or hidden ones), kept until both are matched.
+        let mut query = query.clone();
+        let mut conflict_partners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut conflict_group: BTreeMap<String, usize> = BTreeMap::new();
+        for (group_index, group) in query.pattern_groups.iter_mut().enumerate() {
+            let Some(pairs) = unproven_relationship_pairs(&group.patterns, &conjuncts) else {
+                return Ok(None);
+            };
+            for (first, second) in pairs {
+                let first =
+                    name_relationship_pattern(&mut group.patterns[first], group_index, first);
+                let second =
+                    name_relationship_pattern(&mut group.patterns[second], group_index, second);
+                conflict_partners
+                    .entry(first.clone())
+                    .or_default()
+                    .insert(second.clone());
+                conflict_partners
+                    .entry(second.clone())
+                    .or_default()
+                    .insert(first.clone());
+                conflict_group.insert(first, group_index);
+                conflict_group.insert(second, group_index);
+            }
+        }
+        // Pairs only kept apart by carrying their relationships: the row path
+        // answers those faster when it can hold them (LSQB q2: 2.6 s against
+        // 6-7 s here), so they come here only once it was refused (q3).
+        if !conflict_partners.is_empty() && !allow_conflicts {
+            return Ok(None);
+        }
+        let group_names: BTreeSet<String> = query
+            .pattern_groups
+            .iter()
+            .flat_map(|group| group.patterns.iter())
+            .flat_map(row_pattern_bindings)
+            .collect();
+        let references: Vec<BTreeSet<String>> = conjuncts
+            .iter()
+            .map(|conjunct| {
+                let mut names = BTreeSet::new();
+                predicate_references(conjunct, &mut names);
+                names.retain(|name| group_names.contains(name));
+                names
+            })
+            .collect();
+
+        // Seeded like a streamed aggregate: a chunk of the smallest seekable
+        // node's candidates at a time, paged from its index, so neither a large
+        // label nor its rows are ever held whole. Anchored, from the one vertex.
+        let merged = RowMatchGroup {
+            patterns: query
+                .pattern_groups
+                .iter()
+                .flat_map(|group| group.patterns.iter().cloned())
+                .collect(),
+            predicate: None,
+            optional: false,
+            shortest_paths: Vec::new(),
+            named_paths: Vec::new(),
+        };
+        let seed = if group_is_anchored(&merged) {
+            None
+        } else {
+            self.streaming_seed_node(cell_id, &merged).await?
+        };
+        let (mut seeds, groups, mut bound) = match seed {
+            Some(seed) => {
+                let Some((candidates, unproven, groups)) = self
+                    .streaming_seed(cell_id, &query, seed, read_epoch, budget, true)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let bound = seed.binding.iter().cloned().collect::<BTreeSet<_>>();
+                (Some((candidates, unproven)), groups, bound)
+            }
+            None => (None, query.pattern_groups.clone(), BTreeSet::new()),
+        };
+        let mut owners: Vec<(RowPattern, usize)> = groups
+            .iter()
+            .enumerate()
+            .flat_map(|(index, group)| group.patterns.iter().cloned().map(move |p| (p, index)))
+            .collect();
+        let patterns: Vec<RowPattern> = owners.iter().map(|(pattern, _)| pattern.clone()).collect();
+        let plan = self
+            .optimize_row_patterns_with_stats(cell_id, &patterns, read_epoch, &bound)
+            .await?;
+        let mut remaining: std::collections::VecDeque<(RowPattern, usize)> = plan
+            .into_iter()
+            .map(|pattern| {
+                let position = owners
+                    .iter()
+                    .position(|(owned, _)| *owned == pattern)
+                    .expect("the planner reorders the patterns it is given");
+                let (_, group) = owners.remove(position);
+                (pattern, group)
+            })
+            .collect();
+
+        // What the OPTIONAL clauses read: their patterns' variables and their
+        // WHERE's, live until they run.
+        let optional_names: Vec<BTreeSet<String>> = optional_groups
+            .iter()
+            .map(|group| {
+                let mut names: BTreeSet<String> = group
+                    .patterns
+                    .iter()
+                    .flat_map(row_pattern_bindings)
+                    .collect();
+                if let Some(predicate) = &group.predicate {
+                    predicate_references(predicate, &mut names);
+                }
+                names
+            })
+            .collect();
+        let optional_reads: BTreeSet<String> = optional_names.iter().flatten().cloned().collect();
+        // The steps: what each matches, the conjuncts that become decidable
+        // there, the variables still read afterwards, and the relationships
+        // its clause must not bind again.
+        let reverse_index = self.writes_reverse_index();
+        let mut applied = vec![false; conjuncts.len()];
+        let mut matched_names = BTreeSet::new();
+        let mut steps = Vec::new();
+        while let Some(next) = next_counted_pattern(&remaining, &bound, reverse_index) {
+            let (pattern, group) = remaining
+                .remove(next)
+                .expect("chosen from the remaining patterns");
+            let open_before = open_conflicts(&conflict_partners, &matched_names);
+            let unique = open_before
+                .iter()
+                .filter(|name| conflict_group.get(*name) == Some(&group))
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            let mut patterns = vec![pattern];
+            let mut intersect = None;
+            if let Some((extension, lists)) =
+                intersection_closers(&patterns[0], &bound, group, &remaining, reverse_index, None)
+            {
+                let mut kept = std::collections::VecDeque::new();
+                let mut closers = Vec::new();
+                for (index, entry) in remaining.drain(..).enumerate() {
+                    if lists.iter().any(|list| list.closer == Some(index)) {
+                        closers.push(entry.0);
+                    } else {
+                        kept.push_back(entry);
+                    }
+                }
+                remaining = kept;
+                patterns.extend(closers);
+                intersect = Some(IntersectStep {
+                    binding: extension,
+                    lists,
+                });
+            }
+            for pattern in &patterns {
+                bound.extend(row_pattern_bindings(pattern));
+                if let Some(name) = relationship_pattern_name(pattern) {
+                    matched_names.insert(name);
+                }
+            }
+            let mut ready = None::<RowPredicate>;
+            for (index, conjunct) in conjuncts.iter().enumerate() {
+                if !applied[index] && references[index].is_subset(&bound) {
+                    applied[index] = true;
+                    let conjunct = (*conjunct).clone();
+                    ready = Some(match ready {
+                        Some(left) => RowPredicate::And(Box::new(left), Box::new(conjunct)),
+                        None => conjunct,
+                    });
+                }
+            }
+            let mut live: BTreeSet<String> = remaining
+                .iter()
+                .flat_map(|(pattern, _)| row_pattern_bindings(pattern))
+                .collect();
+            live.extend(optional_reads.iter().cloned());
+            for (index, names) in references.iter().enumerate() {
+                if !applied[index] {
+                    live.extend(names.iter().cloned());
+                }
+            }
+            live.extend(distinct_names.iter().cloned());
+            live.extend(open_conflicts(&conflict_partners, &matched_names));
+            steps.push(FactorizedStep {
+                patterns,
+                intersect,
+                ready,
+                live,
+                unique,
+                optional: None,
+                counted: None,
+            });
+        }
+        if applied.contains(&false) {
+            return Ok(None);
+        }
+        for step in &mut steps {
+            step.counted = self
+                .counted_intersection(cell_id, read_epoch, budget, step)
+                .await?;
+        }
+        // Each OPTIONAL clause as one step, with the OPTIONAL semantics of the
+        // row path: a row's weight goes to each of its matches, or stays on
+        // the row once, with nulls, when there are none.
+        for (index, group) in optional_groups.iter().enumerate() {
+            let mut live: BTreeSet<String> = optional_names[index + 1..]
+                .iter()
+                .flatten()
+                .cloned()
+                .collect();
+            live.extend(distinct_names.iter().cloned());
+            steps.push(FactorizedStep {
+                patterns: Vec::new(),
+                intersect: None,
+                ready: None,
+                live,
+                unique: BTreeSet::new(),
+                optional: Some(group.clone()),
+                counted: None,
+            });
+        }
+
+        let mut finals: BTreeMap<FactorizedRowKey, (BindingRow, u64)> = BTreeMap::new();
+        loop {
+            // A chunk of seeds whose live rows still pass the intermediate-row
+            // limit (a hub's neighbourhood) is halved and retried; one seed's
+            // rows are bounded by the vertices its live variables can take.
+            let mut pending: Vec<Option<Vec<VertexId>>> = match &mut seeds {
+                Some((candidates, _)) => {
+                    let chunk = candidates.next_chunk(budget).await?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    vec![Some(chunk)]
+                }
+                None => vec![None],
+            };
+            while let Some(chunk) = pending.pop() {
+                let start = match (&chunk, &seeds) {
+                    (Some(chunk), Some((_, unproven))) => {
+                        self.streaming_seed_rows(cell_id, unproven, chunk, read_epoch, None, budget)
+                            .await?
+                    }
+                    _ => vec![BindingRow::default()],
+                };
+                let mut rows: Vec<(BindingRow, u64)> =
+                    start.into_iter().map(|row| (row, 1)).collect();
+                let mut outcome = Ok(());
+                for step in &steps {
+                    let result = self
+                        .factorized_count_step(cell_id, read_epoch, budget, step, rows)
+                        .await;
+                    match result {
+                        Ok(next) => rows = next,
+                        Err(err) => {
+                            rows = Vec::new();
+                            outcome = Err(err);
+                            break;
+                        }
+                    }
+                    if rows.is_empty() {
+                        break;
+                    }
+                }
+                match (outcome, chunk) {
+                    (Ok(()), _) => {}
+                    (Err(err), Some(chunk))
+                        if chunk.len() > 1 && self.is_intermediate_row_rejection(&err) =>
+                    {
+                        let (first, second) = chunk.split_at(chunk.len() / 2);
+                        pending.push(Some(second.to_vec()));
+                        pending.push(Some(first.to_vec()));
+                        continue;
+                    }
+                    (Err(err), _) => return Err(err),
+                }
+                for (mut row, weight) in rows {
+                    let key = compact_binding_row(&mut row, &distinct_names);
+                    let entry = finals.entry(key).or_insert((row, 0));
+                    entry.1 = entry.1.saturating_add(weight);
+                    self.ensure_query_intermediate_rows(
+                        "cypher_factorized_count_rows",
+                        finals.len(),
+                    )?;
+                }
+            }
+            if seeds.is_none() {
+                break;
+            }
+        }
+        let rows: Vec<(BindingRow, u64)> = finals.into_values().collect();
+
+        let total: u64 = rows
+            .iter()
+            .map(|(_, weight)| *weight)
+            .fold(0, u64::saturating_add);
+        let values = query
+            .projections
+            .iter()
+            .map(|projection| match projection {
+                RowProjection::Aggregate {
+                    function: RowAggregateFunction::CountDistinct,
+                    expression:
+                        RowExpression::Variable { binding } | RowExpression::NodeId { binding },
+                } => QueryValue::Count(
+                    rows.iter()
+                        .filter_map(|(row, _)| row.values.get(binding))
+                        .collect::<BTreeSet<_>>()
+                        .len() as u64,
+                ),
+                _ => QueryValue::Count(total),
+            })
+            .collect();
+        let row = QueryRow::new(values);
+        let sort_keys = sort_keys_for_projected_only(
+            &row,
+            &query.projections,
+            &query.columns,
+            &query.order_by,
+        )?;
+        let mut projected = Vec::with_capacity(1);
+        push_projected_query_row(&mut projected, row, sort_keys, budget)?;
+        Ok(Some(self.finish_projected_rows(
+            query.columns.clone(),
+            projected,
+            &query.order_by,
+            query.distinct,
+            window,
+            budget,
+        )?))
+    }
+
+    /// One step of a counted query over weighted rows: extend by intersection
+    /// when the step has one, match its patterns, apply the conjuncts it makes
+    /// decidable, then keep only live variables and merge rows left equal,
+    /// summing their weights. Input goes a chunk at a time, halved when its
+    /// matches would pass the intermediate-row limit.
+    #[cfg(feature = "opencypher")]
+    async fn factorized_count_step(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        step: &FactorizedStep,
+        rows: Vec<(BindingRow, u64)>,
+    ) -> Result<Vec<(BindingRow, u64)>> {
+        let mut merged: BTreeMap<FactorizedRowKey, (BindingRow, u64)> = BTreeMap::new();
+        let mut pending: Vec<&[(BindingRow, u64)]> =
+            rows.chunks(AGGREGATE_STREAM_CHUNK).rev().collect();
+        while let Some(chunk) = pending.pop() {
+            budget.check("cypher_factorized_count")?;
+            let tagged: Vec<BindingRow> = chunk
+                .iter()
+                .enumerate()
+                .map(|(index, (row, _))| {
+                    let mut row = row.clone();
+                    row.scalars
+                        .insert(WEIGHT_ROW_TAG.to_string(), QueryValue::Count(index as u64));
+                    // The relationships this clause already bound under names
+                    // still open: the set Cypher's uniqueness checks.
+                    row.match_relationships = VecSet::default();
+                    for name in &step.unique {
+                        if let Some(relationship) = row.relationships.get(name).cloned() {
+                            row.match_relationships.insert(relationship);
+                        }
+                    }
+                    row
+                })
+                .collect();
+            let extended = match (&step.intersect, &step.counted) {
+                (Some(intersect), Some(counted)) => {
+                    self.count_by_intersection(
+                        cell_id, read_epoch, budget, intersect, counted, tagged,
+                    )
+                    .await
+                }
+                (Some(intersect), None) => {
+                    self.extend_by_intersection(cell_id, read_epoch, budget, intersect, tagged)
+                        .await
+                }
+                (None, _) => Ok(tagged),
+            };
+            let matched = match (extended, &step.optional) {
+                (Ok(extended), _) if step.counted.is_some() => Ok(extended),
+                (Ok(extended), Some(group)) => {
+                    self.match_row_pattern_groups(
+                        cell_id,
+                        std::slice::from_ref(group),
+                        read_epoch,
+                        budget,
+                        extended,
+                    )
+                    .await
+                }
+                (Ok(extended), None) => {
+                    self.match_planned_patterns_from_rows(
+                        cell_id,
+                        &step.patterns,
+                        read_epoch,
+                        budget,
+                        extended,
+                    )
+                    .await
+                }
+                (Err(err), _) => Err(err),
+            };
+            let mut matched = match matched {
+                Ok(matched) => matched,
+                Err(err) if chunk.len() > 1 && self.is_intermediate_row_rejection(&err) => {
+                    let (first, second) = chunk.split_at(chunk.len() / 2);
+                    pending.push(second);
+                    pending.push(first);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            // An eliminated extension applied the step's conjuncts itself.
+            let ready = step
+                .ready
+                .as_ref()
+                .filter(|_| !step.counted.as_ref().is_some_and(|c| c.eliminate.is_some()));
+            if let Some(predicate) = ready {
+                self.resolve_pattern_predicates(
+                    cell_id,
+                    read_epoch,
+                    budget,
+                    predicate,
+                    &mut matched,
+                )
+                .await?;
+            }
+            for mut row in matched {
+                if let Some(predicate) = ready {
+                    if !row_predicate_matches(&row, predicate)? {
+                        continue;
+                    }
+                }
+                let Some(QueryValue::Count(index)) = row.scalars.remove(WEIGHT_ROW_TAG) else {
+                    return Err(GraphError::CorruptValue {
+                        key: "cypher_factorized_count".to_string(),
+                        reason: "a matched row lost its weight tag".to_string(),
+                    });
+                };
+                let multiplier = match row.scalars.remove(MULTIPLICITY_TAG) {
+                    Some(QueryValue::Count(multiplier)) => multiplier,
+                    _ => 1,
+                };
+                let weight = chunk[index as usize].1.saturating_mul(multiplier);
+                let key = compact_binding_row(&mut row, &step.live);
+                match merged.entry(key) {
+                    std::collections::btree_map::Entry::Occupied(mut entry) => {
+                        entry.get_mut().1 = entry.get().1.saturating_add(weight);
+                    }
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert((row, weight));
+                        self.ensure_query_intermediate_rows(
+                            "cypher_factorized_count_rows",
+                            merged.len(),
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(merged.into_values().collect())
+    }
+
+    /// Whether an intersection step can count without the matcher, and the
+    /// label members it then checks. It can when the lists are the matches:
+    /// its patterns carry no properties and no relationship name, nothing in
+    /// its clause is kept apart by identity, its types hold no relationship
+    /// records (each direction of an edge is then exactly one relationship),
+    /// and its labels fit the candidate limit to be read as members.
+    #[cfg(feature = "opencypher")]
+    async fn counted_intersection(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        step: &FactorizedStep,
+    ) -> Result<Option<CountedIntersection>> {
+        let Some(intersect) = &step.intersect else {
+            return Ok(None);
+        };
+        if !step.unique.is_empty() || step.patterns.len() != intersect.lists.len() {
+            return Ok(None);
+        }
+        let mut labels: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for pattern in &step.patterns {
+            let edge = match pattern {
+                RowPattern::Edge(edge)
+                | RowPattern::EdgeAlternatives(RowEdgeAlternatives { edge, .. }) => edge,
+                RowPattern::Node(_) => return Ok(None),
+            };
+            if edge.binding.is_some() || !edge.properties.is_empty() {
+                return Ok(None);
+            }
+            for node in [&edge.src, &edge.dst] {
+                let Some(binding) = &node.binding else {
+                    return Ok(None);
+                };
+                if node.id.is_some() || !node.properties.is_empty() || !node.seeks.is_empty() {
+                    return Ok(None);
+                }
+                labels
+                    .entry(binding.clone())
+                    .or_default()
+                    .extend(node.labels.iter().cloned());
+            }
+        }
+        for list in &intersect.lists {
+            for edge_type in &list.edge_types {
+                if self
+                    .relationship_multiplicity_needs_records(cell_id, edge_type)
+                    .await?
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        let mut checks = Vec::new();
+        for (binding, labels) in labels {
+            if labels.is_empty() {
+                continue;
+            }
+            match self
+                .label_members(cell_id, &labels, read_epoch, budget)
+                .await
+            {
+                Ok(Some(members)) => checks.push((binding, members)),
+                Ok(None) => {}
+                Err(GraphError::AdmissionRejected { .. }) => return Ok(None),
+                Err(err) => return Err(err),
+            }
+        }
+        let eliminate = eliminated_extension(&intersect.binding, step);
+        Ok(Some(CountedIntersection {
+            labels: checks,
+            eliminate,
+        }))
+    }
+
+    /// `extend_by_intersection` that counts instead of matching: each
+    /// candidate is bound once, tagged with the product of its multiplicities
+    /// in the lists — a list's multiplicity for a vertex being how many
+    /// relationships reach it over the list's types and directions, a
+    /// self-loop once when undirected (Cypher matches it once). Exact under
+    /// the conditions `counted_intersection` checks.
+    #[cfg(feature = "opencypher")]
+    async fn count_by_intersection(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        intersect: &IntersectStep,
+        counted: &CountedIntersection,
+        rows: Vec<BindingRow>,
+    ) -> Result<Vec<BindingRow>> {
+        let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
+        let snapshot = &snapshot.storage_snapshot;
+        let mut lists: Vec<std::collections::HashMap<VertexId, Vec<(VertexId, u64)>>> =
+            Vec::with_capacity(intersect.lists.len());
+        let mut scanned = 0_u64;
+        for list in &intersect.lists {
+            let mut sources = rows
+                .iter()
+                .map(|row| row.get(&list.from))
+                .collect::<Result<Vec<_>>>()?;
+            sources.sort_unstable();
+            sources.dedup();
+            let mut reached: std::collections::HashMap<VertexId, Vec<VertexId>> =
+                std::collections::HashMap::with_capacity(sources.len());
+            for edge_type in &list.edge_types {
+                budget.check("cypher_counted_intersection_lists")?;
+                for outgoing in [true, false] {
+                    if (outgoing && !list.outgoing) || (!outgoing && !list.incoming) {
+                        continue;
+                    }
+                    let found = if outgoing {
+                        self.out_neighbors_for_sources(
+                            snapshot, cell_id, edge_type, &sources, read_epoch,
+                        )
+                        .await?
+                    } else {
+                        self.in_neighbors_for_targets(snapshot, cell_id, edge_type, &sources)
+                            .await?
+                    };
+                    for (&source, found) in sources.iter().zip(found) {
+                        scanned = scanned.saturating_add(found.len() as u64);
+                        let entry = reached.entry(source).or_default();
+                        // An undirected self-loop is one relationship, seen
+                        // from both ends: keep the outgoing sighting only.
+                        entry.extend(found.into_iter().filter(|&neighbour| {
+                            outgoing || !list.outgoing || neighbour != source
+                        }));
+                    }
+                }
+            }
+            self.ensure_query_scan_edges("cypher_counted_intersection_edges", scanned)?;
+            let counted_lists = reached
+                .into_iter()
+                .map(|(source, mut neighbours)| {
+                    neighbours.sort_unstable();
+                    let mut runs: Vec<(VertexId, u64)> = Vec::new();
+                    for neighbour in neighbours {
+                        match runs.last_mut() {
+                            Some((last, count)) if *last == neighbour => *count += 1,
+                            _ => runs.push((neighbour, 1)),
+                        }
+                    }
+                    (source, runs)
+                })
+                .collect();
+            lists.push(counted_lists);
+        }
+        let member = |binding: &str, vertex: VertexId| {
+            counted
+                .labels
+                .iter()
+                .filter(|(name, _)| name == binding)
+                .all(|(_, members)| members.binary_search(&vertex).is_ok())
+        };
+        let mut extended = Vec::new();
+        for row in rows {
+            budget.check("cypher_counted_intersection")?;
+            if !counted.labels.iter().all(|(name, members)| {
+                row.values
+                    .get(name)
+                    .is_none_or(|vertex| members.binary_search(vertex).is_ok())
+            }) {
+                continue;
+            }
+            let mut slices: Vec<&[(VertexId, u64)]> = Vec::with_capacity(lists.len());
+            for (list, counted_list) in intersect.lists.iter().zip(&lists) {
+                match counted_list.get(&row.get(&list.from)?) {
+                    Some(found) if !found.is_empty() => slices.push(found.as_slice()),
+                    _ => {
+                        slices.clear();
+                        break;
+                    }
+                }
+            }
+            if slices.is_empty() {
+                continue;
+            }
+            let (shortest, others) = {
+                let mut order: Vec<usize> = (0..slices.len()).collect();
+                order.sort_by_key(|&index| slices[index].len());
+                (
+                    slices[order[0]],
+                    order[1..].iter().map(|&i| slices[i]).collect::<Vec<_>>(),
+                )
+            };
+            if let Some(eliminate) = &counted.eliminate {
+                if let Some(predicate) = &eliminate.row {
+                    if !row_predicate_matches(&row, predicate)? {
+                        continue;
+                    }
+                }
+            }
+            let mut summed = 0_u64;
+            for &(candidate, first) in shortest {
+                if !member(&intersect.binding, candidate) {
+                    continue;
+                }
+                if let Some(eliminate) = &counted.eliminate {
+                    if !candidate_passes(&row, candidate, &eliminate.candidate)? {
+                        continue;
+                    }
+                }
+                let mut multiplicity = first;
+                let mut everywhere = true;
+                for other in &others {
+                    match other.binary_search_by_key(&candidate, |&(vertex, _)| vertex) {
+                        Ok(position) => {
+                            multiplicity = multiplicity.saturating_mul(other[position].1)
+                        }
+                        Err(_) => {
+                            everywhere = false;
+                            break;
+                        }
+                    }
+                }
+                if !everywhere {
+                    continue;
+                }
+                if counted.eliminate.is_some() {
+                    summed = summed.saturating_add(multiplicity);
+                    continue;
+                }
+                let mut next = row.clone();
+                if next.bind(Some(&intersect.binding), candidate) {
+                    next.scalars.insert(
+                        MULTIPLICITY_TAG.to_string(),
+                        QueryValue::Count(multiplicity),
+                    );
+                    self.push_binding_row(&mut extended, next, "cypher_intersection_rows")?;
+                }
+            }
+            if counted.eliminate.is_some() && summed > 0 {
+                let mut next = row;
+                next.scalars
+                    .insert(MULTIPLICITY_TAG.to_string(), QueryValue::Count(summed));
+                self.push_binding_row(&mut extended, next, "cypher_intersection_rows")?;
+            }
+        }
+        Ok(extended)
+    }
+
+    /// Each row once per vertex in the intersection of the adjacency lists
+    /// `intersect` names, bound to its extension variable: the candidates
+    /// every pattern of the step can reach. A superset of the matches —
+    /// labels, properties, parallel relationships and uniqueness are left to
+    /// the matcher that runs next — and a subset of what extending from one
+    /// end alone would try.
+    #[cfg(feature = "opencypher")]
+    async fn extend_by_intersection(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        intersect: &IntersectStep,
+        rows: Vec<BindingRow>,
+    ) -> Result<Vec<BindingRow>> {
+        let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
+        let snapshot = &snapshot.storage_snapshot;
+        let mut lists: Vec<std::collections::HashMap<VertexId, Vec<VertexId>>> =
+            Vec::with_capacity(intersect.lists.len());
+        let mut scanned = 0_u64;
+        for list in &intersect.lists {
+            let mut sources = rows
+                .iter()
+                .map(|row| row.get(&list.from))
+                .collect::<Result<Vec<_>>>()?;
+            sources.sort_unstable();
+            sources.dedup();
+            let mut neighbours: std::collections::HashMap<VertexId, Vec<VertexId>> =
+                std::collections::HashMap::with_capacity(sources.len());
+            for edge_type in &list.edge_types {
+                budget.check("cypher_intersection_lists")?;
+                for outgoing in [true, false] {
+                    if (outgoing && !list.outgoing) || (!outgoing && !list.incoming) {
+                        continue;
+                    }
+                    let found = if outgoing {
+                        self.out_neighbors_for_sources(
+                            snapshot, cell_id, edge_type, &sources, read_epoch,
+                        )
+                        .await?
+                    } else {
+                        self.in_neighbors_for_targets(snapshot, cell_id, edge_type, &sources)
+                            .await?
+                    };
+                    for (&source, found) in sources.iter().zip(found) {
+                        scanned = scanned.saturating_add(found.len() as u64);
+                        neighbours.entry(source).or_default().extend(found);
+                    }
+                }
+            }
+            self.ensure_query_scan_edges("cypher_intersection_edges", scanned)?;
+            for list in neighbours.values_mut() {
+                list.sort_unstable();
+                list.dedup();
+            }
+            lists.push(neighbours);
+        }
+        let mut extended = Vec::new();
+        for row in rows {
+            budget.check("cypher_intersection")?;
+            let mut slices = Vec::with_capacity(lists.len());
+            for (list, neighbours) in intersect.lists.iter().zip(&lists) {
+                match neighbours.get(&row.get(&list.from)?) {
+                    Some(found) if !found.is_empty() => slices.push(found.as_slice()),
+                    _ => {
+                        slices.clear();
+                        break;
+                    }
+                }
+            }
+            if slices.is_empty() {
+                continue;
+            }
+            for candidate in intersect_sorted_lists(slices) {
+                let mut next = row.clone();
+                if next.bind(Some(&intersect.binding), candidate) {
+                    self.push_binding_row(&mut extended, next, "cypher_intersection_rows")?;
+                }
+            }
+        }
+        Ok(extended)
+    }
+
+    /// The node a one-group query streams from: of the candidates, the one
+    /// the optimiser estimates binds the fewest vertices. Taking the first in
+    /// pattern order streamed `(s {id: 1})-->(n:User)` from every User.
+    #[cfg(feature = "opencypher")]
+    async fn streaming_seed_node<'a>(
+        &self,
+        cell_id: &str,
+        group: &'a RowMatchGroup,
+    ) -> Result<Option<&'a RowNodePattern>> {
+        let mut best = None::<(u64, &RowNodePattern)>;
+        for node in streaming_seed_candidates(group) {
+            let estimate = self.row_node_cardinality_with_stats(cell_id, node).await?;
+            if best.is_none_or(|(fewest, _)| estimate < fewest) {
+                best = Some((estimate, node));
+            }
+        }
+        Ok(best.map(|(_, node)| node))
+    }
+
+    /// The seed of a streamed query and what follows from it: its candidates
+    /// (only when they fill more than one chunk), the seed pattern left to
+    /// check once its access proved the rest, and the groups with that
+    /// proof stripped from the seed's other occurrences.
+    ///
+    /// A label seed pages through the label index a chunk at a time instead
+    /// of collecting it: collecting refused every label larger than
+    /// `max_query_index_candidates` (LSQB's 388k `:Message` at SF0.1) before
+    /// the first chunk ran, though a chunk's rows were all the stream held.
+    #[cfg(feature = "opencypher")]
+    async fn streaming_seed(
+        &self,
+        cell_id: &str,
+        query: &ParsedRowQuery,
+        seed: &RowNodePattern,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+        forced: bool,
+    ) -> Result<Option<(SeedCandidates, RowNodePattern, Vec<RowMatchGroup>)>> {
+        budget.check("cypher_candidate_vertices")?;
+        let chunk = AGGREGATE_STREAM_CHUNK.min(self.limits.max_query_index_candidates.max(1));
+        let access = self
+            .best_row_node_access_with_stats(cell_id, seed, &BTreeSet::new())
+            .await?;
+        let (mut candidates, unproven) = match &access {
+            RowQueryAccess::VertexLabelScan { label } => {
+                validate_component("label", label)?;
+                let mut unproven = seed.clone();
+                if access_proves_pattern(seed, &access) {
+                    strip_proven_constraints(&mut unproven, seed);
+                }
+                // Memoised members, in the scan's order, where a scan here
+                // reads the sequence's state; a label past the candidate
+                // limit streams from the index as before.
+                let members = if self.db.memoizable_reads() {
+                    match self
+                        .scan_vertex_label_index_at(cell_id, label, read_epoch, budget)
+                        .await
+                    {
+                        Ok(members) => Some(members),
+                        Err(err) if self.is_label_candidate_rejection(&err) => None,
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    None
+                };
+                match members {
+                    Some(members) => (SeedCandidates::listed(members, chunk), unproven),
+                    None => {
+                        let iter = self
+                            .scan_remote_prefix(&keys::vertex_label_prefix(cell_id, label))
+                            .await?;
+                        (SeedCandidates::label(iter, chunk), unproven)
+                    }
+                }
+            }
+            _ => {
+                let Some((candidates, unproven)) = self
+                    .proven_candidate_vertex_ids(cell_id, seed, read_epoch, budget)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                (SeedCandidates::listed(candidates, chunk), unproven)
+            }
+        };
+        if !forced && !candidates.exceeds_one_chunk(budget).await? {
+            return Ok(None);
+        }
+        let mut groups = query.pattern_groups.clone();
+        if unproven != *seed {
+            for group in &mut groups {
+                group.patterns = strip_proven_binding(&group.patterns, seed);
+            }
+        }
+        Ok(Some((candidates, unproven, groups)))
+    }
+
+    /// One chunk's seed rows, their metadata read in one cursor batch.
+    #[cfg(feature = "opencypher")]
+    async fn streaming_seed_rows(
+        &self,
+        cell_id: &str,
+        seed: &RowNodePattern,
+        chunk: &[VertexId],
+        read_epoch: StorageSequence,
+        keep: Option<&BTreeSet<String>>,
+        budget: &QueryBudget,
+    ) -> Result<Vec<BindingRow>> {
+        let mut metadata_cache = self
+            .seed_chunk_metadata(cell_id, seed, chunk, read_epoch, keep, budget)
+            .await?;
+        let mut seeds = Vec::with_capacity(chunk.len());
+        for vertex_id in chunk {
+            let Some(mut row) = BindingRow::from_node(seed, *vertex_id) else {
+                continue;
+            };
+            // Read above for the whole chunk: taken from the cache as
+            // `hydrate_binding_metadata` would, without its per-row list.
+            let cached = seed
+                .binding
+                .as_ref()
+                .filter(|_| vertex_needs_metadata(seed, *vertex_id))
+                .and_then(|binding| Some((binding, metadata_cache.get(vertex_id)?)));
+            match cached {
+                Some((binding, metadata)) => {
+                    budget.check("cypher_metadata_hydration")?;
+                    row.metadata.insert(binding.clone(), Arc::clone(metadata));
+                }
+                None => {
+                    self.hydrate_binding_metadata(
+                        cell_id,
+                        read_epoch,
+                        &mut row,
+                        &mut metadata_cache,
+                        budget,
+                        &[seed],
+                    )
+                    .await?
+                }
+            }
+            if row_matches_node(&row, seed)? {
+                seeds.push(row);
+            }
+        }
+        Ok(seeds)
+    }
+
+    /// The metadata a chunk of seeds needs, read for the whole chunk (only
+    /// the `keep` properties when given).
+    #[cfg(feature = "opencypher")]
+    async fn seed_chunk_metadata(
+        &self,
+        cell_id: &str,
+        seed: &RowNodePattern,
+        chunk: &[VertexId],
+        read_epoch: StorageSequence,
+        keep: Option<&BTreeSet<String>>,
+        budget: &QueryBudget,
+    ) -> Result<BTreeMap<VertexId, Arc<VertexMetadata>>> {
+        let mut metadata_cache = BTreeMap::new();
+        if seed.hydrate || node_has_metadata_constraints(seed) {
+            let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
+            match keep {
+                Some(keep) => {
+                    self.vertex_metadata_projected_for(
+                        &snapshot.storage_snapshot,
+                        cell_id,
+                        chunk
+                            .iter()
+                            .copied()
+                            .filter(|id| vertex_needs_metadata(seed, *id)),
+                        keep,
+                        &mut metadata_cache,
+                        budget,
+                    )
+                    .await?
+                }
+                None => {
+                    self.vertex_metadata_for(
+                        &snapshot.storage_snapshot,
+                        cell_id,
+                        chunk
+                            .iter()
+                            .copied()
+                            .filter(|id| vertex_needs_metadata(seed, *id)),
+                        &mut metadata_cache,
+                        budget,
+                    )
+                    .await?
+                }
+            }
+        }
+        Ok(metadata_cache)
+    }
+
+    /// `MATCH (n:L) RETURN count(*)` (or `count(n)`) from the label's counter,
+    /// in O(1), like Neo4j's count store; scanning the label index cost
+    /// ~1 µs per member (54 ms for 50,000), almost all of it SlateDB's merge
+    /// iterator. Only that exact shape: one node pattern with one label and
+    /// nothing else to check, and only once the cell's counts are backfilled.
+    #[cfg(feature = "opencypher")]
+    async fn try_execute_vertex_label_count(
+        &self,
+        cell_id: &str,
+        query: &ParsedRowQuery,
+        window: QueryWindow,
+        budget: &QueryBudget,
+    ) -> Result<Option<QueryResultSet>> {
+        if !crate::core::state::fast_paths_enabled() {
+            return Ok(None);
+        }
+        let [group] = query.pattern_groups.as_slice() else {
+            return Ok(None);
+        };
+        let [RowPattern::Node(node)] = group.patterns.as_slice() else {
+            return Ok(None);
+        };
+        if group.optional
+            || group.predicate.is_some()
+            || group.binds_paths()
+            || query.predicate.is_some()
+            || !query.with_stages.is_empty()
+            || !query.union_arms.is_empty()
+            || query.distinct
+            || node.id.is_some()
+            || !node.properties.is_empty()
+            || !node.seeks.is_empty()
+            || !node.join_on.is_empty()
+            || node.labels.len() != 1
+        {
+            return Ok(None);
+        }
+        let counts_node = |projection: &RowProjection| match projection {
+            RowProjection::CountAll => true,
+            RowProjection::Aggregate {
+                function: RowAggregateFunction::Count,
+                expression: RowExpression::Variable { binding },
+            } => node.binding.as_deref() == Some(binding.as_str()),
+            _ => false,
+        };
+        if query.projections.is_empty() || !query.projections.iter().all(counts_node) {
+            return Ok(None);
+        }
+        let Some(label) = node.labels.iter().next() else {
+            return Ok(None);
+        };
+        let Some(count) = self.vertex_label_count(cell_id, label).await? else {
+            return Ok(None);
+        };
+        let row = QueryRow::new(vec![QueryValue::Count(count); query.projections.len()]);
+        let sort_keys = sort_keys_for_projected_only(
+            &row,
+            &query.projections,
+            &query.columns,
+            &query.order_by,
+        )?;
+        let mut projected = Vec::with_capacity(1);
+        push_projected_query_row(&mut projected, row, sort_keys, budget)?;
+        Ok(Some(self.finish_projected_rows(
+            query.columns.clone(),
+            projected,
+            &query.order_by,
+            false,
+            window,
+            budget,
+        )?))
+    }
+
+    /// The label's member count at the query's snapshot, or `None` while the
+    /// cell's counts are not yet backfilled. The first such call on the
+    /// writer runs the backfill, for the next query; this one scans.
+    #[cfg(feature = "opencypher")]
+    async fn vertex_label_count(&self, cell_id: &str, label: &str) -> Result<Option<u64>> {
+        if self
+            .read_remote(&keys::vertex_label_counts_ready(cell_id))
+            .await?
+            .is_none()
+        {
+            // Best effort, for the next query: never inside an explicit
+            // transaction (it would join it), and never waiting for the write
+            // lock behind one (a read would stall until its COMMIT).
+            let lock_free = self.db.write_lock().try_lock().is_ok();
+            if lock_free && !crate::core::state::in_explicit_transaction() {
+                if let Err(error) = self.ensure_vertex_label_counts(cell_id).await {
+                    tracing::debug!(%cell_id, %error, "label counts not backfilled here");
+                }
+            }
+            return Ok(None);
+        }
+        let key = keys::vertex_label_count(cell_id, label);
+        Ok(Some(match self.read_remote(&key).await? {
+            Some(value) => decode_u64(&key, &value)?,
+            None => 0,
+        }))
+    }
+
+    /// `MATCH ()-[r]->() RETURN type(r), count(*)` and its typed and
+    /// ungrouped forms: per type, each source's matches counted from the
+    /// same cursor-batched neighbour and record reads the row path uses, with
+    /// no row, no metadata and no allocation per relationship. Streaming
+    /// every relationship through the row engine took 11 s at 0.5M
+    /// relationships and passed the 30 s limit at 2M.
+    #[cfg(feature = "opencypher")]
+    async fn try_execute_relationship_type_count(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        query: &ParsedRowQuery,
+        window: QueryWindow,
+        budget: &QueryBudget,
+    ) -> Result<Option<QueryResultSet>> {
+        if !crate::core::state::fast_paths_enabled() {
+            return Ok(None);
+        }
+        let [group] = query.pattern_groups.as_slice() else {
+            return Ok(None);
+        };
+        let edges = match group.patterns.as_slice() {
+            [RowPattern::Edge(edge)] if edge.hop_range.is_none() => vec![edge.clone()],
+            [RowPattern::EdgeAlternatives(alternatives)]
+                if alternatives.edge.hop_range.is_none() =>
+            {
+                resolved_edge_alternatives(alternatives)?
+            }
+            _ => return Ok(None),
+        };
+        // Labels are checked against the label index below, not per edge.
+        let free = |node: &RowNodePattern| node.id.is_none() && node.properties.is_empty();
+        if group.optional
+            || group.predicate.is_some()
+            || !query.with_stages.is_empty()
+            || query.distinct
+            || edges.iter().any(|edge| {
+                edge.skip_self_loops
+                    || !free(&edge.src)
+                    || !free(&edge.dst)
+                    || !edge.properties.is_empty()
+                    // `(x)-[:K]->(x)` counts self-loops only, which the
+                    // relationship index does not answer.
+                    || (edge.src.binding.is_some() && edge.src.binding == edge.dst.binding)
+            })
+        {
+            return Ok(None);
+        }
+        // An untyped pattern over a graph with no relationships resolves to no
+        // types at all; the row path answers that.
+        let Some(first) = edges.first() else {
+            return Ok(None);
+        };
+        let relationship = first.binding.as_deref();
+        let mut by_type = false;
+        for projection in &query.projections {
+            match projection {
+                RowProjection::CountAll => {}
+                RowProjection::Aggregate {
+                    function: RowAggregateFunction::Count,
+                    expression: RowExpression::Variable { binding },
+                } if Some(binding.as_str()) == relationship => {}
+                RowProjection::Expression {
+                    expression:
+                        RowExpression::Function {
+                            function: RowFunction::Type,
+                            arguments,
+                        },
+                } if matches!(arguments.as_slice(), [RowExpression::Variable { binding }]
+                    if Some(binding.as_str()) == relationship) =>
+                {
+                    by_type = true;
+                }
+                _ => return Ok(None),
+            }
+        }
+        let src_labels = self
+            .label_members(cell_id, &first.src.labels, read_epoch, budget)
+            .await?;
+        let dst_labels = self
+            .label_members(cell_id, &first.dst.labels, read_epoch, budget)
+            .await?;
+        let mut counts = Vec::with_capacity(edges.len());
+        for edge in &edges {
+            counts.push((
+                edge.edge_type.clone(),
+                self.relationship_type_count(
+                    cell_id,
+                    &edge.edge_type,
+                    src_labels.as_deref(),
+                    dst_labels.as_deref(),
+                    read_epoch,
+                    budget,
+                )
+                .await?,
+            ));
+        }
+        let mut totals: Vec<(Option<String>, u64)> = if by_type {
+            counts
+                .into_iter()
+                .filter(|(_, count)| *count > 0)
+                .map(|(edge_type, count)| (Some(edge_type), count))
+                .collect()
+        } else {
+            vec![(None, counts.iter().map(|(_, count)| count).sum())]
+        };
+        totals.sort();
+        let mut projected = Vec::with_capacity(totals.len());
+        for (edge_type, count) in totals {
+            let values = query
+                .projections
+                .iter()
+                .map(|projection| match projection {
+                    RowProjection::Expression { .. } => QueryValue::Property(
+                        VertexPropertyValue::String(edge_type.clone().unwrap_or_default()),
+                    ),
+                    _ => QueryValue::Count(count),
+                })
+                .collect();
+            let row = QueryRow::new(values);
+            let sort_keys = sort_keys_for_projected_only(
+                &row,
+                &query.projections,
+                &query.columns,
+                &query.order_by,
+            )?;
+            push_projected_query_row(&mut projected, row, sort_keys, budget)?;
+        }
+        Ok(Some(self.finish_projected_rows(
+            query.columns.clone(),
+            projected,
+            &query.order_by,
+            query.distinct,
+            window,
+            budget,
+        )?))
+    }
+
+    /// The vertices carrying every one of `labels`, ascending — a semijoin
+    /// filter that proves a label by membership instead of a metadata read
+    /// per vertex (sideways information passing; Kùzu's node masks). `None`
+    /// for no labels: nothing to check.
+    #[cfg(feature = "opencypher")]
+    pub(super) async fn label_members(
+        &self,
+        cell_id: &str,
+        labels: &BTreeSet<String>,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+    ) -> Result<Option<Vec<VertexId>>> {
+        let mut members: Option<Vec<VertexId>> = None;
+        for label in labels {
+            let mut vertices = self
+                .scan_vertex_label_index_at(cell_id, label, read_epoch, budget)
+                .await?;
+            vertices.sort_unstable();
+            vertices.dedup();
+            members = Some(match members {
+                Some(previous) => previous
+                    .into_iter()
+                    .filter(|id| vertices.binary_search(id).is_ok())
+                    .collect(),
+                None => vertices,
+            });
+        }
+        Ok(members)
+    }
+
+    /// How many rows `(:S)-[:T]->(:D)` matches: per source, its records (and
+    /// the structural edge where it carries properties of its own), or the
+    /// structural edge alone — `SourceRelationshipRows::rows` — summed over
+    /// the type's sources, a chunk of sources at a time. `src_labels` and
+    /// `dst_labels` are the ascending members of the endpoints' labels.
+    #[cfg(feature = "opencypher")]
+    async fn relationship_type_count(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+        src_labels: Option<&[VertexId]>,
+        dst_labels: Option<&[VertexId]>,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+    ) -> Result<u64> {
+        // `b` free: the sources' degree counters are the count, with no
+        // neighbour list read (81 ms on 20k relationships, a scan of them).
+        if dst_labels.is_none() {
+            if let Some(degrees) = self
+                .counted_degrees(cell_id, edge_type, true, src_labels, read_epoch, budget)
+                .await?
+            {
+                return Ok(degrees.iter().map(|(_, degree)| degree).sum());
+            }
+        }
+        let mut sources = Vec::new();
+        let mut iter = self
+            .scan_remote_prefix(&keys::degree_out_prefix(cell_id, edge_type))
+            .await?;
+        while let Some(kv) = iter.next().await? {
+            budget.check("cypher_type_count_sources")?;
+            let key = String::from_utf8_lossy(&kv.key).into_owned();
+            if decode_u64(&key, &kv.value)? == 0 {
+                continue;
+            }
+            if let Some(src) = key
+                .rsplit('/')
+                .next()
+                .and_then(|src| src.parse::<VertexId>().ok())
+            {
+                if src_labels.is_none_or(|members| members.binary_search(&src).is_ok()) {
+                    sources.push(src);
+                }
+            }
+        }
+        let dst_ok =
+            |dst: &VertexId| dst_labels.is_none_or(|members| members.binary_search(dst).is_ok());
+        let records = self
+            .relationship_multiplicity_needs_records(cell_id, edge_type)
+            .await?;
+        let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
+        let mut total = 0_u64;
+        for chunk in sources.chunks(AGGREGATE_STREAM_CHUNK) {
+            budget.check("cypher_type_count")?;
+            let neighbors = self
+                .out_neighbors_for_sources(
+                    &snapshot.storage_snapshot,
+                    cell_id,
+                    edge_type,
+                    chunk,
+                    read_epoch,
+                )
+                .await?;
+            if !records {
+                total += neighbors.iter().flatten().filter(|dst| dst_ok(dst)).count() as u64;
+                continue;
+            }
+            let rows = self
+                .source_relationship_rows_for(
+                    &snapshot.storage_snapshot,
+                    cell_id,
+                    edge_type,
+                    chunk,
+                    budget,
+                )
+                .await?;
+            for (list, rows) in neighbors.iter().zip(&rows) {
+                for dst in list.iter().filter(|dst| dst_ok(dst)) {
+                    total += rows.rows(edge_type, *dst).len() as u64;
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    /// `MATCH (u:L) WITH u ORDER BY u.id LIMIT k …`: the rows the WITH keeps
+    /// are known from the label's members alone when every id is the integer
+    /// a client named, so only those `skip + limit` nodes are read, not every
+    /// member (late materialisation: 188 ms for 1,000 of 50k nodes, each
+    /// decoded to be dropped). The WITH then runs as written over them.
+    /// `None` for any other shape, or a member without such an id.
+    #[cfg(feature = "opencypher")]
+    async fn id_ordered_top_bindings(
+        &self,
+        cell_id: &str,
+        query: &ParsedRowQuery,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+    ) -> Result<Option<Vec<BindingRow>>> {
+        if !crate::core::state::fast_paths_enabled() {
+            return Ok(None);
+        }
+        let Some(stage) = query.with_stages.first() else {
+            return Ok(None);
+        };
+        // One MATCH comes as `patterns` (with `predicate`) or as one group.
+        let (patterns, predicate, optional, binds_paths) = match query.pattern_groups.as_slice() {
+            [] => (&query.patterns, query.predicate.as_ref(), false, false),
+            // `patterns` mirrors a lone group's.
+            [group] if query.patterns.is_empty() || query.patterns == group.patterns => (
+                &group.patterns,
+                group.predicate.as_ref(),
+                group.optional,
+                group.binds_paths(),
+            ),
+            _ => return Ok(None),
+        };
+        let [RowPattern::Node(node)] = patterns.as_slice() else {
+            return Ok(None);
+        };
+        let Some(binding) = node.binding.as_deref() else {
+            return Ok(None);
+        };
+        let passes_node = matches!(
+            (stage.projections.as_slice(), stage.columns.as_slice()),
+            ([RowProjection::Variable { binding: projected }], [column])
+                if projected == binding && column.name == binding
+        );
+        let ascending = match stage.order_by.as_slice() {
+            [first, ..]
+                if stage.order_by.iter().all(|sort| {
+                    matches!(&sort.expression, RowSortExpression::NodeId { binding: sorted } if sorted == binding)
+                }) =>
+            {
+                first.ascending
+            }
+            _ => return Ok(None),
+        };
+        let Some(limit) = stage.window.limit else {
+            return Ok(None);
+        };
+        if optional
+            || predicate.is_some()
+            || binds_paths
+            || node.labels.is_empty()
+            || node.id.is_some()
+            || !node.properties.is_empty()
+            || !node.seeks.is_empty()
+            || !node.join_on.is_empty()
+            || !passes_node
+            || stage.distinct
+            || stage.predicate.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(members) = self
+            .label_members(cell_id, &node.labels, read_epoch, budget)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let mut keyed = Vec::with_capacity(members.len());
+        for vertex in members {
+            let Some(id) = id_property(vertex) else {
+                return Ok(None);
+            };
+            keyed.push((id, vertex));
+        }
+        keyed.sort_unstable();
+        if !ascending {
+            keyed.reverse();
+        }
+        let keep = usize::try_from(stage.window.skip)
+            .unwrap_or(usize::MAX)
+            .saturating_add(limit);
+        keyed.truncate(keep);
+        let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
+        let mut metadata = BTreeMap::new();
+        self.vertex_metadata_for(
+            &snapshot.storage_snapshot,
+            cell_id,
+            keyed.iter().map(|(_, vertex)| *vertex),
+            &mut metadata,
+            budget,
+        )
+        .await?;
+        let mut rows = Vec::with_capacity(keyed.len());
+        for (_, vertex) in keyed {
+            // A member the snapshot no longer holds is not a match.
+            let Some(metadata) = metadata.get(&vertex) else {
+                continue;
+            };
+            let mut row = BindingRow::default();
+            row.values.insert(binding.to_string(), vertex);
+            row.metadata
+                .insert(binding.to_string(), Arc::clone(metadata));
+            rows.push(row);
+        }
+        Ok(Some(rows))
+    }
+
+    /// `MATCH (u:L)-[:T]->() RETURN u.id, count(*) AS d ORDER BY d DESC LIMIT 5`
+    /// (and `<-[:T]-`): each `u`'s count is its degree counter
+    /// (`counted_degrees`), so no relationship is expanded (degree top: 108 ms
+    /// on 20k relationships, neighbour lists read only to be counted). The
+    /// group key is what the projection makes of `u`, so sources it does not
+    /// tell apart sum, as any grouping. `None` for any other shape, before
+    /// anything is read beyond the counters, and where the counters are not
+    /// exact: the general path runs.
+    #[cfg(feature = "opencypher")]
+    async fn try_execute_degree_groups(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        query: &ParsedRowQuery,
+        window: QueryWindow,
+        budget: &QueryBudget,
+    ) -> Result<Option<QueryResultSet>> {
+        if !crate::core::state::fast_paths_enabled() {
+            return Ok(None);
+        }
+        let [group] = query.pattern_groups.as_slice() else {
+            return Ok(None);
+        };
+        let [RowPattern::Edge(edge)] = group.patterns.as_slice() else {
+            return Ok(None);
+        };
+        if group.optional
+            || group.predicate.is_some()
+            || group.binds_paths()
+            || !query.with_stages.is_empty()
+            || query.distinct
+            || edge.hop_range.is_some()
+            || edge.edge_type.is_empty()
+            || edge.skip_self_loops
+            || !edge.properties.is_empty()
+            || !edge.join_on.is_empty()
+        {
+            return Ok(None);
+        }
+        // The grouped end: the one the non-aggregate projections read.
+        let reads = |projection: &RowProjection| match projection {
+            RowProjection::NodeId { binding }
+            | RowProjection::Property { binding, .. }
+            | RowProjection::Variable { binding } => Some(binding.clone()),
+            _ => None,
+        };
+        let mut grouped: Option<String> = None;
+        let mut needs_metadata = false;
+        for projection in &query.projections {
+            match projection {
+                RowProjection::CountAll => {}
+                RowProjection::NodeId { .. }
+                | RowProjection::Property { .. }
+                | RowProjection::Variable { .. } => {
+                    let binding = reads(projection).expect("a read projection");
+                    if grouped.as_ref().is_some_and(|grouped| *grouped != binding) {
+                        return Ok(None);
+                    }
+                    needs_metadata |= !matches!(projection, RowProjection::NodeId { .. });
+                    grouped = Some(binding);
+                }
+                _ => return Ok(None),
+            }
+        }
+        let Some(grouped) = grouped else {
+            return Ok(None);
+        };
+        // A grouping: without a count, `RETURN v.id` is a row per match, not
+        // per `v`.
+        if !query
+            .projections
+            .iter()
+            .any(|projection| matches!(projection, RowProjection::CountAll))
+        {
+            return Ok(None);
+        }
+        let (node, free, outgoing) = if edge.src.binding.as_deref() == Some(grouped.as_str()) {
+            (&edge.src, &edge.dst, true)
+        } else if edge.dst.binding.as_deref() == Some(grouped.as_str()) {
+            (&edge.dst, &edge.src, false)
+        } else {
+            return Ok(None);
+        };
+        if node.id.is_some()
+            || !node.properties.is_empty()
+            || !node.seeks.is_empty()
+            || !node.join_on.is_empty()
+            || free.id.is_some()
+            || !free.labels.is_empty()
+            || !free.properties.is_empty()
+            || !free.seeks.is_empty()
+            || free.binding == node.binding
+        {
+            return Ok(None);
+        }
+        let members = self
+            .label_members(cell_id, &node.labels, read_epoch, budget)
+            .await?;
+        let Some(degrees) = self
+            .counted_degrees(
+                cell_id,
+                &edge.edge_type,
+                outgoing,
+                members.as_deref(),
+                read_epoch,
+                budget,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        // `u.id` reads the node only when its id is not the integer one a
+        // client named (a text id, or none).
+        let mut metadata = BTreeMap::new();
+        let to_read: Vec<VertexId> = degrees
+            .iter()
+            .map(|(vertex, _)| *vertex)
+            .filter(|vertex| needs_metadata || id_property(*vertex).is_none())
+            .collect();
+        if !to_read.is_empty() {
+            let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
+            self.vertex_metadata_for(
+                &snapshot.storage_snapshot,
+                cell_id,
+                to_read,
+                &mut metadata,
+                budget,
+            )
+            .await?;
+        }
+        let keys: Vec<RowProjection> = query
+            .projections
+            .iter()
+            .filter(|projection| !matches!(projection, RowProjection::CountAll))
+            .cloned()
+            .collect();
+        let mut groups: BTreeMap<Vec<QueryValue>, (Vec<QueryValue>, u64)> = BTreeMap::new();
+        for (vertex, degree) in degrees {
+            budget.check("cypher_degree_groups")?;
+            let mut row = BindingRow::default();
+            row.values.insert(grouped.clone(), vertex);
+            if let Some(metadata) = metadata.get(&vertex) {
+                row.metadata.insert(grouped.clone(), Arc::clone(metadata));
+            }
+            let values = project_binding_row(&row, &keys)?.values;
+            let entry = groups
+                .entry(equivalence_key(&values))
+                .or_insert_with(|| (values, 0));
+            entry.1 = entry.1.saturating_add(degree);
+        }
+        let mut projected = Vec::with_capacity(groups.len());
+        for (_, (values, count)) in groups {
+            let mut values = values.into_iter();
+            let row = QueryRow::new(
+                query
+                    .projections
+                    .iter()
+                    .map(|projection| match projection {
+                        RowProjection::CountAll => QueryValue::Count(count),
+                        _ => values.next().unwrap_or(QueryValue::Null),
+                    })
+                    .collect(),
+            );
+            let Ok(sort_keys) = sort_keys_for_projected_only(
+                &row,
+                &query.projections,
+                &query.columns,
+                &query.order_by,
+            ) else {
+                return Ok(None);
+            };
+            push_projected_query_row(&mut projected, row, sort_keys, budget)?;
+        }
+        Ok(Some(self.finish_projected_rows(
+            query.columns.clone(),
+            projected,
+            &query.order_by,
+            query.distinct,
+            window,
+            budget,
+        )?))
+    }
+
+    /// `MATCH (a ...)-[:T*m..n]->(b) RETURN <a's values>, count(*)`: each
+    /// source's reachable set comes out of the multi-source BFS as a list,
+    /// so its count needs no row per (source, vertex) pair. Building those
+    /// rows put a 2,000-source `*` over the intermediate-row limit at 100k
+    /// people. Counting `b` matches `count(*)`, since each pair is distinct;
+    /// `count(DISTINCT b)` only when every group is a single source.
+    #[cfg(feature = "opencypher")]
+    async fn try_execute_reachable_count(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        query: &ParsedRowQuery,
+        window: QueryWindow,
+        budget: &QueryBudget,
+    ) -> Result<Option<QueryResultSet>> {
+        if !crate::core::state::fast_paths_enabled() {
+            return Ok(None);
+        }
+        let [group] = query.pattern_groups.as_slice() else {
+            return Ok(None);
+        };
+        let [RowPattern::Edge(edge)] = group.patterns.as_slice() else {
+            return Ok(None);
+        };
+        let (Some(hop_range), Some(src)) = (edge.hop_range, edge.src.binding.as_deref()) else {
+            return Ok(None);
+        };
+        if !edge.distinct_endpoints
+            || group.optional
+            || group.predicate.is_some()
+            || !query.with_stages.is_empty()
+            || query.distinct
+            || edge.binding.is_some()
+            || edge.skip_self_loops
+            || edge.dst.id.is_some()
+            || node_has_metadata_constraints(&edge.dst)
+        {
+            return Ok(None);
+        }
+        let dst = edge.dst.binding.as_deref();
+        let of_dst = |expression: &RowExpression| {
+            matches!(expression, RowExpression::Variable { binding } | RowExpression::NodeId { binding }
+                if Some(binding.as_str()) == dst)
+        };
+        let mut keyed_by_source = false;
+        let mut distinct = false;
+        let mut counts = false;
+        for projection in &query.projections {
+            match projection {
+                RowProjection::CountAll => counts = true,
+                RowProjection::Aggregate {
+                    function: RowAggregateFunction::Count,
+                    expression,
+                } if of_dst(expression) => {
+                    counts = true;
+                }
+                RowProjection::Aggregate {
+                    function: RowAggregateFunction::CountDistinct,
+                    expression,
+                } if of_dst(expression) => {
+                    counts = true;
+                    distinct = true;
+                }
+                RowProjection::NodeId { binding } | RowProjection::Variable { binding }
+                    if binding == src =>
+                {
+                    keyed_by_source = true;
+                }
+                RowProjection::Property { binding, .. } if binding == src => {}
+                _ => return Ok(None),
+            }
+        }
+        // DISTINCT counts each source's endpoints, so it needs one group per
+        // source: keyed by it, or a single source pinned by id.
+        if !counts || (distinct && !keyed_by_source && edge.src.id.is_none()) {
+            return Ok(None);
+        }
+        let Some((candidates, unproven)) = self
+            .proven_candidate_vertex_ids(cell_id, &edge.src, read_epoch, budget)
+            .await?
+        else {
+            return Ok(None);
+        };
+        // The source's own constraints, and the metadata its projections read.
+        let mut metadata = BTreeMap::new();
+        if unproven.hydrate || node_has_metadata_constraints(&unproven) {
+            let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
+            self.vertex_metadata_for(
+                &snapshot.storage_snapshot,
+                cell_id,
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|id| vertex_needs_metadata(&unproven, *id)),
+                &mut metadata,
+                budget,
+            )
+            .await?;
+        }
+        let mut sources = Vec::with_capacity(candidates.len());
+        let mut source_rows = Vec::with_capacity(candidates.len());
+        for id in candidates {
+            let Some(mut row) = BindingRow::from_node(&unproven, id) else {
+                continue;
+            };
+            if let Some(metadata) = metadata.get(&id) {
+                row.metadata.insert(src.to_string(), Arc::clone(metadata));
+            }
+            if row_matches_node(&row, &unproven)? {
+                sources.push(id);
+                source_rows.push(row);
+            }
+        }
+        let steps = [(edge.edge_type.clone(), false)];
+        let (per_source, edge_visits) = self
+            .reachable_per_source(cell_id, &steps, &sources, hop_range, read_epoch, budget)
+            .await?;
+        self.ensure_query_scan_edges("cypher_reachable_edge_visits", edge_visits)?;
+        let group_indexes: Vec<usize> = query
+            .projections
+            .iter()
+            .enumerate()
+            .filter(|(_, projection)| !is_aggregate_projection(projection))
+            .map(|(index, _)| index)
+            .collect();
+        let mut groups: BTreeMap<Vec<QueryValue>, (Vec<QueryValue>, u64)> = BTreeMap::new();
+        for (row, reached) in source_rows.iter().zip(&per_source) {
+            budget.check("cypher_reachable_count")?;
+            // A source reaching nothing yields no row, so no group.
+            if reached.is_empty() {
+                continue;
+            }
+            let key = group_indexes
+                .iter()
+                .map(|index| project_single_binding_value(row, &query.projections[*index]))
+                .collect::<Result<Vec<_>>>()?;
+            groups
+                .entry(equivalence_key(&key))
+                .or_insert_with(|| (key, 0))
+                .1 += reached.len() as u64;
+        }
+        // No rows and no grouping still answer once: `count(*)` is 0.
+        if groups.is_empty() && group_indexes.is_empty() {
+            groups.insert(Vec::new(), (Vec::new(), 0));
+        }
+        let mut projected = Vec::with_capacity(groups.len());
+        for (key, count) in groups.into_values() {
+            let mut key = key.into_iter();
+            let values = query
+                .projections
+                .iter()
+                .map(|projection| {
+                    if is_aggregate_projection(projection) {
+                        QueryValue::Count(count)
+                    } else {
+                        key.next().unwrap_or(QueryValue::Null)
+                    }
+                })
+                .collect();
+            let row = QueryRow::new(values);
+            let sort_keys = sort_keys_for_projected_only(
+                &row,
+                &query.projections,
+                &query.columns,
+                &query.order_by,
+            )?;
+            push_projected_query_row(&mut projected, row, sort_keys, budget)?;
+        }
+        Ok(Some(self.finish_projected_rows(
+            query.columns.clone(),
+            projected,
+            &query.order_by,
+            query.distinct,
+            window,
+            budget,
+        )?))
+    }
+
+    /// An aggregate over one edge pattern with no seekable endpoint
+    /// (`MATCH ()-[r]->() RETURN type(r), count(*)`): each relationship type's
+    /// sources come from its out-degree counters, in key order, and are
+    /// expanded and aggregated a chunk at a time. Materialising every edge
+    /// first put a whole-graph count over the intermediate-row limit.
+    #[cfg(feature = "opencypher")]
+    async fn try_stream_aggregate_by_edge_sources(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        query: &ParsedRowQuery,
+        window: QueryWindow,
+        budget: &QueryBudget,
+    ) -> Result<Option<QueryResultSet>> {
+        if !crate::core::state::fast_paths_enabled() {
+            return Ok(None);
+        }
+        let [group] = query.pattern_groups.as_slice() else {
+            return Ok(None);
+        };
+        let edges = match group.patterns.as_slice() {
+            [RowPattern::Edge(edge)] if edge.hop_range.is_none() => vec![edge.clone()],
+            [RowPattern::EdgeAlternatives(alternatives)]
+                if alternatives.edge.hop_range.is_none() =>
+            {
+                resolved_edge_alternatives(alternatives)?
+            }
+            _ => return Ok(None),
+        };
+        // Undirected halves expand from both ends, and a pattern predicate needs
+        // the batch it resolves over; leave both to the rows path.
+        if edges
+            .iter()
+            .any(|edge| edge.skip_self_loops || edge.src.id.is_some())
+            || group.predicate.as_ref().is_some_and(has_pattern_predicate)
+        {
+            return Ok(None);
+        }
+        let mut aggregation = Aggregation::new(&query.projections);
+        for edge in &edges {
+            let mut sources = Vec::new();
+            let mut iter = self
+                .scan_remote_prefix(&keys::degree_out_prefix(cell_id, &edge.edge_type))
+                .await?;
+            while let Some(kv) = iter.next().await? {
+                budget.check("cypher_streaming_edge_sources")?;
+                let key = String::from_utf8_lossy(&kv.key).into_owned();
+                if decode_u64(&key, &kv.value)? == 0 {
+                    continue;
+                }
+                let src = key
+                    .rsplit('/')
+                    .next()
+                    .and_then(|src| src.parse::<VertexId>().ok())
+                    .ok_or_else(|| GraphError::CorruptValue {
+                        key: key.clone(),
+                        reason: "degree counter key has no source id".to_string(),
+                    })?;
+                sources.push(src);
+            }
+            for chunk in sources.chunks(AGGREGATE_STREAM_CHUNK) {
+                budget.check("cypher_streaming_aggregate")?;
+                let rows = self
+                    .match_edge_row_pattern_from_sources(
+                        cell_id,
+                        edge,
+                        chunk.to_vec(),
+                        read_epoch,
+                        budget,
+                    )
+                    .await?;
+                for row in &rows {
+                    if let Some(predicate) = &group.predicate {
+                        if !row_predicate_matches(row, predicate)? {
+                            continue;
+                        }
+                    }
+                    aggregation.add(row, budget)?;
+                }
+            }
+        }
+        let projected = aggregation.finish(&query.columns, &query.order_by, budget)?;
+        Ok(Some(self.finish_projected_rows(
+            query.columns.clone(),
+            projected,
+            &query.order_by,
+            query.distinct,
+            window,
+            budget,
+        )?))
+    }
+
+    /// One projecting `WITH`: project (or aggregate), then DISTINCT, ORDER BY,
+    /// SKIP and LIMIT, then WHERE — Cypher's order. Its rows are intermediate,
+    /// so they count against the intermediate-row limit, not the result's.
+    #[cfg(feature = "opencypher")]
+    async fn apply_with_stage(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        mut bindings: Vec<BindingRow>,
+        stage: &RowWithStage,
+        unwind_drops: &[bool],
+        budget: &QueryBudget,
+    ) -> Result<Vec<BindingRow>> {
+        budget.check("cypher_with")?;
+        self.resolve_comprehensions(
+            cell_id,
+            read_epoch,
+            budget,
+            &stage.projections,
+            &stage.order_by,
+            &mut bindings,
+        )
+        .await?;
+        if let Some(patterns) = projection_pattern_predicates(&stage.projections, &stage.order_by) {
+            self.resolve_pattern_predicates(cell_id, read_epoch, budget, &patterns, &mut bindings)
+                .await?;
+        }
+        let projected = if row_projections_have_aggregates(&stage.projections) {
+            aggregate_projected_rows(
+                bindings,
+                &stage.projections,
+                &stage.columns,
+                &stage.order_by,
+                budget,
+            )?
+        } else {
+            let mut projected = Vec::with_capacity(bindings.len());
+            for binding in &bindings {
+                budget.check("cypher_with_project")?;
+                let row = project_binding_row(binding, &stage.projections)?;
+                let sort_keys = sort_keys_for_row(binding, &row, &stage.columns, &stage.order_by)?;
+                projected.push(ProjectedQueryRow { row, sort_keys });
+            }
+            projected
+        };
+        self.finish_with_stage(
+            cell_id,
+            read_epoch,
+            projected,
+            stage,
+            unwind_drops,
+            None,
+            budget,
+        )
+        .await
+    }
+
+    /// A `WITH`'s projected rows on to the next clause: DISTINCT, ORDER BY,
+    /// SKIP and LIMIT, then WHERE.
+    #[cfg(feature = "opencypher")]
+    /// `return_top`: the query's RETURN keeps only its best `keep` of this
+    /// stage's rows (`top_k_after_final_with`), so only those are held.
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_with_stage(
+        &self,
+        cell_id: &str,
+        read_epoch: StorageSequence,
+        projected: Vec<ProjectedQueryRow>,
+        stage: &RowWithStage,
+        unwind_drops: &[bool],
+        return_top: Option<(&ParsedRowQuery, usize)>,
+        budget: &QueryBudget,
+    ) -> Result<Vec<BindingRow>> {
+        let skip = usize::try_from(stage.window.skip).unwrap_or(usize::MAX);
+        let keep = stage.window.limit.map(|limit| skip.saturating_add(limit));
+        let projected =
+            self.order_projected_rows(projected, &stage.order_by, stage.distinct, keep, budget)?;
+        let mut rows: Vec<BindingRow> = projected
+            .into_iter()
+            .skip(skip)
+            .take(stage.window.limit.unwrap_or(usize::MAX))
+            .map(|projected| BindingRow::from_with_columns(&stage.columns, projected.row.values))
+            .collect();
+        if let Some(predicate) = &stage.predicate {
+            self.resolve_pattern_predicates(cell_id, read_epoch, budget, predicate, &mut rows)
+                .await?;
+            let mut kept = Vec::with_capacity(rows.len());
+            for row in rows {
+                budget.check("cypher_with_where")?;
+                if row_predicate_matches(&row, predicate)? {
+                    kept.push(row);
+                }
+            }
+            rows = kept;
+        }
+        // UNWIND: a row per element of a list, none for null or an empty
+        // list, the value itself for anything else.
+        for (unwind, (expression, alias)) in stage.unwind.iter().enumerate() {
+            let mut expanded = Vec::with_capacity(rows.len());
+            for mut row in rows {
+                budget.check("cypher_unwind")?;
+                let elements = match eval_query_value(&row, expression)? {
+                    QueryValue::List(elements) => elements,
+                    QueryValue::Null => Vec::new(),
+                    value => vec![value],
+                };
+                // A list nothing after reads is not copied into every row:
+                // `collect(f) AS fs UNWIND fs AS f` would otherwise hold the
+                // whole list once per element, quadratic in its length.
+                if let (Some(true), RowExpression::Variable { binding }) =
+                    (unwind_drops.get(unwind), expression)
+                {
+                    row.scalars.retain(|name, _| name != binding);
+                }
+                for element in elements {
+                    let mut next = row.clone();
+                    next.bind_value(alias.clone(), element);
+                    expanded.push(next);
+                    self.ensure_query_intermediate_rows("cypher_unwind_rows", expanded.len())?;
+                }
+            }
+            rows = expanded;
+        }
+        // `WITH n, count(*) AS d RETURN … ORDER BY d DESC LIMIT 10` over 300k
+        // groups was refused at the intermediate-row limit for ten rows sent
+        // (scale test "top degree"); the RETURN's top-k of these rows, ties in
+        // input order, is what its own sort would keep.
+        if let Some((query, keep)) = return_top {
+            if rows.len() > keep {
+                rows = top_binding_rows(rows, query, keep, budget)?;
+            }
+        }
+        self.ensure_query_intermediate_rows("cypher_with_rows", rows.len())?;
+        Ok(rows)
+    }
+
+    /// `order_projected_rows`' best `keep` of rows still being produced, the
+    /// dropped rows' bytes handed back to the result budget, which bounds the
+    /// rows a client is sent, not every row a top-k looked at. The kept rows
+    /// come back sorted, ahead of any rows pushed after them, so ties keep
+    /// falling exactly as the full stable sort would.
+    #[cfg(feature = "opencypher")]
+    fn retain_top_projected_rows(
+        &self,
+        projected: Vec<ProjectedQueryRow>,
+        order_by: &[RowSort],
+        keep: usize,
+        budget: &QueryBudget,
+    ) -> Result<Vec<ProjectedQueryRow>> {
+        let bytes = |rows: &[ProjectedQueryRow]| -> u64 {
+            rows.iter().map(|p| p.row.estimated_resident_bytes()).sum()
+        };
+        let before = bytes(&projected);
+        let kept = self.order_projected_rows(projected, order_by, false, Some(keep), budget)?;
+        budget.release_result_bytes(before.saturating_sub(bytes(&kept)));
+        Ok(kept)
+    }
+
+    /// DISTINCT then ORDER BY, shared by `RETURN` and `WITH`.
+    #[cfg(feature = "opencypher")]
+    fn order_projected_rows(
+        &self,
+        mut projected: Vec<ProjectedQueryRow>,
+        order_by: &[RowSort],
+        distinct: bool,
+        keep: Option<usize>,
+        budget: &QueryBudget,
+    ) -> Result<Vec<ProjectedQueryRow>> {
+        if distinct {
+            let mut deduped = Vec::with_capacity(projected.len());
+            let mut seen = BTreeSet::new();
+            for row in projected {
+                budget.check("cypher_distinct_rows")?;
+                if seen.insert(equivalence_key(&row.row.values)) {
+                    deduped.push(row);
+                }
+            }
+            projected = deduped;
+            self.ensure_query_intermediate_rows("cypher_distinct_rows", projected.len())?;
+        }
+        match keep {
+            // `ORDER BY ... LIMIT k`: select the first k in linear time and
+            // sort only those. Input position breaks ties, so the rows and
+            // their order are exactly what the full stable sort gives.
+            Some(keep) if !order_by.is_empty() && keep < projected.len() => {
+                let mut indexed: Vec<_> = projected.into_iter().enumerate().collect();
+                let order = |left: &(usize, ProjectedQueryRow),
+                             right: &(usize, ProjectedQueryRow)| {
+                    compare_projected_rows(&left.1, &right.1, order_by).then(left.0.cmp(&right.0))
+                };
+                if keep > 0 {
+                    indexed.select_nth_unstable_by(keep - 1, order);
+                }
+                indexed.truncate(keep);
+                indexed.sort_by(order);
+                projected = indexed.into_iter().map(|(_, row)| row).collect();
+            }
+            _ if !order_by.is_empty() => {
+                projected.sort_by(|left, right| compare_projected_rows(left, right, order_by));
+            }
+            _ => {}
+        }
+        budget.check("cypher_sort_rows")?;
+        Ok(projected)
     }
 
     async fn out_neighbors_window_at(
@@ -5044,6 +17476,9 @@ impl GraphShard {
         cursor_offset: u64,
         page_size: usize,
     ) -> Result<Option<QueryResultPage>> {
+        if !crate::core::state::fast_paths_enabled() {
+            return Ok(None);
+        }
         let Some(request) = graph_kernel_row_query_request(query) else {
             return Ok(None);
         };
@@ -5066,7 +17501,7 @@ impl GraphShard {
         if request.edge.dst.id.is_none() {
             match request.projection {
                 GraphKernelProjection::NodeId => {
-                    let (mut vertices, edge_visits) = Box::pin(
+                    let Some((mut vertices, edge_visits)) = Box::pin(
                         self.reachable_vertices_window_in_hop_range_at(ReachableWindowRequest {
                             cell_id: &context.cell_id,
                             edge_type: &request.edge.edge_type,
@@ -5076,16 +17511,22 @@ impl GraphShard {
                             window: page_window,
                             ascending: request.ascending,
                             budget: &budget,
+                            trails: request.trails,
                         }),
                     )
-                    .await?;
+                    .await?
+                    else {
+                        return Ok(None);
+                    };
                     self.ensure_query_scan_edges(
                         "cypher_graph_kernel_page_window_edge_visits",
                         edge_visits,
                     )?;
                     let has_next = vertices.len() > page_size;
                     vertices.truncate(page_size);
-                    let rows = graph_kernel_node_id_rows(vertices, &budget)?;
+                    let Some(rows) = graph_kernel_node_id_rows(vertices, &budget)? else {
+                        return Ok(None);
+                    };
                     return Ok(Some(QueryResultPage::new(
                         query.columns.clone(),
                         rows,
@@ -5107,6 +17548,22 @@ impl GraphShard {
                         "cypher_graph_kernel_page_count_edge_visits",
                         edge_visits,
                     )?;
+                    if request.trails
+                        && !self
+                            .kernel_reach_counts_trails(
+                                &context.cell_id,
+                                &request.edge.edge_type,
+                                read_epoch,
+                                count,
+                                edge_visits,
+                                request.src,
+                                request.hop_range,
+                                &budget,
+                            )
+                            .await?
+                    {
+                        return Ok(None);
+                    }
                     let rows = vec![QueryRow::new(vec![QueryValue::Count(count)])];
                     let mut rows = self.apply_query_row_window(rows, page_window)?;
                     let has_next = rows.len() > page_size;
@@ -5131,6 +17588,22 @@ impl GraphShard {
             )
             .await?;
         self.ensure_query_scan_edges("cypher_graph_kernel_page_edge_visits", edge_visits)?;
+        if request.trails
+            && !self
+                .kernel_reach_counts_trails(
+                    &context.cell_id,
+                    &request.edge.edge_type,
+                    read_epoch,
+                    vertices.len() as u64,
+                    edge_visits,
+                    request.src,
+                    request.hop_range,
+                    &budget,
+                )
+                .await?
+        {
+            return Ok(None);
+        }
         if let Some(dst) = request.edge.dst.id {
             vertices.retain(|vertex| *vertex == dst);
         }
@@ -5177,6 +17650,9 @@ impl GraphShard {
         cursor_offset: u64,
         page_size: usize,
     ) -> Result<Option<QueryResultPage>> {
+        if !crate::core::state::fast_paths_enabled() {
+            return Ok(None);
+        }
         let Some(edge) = streaming_neighbor_page_edge(query) else {
             return Ok(None);
         };
@@ -5208,16 +17684,15 @@ impl GraphShard {
         let Some(src) = edge.src.id else {
             return Ok(None);
         };
-        let mut vertices = self
-            .out_neighbors_window_at(
-                &context.cell_id,
-                &edge.edge_type,
-                src,
-                read_epoch,
-                page_window,
-                Some(&budget),
-            )
+        let neighbors = self
+            .out_neighbors_at_for_query(&context.cell_id, &edge.edge_type, src, read_epoch, &budget)
             .await?;
+        // Pages are cut in vertex order and project vertex numbers: decided
+        // over all the source's neighbors, so every page takes one path.
+        if !graph_kernel_ids_are_vertices(&neighbors) {
+            return Ok(None);
+        }
+        let mut vertices = self.apply_query_window(neighbors, page_window)?;
         let has_next = vertices.len() > page_size;
         vertices.truncate(page_size);
 
@@ -5338,7 +17813,11 @@ impl GraphShard {
     }
 
     #[cfg(feature = "opencypher")]
-    fn ensure_query_scan_edges(&self, operation: &'static str, edges: u64) -> Result<()> {
+    pub(super) fn ensure_query_scan_edges(
+        &self,
+        operation: &'static str,
+        edges: u64,
+    ) -> Result<()> {
         ensure_limit(operation, edges, self.limits.max_query_scan_edges)
     }
 
@@ -5346,7 +17825,7 @@ impl GraphShard {
     fn push_binding_row(
         &self,
         rows: &mut Vec<BindingRow>,
-        row: BindingRow,
+        mut row: BindingRow,
         operation: &'static str,
     ) -> Result<()> {
         let next_len = rows
@@ -5358,6 +17837,9 @@ impl GraphShard {
                 limit: self.limits.max_query_intermediate_rows as u64,
             })?;
         self.ensure_query_intermediate_rows(operation, next_len)?;
+        let bytes = row.approx_bytes();
+        charge_query_memory(bytes, &self.limits)?;
+        row.charge = RowCharge(bytes);
         rows.push(row);
         Ok(())
     }
@@ -5455,20 +17937,27 @@ impl GraphShard {
         let (min_hops, max_hops) = hop_range;
         let snapshot = self.db.snapshot().await?;
         let mut frontier = BTreeSet::from([src]);
-        let mut reachable = BTreeSet::new();
+        // `*0..`: the source is its own zero-hop end, edges of the type or not.
+        let mut reachable = if min_hops == 0 {
+            frontier.clone()
+        } else {
+            BTreeSet::new()
+        };
         let mut edge_visits = 0_u64;
         for hop in 1..=max_hops {
             if frontier.is_empty() {
                 break;
             }
-            let mut next = BTreeSet::new();
-            for source in frontier {
+            // The whole level through cursor runs, read concurrently.
+            let sources: Vec<VertexId> = frontier.into_iter().collect();
+            for _ in &sources {
                 budget.check("graph_storage_frontier_source")?;
-                let neighbors = self
-                    .out_neighbors_in_storage_snapshot(
-                        &snapshot, cell_id, edge_type, source, read_epoch,
-                    )
-                    .await?;
+            }
+            let mut next = BTreeSet::new();
+            for neighbors in self
+                .out_neighbors_for_sources(&snapshot, cell_id, edge_type, &sources, read_epoch)
+                .await?
+            {
                 edge_visits = edge_visits.saturating_add(neighbors.len() as u64);
                 ensure_limit(
                     "graph_storage_frontier_edges",
@@ -5497,6 +17986,414 @@ impl GraphShard {
             edge_visits,
             backend: SparseKernelBackend::Adjacency,
         })
+    }
+
+    /// Vertices reachable from `src` where each hop follows any of `steps`
+    /// — `(type, incoming)` — for `-[:A|B*]->`, `-[*]-` and `*` without a
+    /// bound. A bounded range keeps the walk semantics of the single-type
+    /// path. An unbounded one runs to a fixpoint over (vertex, hops so far,
+    /// counted up to the minimum) states, so cycles end it; if the node's hop
+    /// limit is reached first the query fails rather than return a partial
+    /// answer.
+    #[cfg(feature = "opencypher")]
+    async fn reachable_over_steps(
+        &self,
+        cell_id: &str,
+        steps: &[(String, bool)],
+        src: VertexId,
+        (min_hops, max_hops): (u8, u8),
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+    ) -> Result<(Vec<VertexId>, u64)> {
+        validate_component("cell_id", cell_id)?;
+        let limit = self.limits.max_traversal_hops;
+        let unbounded = max_hops == UNBOUNDED_HOPS;
+        if !unbounded {
+            ensure_limit(
+                "cypher_match_reachable",
+                u64::from(max_hops),
+                u64::from(limit),
+            )?;
+        }
+        if min_hops > limit {
+            ensure_limit(
+                "cypher_match_reachable",
+                u64::from(min_hops),
+                u64::from(limit),
+            )?;
+        }
+        let snapshot = self.db.snapshot().await?;
+        let compiled = self
+            .compiled_step_topologies(cell_id, steps, read_epoch, budget)
+            .await?;
+        let mut edge_visits = 0_u64;
+        let mut frontier = vec![(src, 0_u8)];
+        let mut seen = BTreeSet::from([(src, 0_u8)]);
+        let mut reachable = BTreeSet::new();
+        if min_hops == 0 {
+            reachable.insert(src);
+        }
+        // One level more than the limit: finding new states there means the
+        // unbounded answer is not complete.
+        let unbounded_limit = self.limits.max_unbounded_traversal_levels;
+        let levels: u16 = if unbounded {
+            unbounded_limit.saturating_add(1)
+        } else {
+            u16::from(max_hops)
+        };
+        for level in 1..=levels {
+            if frontier.is_empty() {
+                break;
+            }
+            let vertices: BTreeSet<VertexId> = frontier.iter().map(|(vertex, _)| *vertex).collect();
+            let vertices: Vec<VertexId> = vertices.into_iter().collect();
+            let (neighbors_of, visits) = self
+                .level_neighbors(
+                    &snapshot, cell_id, steps, &compiled, &vertices, read_epoch, budget,
+                )
+                .await?;
+            edge_visits = edge_visits.saturating_add(visits);
+            ensure_limit(
+                "graph_storage_frontier_edges",
+                edge_visits,
+                self.limits.max_query_scan_edges,
+            )?;
+            let mut next = Vec::new();
+            for (vertex, hops) in &frontier {
+                let hops = if unbounded {
+                    hops.saturating_add(1).min(min_hops)
+                } else {
+                    // Bounded ranges are at most `max_traversal_hops` deep.
+                    u8::try_from(level).unwrap_or(u8::MAX)
+                };
+                for neighbor in neighbors_of.get(vertex).into_iter().flatten() {
+                    let state = (*neighbor, hops);
+                    // Bounded ranges are walks: a vertex is expanded again
+                    // at each level it is reached, as on the single-type path.
+                    if unbounded && !seen.insert(state) {
+                        continue;
+                    }
+                    if !unbounded && next.contains(&state) {
+                        continue;
+                    }
+                    next.push(state);
+                }
+            }
+            if unbounded && level > unbounded_limit && !next.is_empty() {
+                return Err(GraphError::AdmissionRejected {
+                    operation: "cypher_unbounded_traversal_hops",
+                    actual: u64::from(level),
+                    limit: u64::from(unbounded_limit),
+                });
+            }
+            for (vertex, hops) in &next {
+                if (unbounded && *hops >= min_hops) || (!unbounded && level >= u16::from(min_hops))
+                {
+                    reachable.insert(*vertex);
+                }
+            }
+            ensure_limit(
+                "graph_storage_frontier_vertices",
+                next.len() as u64,
+                self.limits.max_query_intermediate_rows as u64,
+            )?;
+            ensure_limit(
+                "graph_storage_reachable_vertices",
+                reachable.len() as u64,
+                self.limits.max_query_result_vertices as u64,
+            )?;
+            frontier = next;
+        }
+        // Walks may bounce back over the relationship they left by, which a
+        // Cypher path (a trail) may not; with incoming steps that makes the
+        // source look reachable from itself. Every other vertex is reached by
+        // a shortest walk, which is a trail, so only the source needs this.
+        let max_len = if unbounded {
+            self.limits.max_unbounded_traversal_levels
+        } else {
+            u16::from(max_hops)
+        };
+        if min_hops > 0
+            && reachable.contains(&src)
+            && steps.iter().any(|(_, incoming)| *incoming)
+            && !self
+                .source_on_closed_trail(cell_id, steps, src, max_len, &snapshot, read_epoch, budget)
+                .await?
+        {
+            reachable.remove(&src);
+        }
+        Ok((reachable.into_iter().collect(), edge_visits))
+    }
+
+    /// `reachable_over_steps` for many sources at once (MS-BFS, Then et al.,
+    /// VLDB 2015): each frontier vertex carries the set of sources that
+    /// reached it, so its neighbours are read once per level however many
+    /// sources share it. Each source's answer is what its own traversal
+    /// gives; pairs come out by source, then destination, as a per-source
+    /// loop would produce them.
+    #[cfg(feature = "opencypher")]
+    async fn reachable_per_source(
+        &self,
+        cell_id: &str,
+        steps: &[(String, bool)],
+        sources: &[VertexId],
+        (min_hops, max_hops): (u8, u8),
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+    ) -> Result<(Vec<Vec<VertexId>>, u64)> {
+        validate_component("cell_id", cell_id)?;
+        let limit = self.limits.max_traversal_hops;
+        let unbounded = max_hops == UNBOUNDED_HOPS;
+        if !unbounded {
+            ensure_limit(
+                "cypher_match_reachable",
+                u64::from(max_hops),
+                u64::from(limit),
+            )?;
+        }
+        ensure_limit(
+            "cypher_match_reachable",
+            u64::from(min_hops),
+            u64::from(limit),
+        )?;
+        let snapshot = self.db.snapshot().await?;
+        let compiled = self
+            .compiled_step_topologies(cell_id, steps, read_epoch, budget)
+            .await?;
+        let words = sources.len().div_ceil(64);
+        let single = |index: usize| {
+            let mut set = vec![0_u64; words];
+            set[index / 64] |= 1 << (index % 64);
+            set
+        };
+        // (vertex, hops so far counted up to the minimum; 0 when bounded) ->
+        // the sources at that state.
+        let mut frontier: BTreeMap<(VertexId, u8), Vec<u64>> = BTreeMap::new();
+        for (index, source) in sources.iter().enumerate() {
+            let set = frontier
+                .entry((*source, 0))
+                .or_insert_with(|| vec![0; words]);
+            set[index / 64] |= 1 << (index % 64);
+        }
+        let mut seen = frontier.clone();
+        let mut reachable: BTreeMap<VertexId, Vec<u64>> = BTreeMap::new();
+        if min_hops == 0 {
+            for (index, source) in sources.iter().enumerate() {
+                or_into(
+                    reachable.entry(*source).or_insert_with(|| vec![0; words]),
+                    &single(index),
+                );
+            }
+        }
+        let mut edge_visits = 0_u64;
+        let unbounded_limit = self.limits.max_unbounded_traversal_levels;
+        let levels: u16 = if unbounded {
+            unbounded_limit.saturating_add(1)
+        } else {
+            u16::from(max_hops)
+        };
+        for level in 1..=levels {
+            if frontier.is_empty() {
+                break;
+            }
+            let vertices: BTreeSet<VertexId> = frontier.keys().map(|(vertex, _)| *vertex).collect();
+            let vertices: Vec<VertexId> = vertices.into_iter().collect();
+            let (neighbors_of, visits) = self
+                .level_neighbors(
+                    &snapshot, cell_id, steps, &compiled, &vertices, read_epoch, budget,
+                )
+                .await?;
+            edge_visits = edge_visits.saturating_add(visits);
+            ensure_limit(
+                "graph_storage_frontier_edges",
+                edge_visits,
+                self.limits.max_query_scan_edges,
+            )?;
+            let mut next: BTreeMap<(VertexId, u8), Vec<u64>> = BTreeMap::new();
+            for ((vertex, hops), set) in &frontier {
+                let hops = if unbounded {
+                    hops.saturating_add(1).min(min_hops)
+                } else {
+                    0
+                };
+                for neighbor in neighbors_of.get(vertex).into_iter().flatten() {
+                    or_into(
+                        next.entry((*neighbor, hops))
+                            .or_insert_with(|| vec![0; words]),
+                        set,
+                    );
+                }
+            }
+            if unbounded {
+                // Only sources new to a state go on; the rest already did.
+                next.retain(|state, set| {
+                    let seen = seen.entry(*state).or_insert_with(|| vec![0; words]);
+                    for (bits, old) in set.iter_mut().zip(seen.iter_mut()) {
+                        *bits &= !*old;
+                        *old |= *bits;
+                    }
+                    set.iter().any(|bits| *bits != 0)
+                });
+                if level > unbounded_limit && !next.is_empty() {
+                    return Err(GraphError::AdmissionRejected {
+                        operation: "cypher_unbounded_traversal_hops",
+                        actual: u64::from(level),
+                        limit: u64::from(unbounded_limit),
+                    });
+                }
+            }
+            for ((vertex, hops), set) in &next {
+                if (unbounded && *hops >= min_hops) || (!unbounded && level >= u16::from(min_hops))
+                {
+                    or_into(
+                        reachable.entry(*vertex).or_insert_with(|| vec![0; words]),
+                        set,
+                    );
+                }
+            }
+            ensure_limit(
+                "graph_storage_frontier_vertices",
+                next.len() as u64,
+                self.limits.max_query_intermediate_rows as u64,
+            )?;
+            frontier = next;
+        }
+        let incoming = steps.iter().any(|(_, incoming)| *incoming);
+        let max_len = if unbounded {
+            self.limits.max_unbounded_traversal_levels
+        } else {
+            u16::from(max_hops)
+        };
+        let mut per_source = vec![Vec::new(); sources.len()];
+        for (vertex, set) in reachable {
+            for (index, source) in sources.iter().enumerate() {
+                if set[index / 64] & (1 << (index % 64)) == 0 {
+                    continue;
+                }
+                // As in `reachable_over_steps`: a source reached from itself
+                // only by stepping out and back is not on a path to itself.
+                if vertex == *source
+                    && min_hops > 0
+                    && incoming
+                    && !self
+                        .source_on_closed_trail(
+                            cell_id, steps, *source, max_len, &snapshot, read_epoch, budget,
+                        )
+                        .await?
+                {
+                    continue;
+                }
+                per_source[index].push(vertex);
+            }
+        }
+        for vertices in &per_source {
+            // Per source. A reachable set is intermediate state — a count
+            // returns one row, and rows built from it meet the row limits —
+            // so it is bounded like other intermediate sets, not as a result.
+            ensure_limit(
+                "graph_storage_reachable_vertices",
+                vertices.len() as u64,
+                self.limits.max_query_intermediate_rows as u64,
+            )?;
+        }
+        Ok((per_source, edge_visits))
+    }
+
+    /// `reachable_per_source` as (source, vertex) pairs, by source then vertex.
+    #[cfg(feature = "opencypher")]
+    async fn reachable_from_sources(
+        &self,
+        cell_id: &str,
+        steps: &[(String, bool)],
+        sources: &[VertexId],
+        hop_range: (u8, u8),
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+    ) -> Result<(Vec<(VertexId, VertexId)>, u64)> {
+        let (per_source, edge_visits) = self
+            .reachable_per_source(cell_id, steps, sources, hop_range, read_epoch, budget)
+            .await?;
+        let pairs = sources
+            .iter()
+            .zip(per_source)
+            .flat_map(|(source, vertices)| {
+                vertices.into_iter().map(move |vertex| (*source, vertex))
+            })
+            .collect();
+        Ok((pairs, edge_visits))
+    }
+
+    /// Whether some closed path of at most `max_len` relationships, none
+    /// repeated, leaves and returns to `src`: some first hop over a
+    /// relationship from which `src` is reachable again without it.
+    #[cfg(feature = "opencypher")]
+    #[allow(clippy::too_many_arguments)]
+    async fn source_on_closed_trail(
+        &self,
+        cell_id: &str,
+        steps: &[(String, bool)],
+        src: VertexId,
+        max_len: u16,
+        snapshot: &GraphStorageSnapshot,
+        read_epoch: StorageSequence,
+        budget: &QueryBudget,
+    ) -> Result<bool> {
+        // (neighbor, relationship as (type, from, to)) for every step.
+        let hops = |vertex: VertexId| async move {
+            let mut hops = Vec::new();
+            for (edge_type, incoming) in steps {
+                budget.check("cypher_reachable_trail")?;
+                if *incoming {
+                    for neighbor in self
+                        .in_neighbors_in_storage_snapshot(snapshot, cell_id, edge_type, vertex)
+                        .await?
+                    {
+                        hops.push((neighbor, (edge_type.clone(), neighbor, vertex)));
+                    }
+                } else {
+                    for neighbor in self
+                        .out_neighbors_in_storage_snapshot(
+                            snapshot, cell_id, edge_type, vertex, read_epoch,
+                        )
+                        .await?
+                    {
+                        hops.push((neighbor, (edge_type.clone(), vertex, neighbor)));
+                    }
+                }
+            }
+            Ok::<_, GraphError>(hops)
+        };
+        // ponytail: one search per first hop, so O(degree(src)) traversals;
+        // fine for the patterns that reach here, a single search with
+        // per-first-hop labels if a hub source makes it slow.
+        for (first, relationship) in hops(src).await? {
+            if first == src {
+                return Ok(true); // a self-loop
+            }
+            let mut seen = BTreeSet::from([first]);
+            let mut frontier = vec![first];
+            for _ in 1..max_len {
+                let mut next = Vec::new();
+                for vertex in frontier {
+                    for (neighbor, used) in hops(vertex).await? {
+                        if used == relationship {
+                            continue;
+                        }
+                        if neighbor == src {
+                            return Ok(true);
+                        }
+                        if seen.insert(neighbor) {
+                            next.push(neighbor);
+                        }
+                    }
+                }
+                if next.is_empty() {
+                    break;
+                }
+                frontier = next;
+            }
+        }
+        Ok(false)
     }
 
     #[cfg(feature = "opencypher")]
@@ -5536,7 +18433,7 @@ impl GraphShard {
     async fn reachable_vertices_window_in_hop_range_at(
         &self,
         request: ReachableWindowRequest<'_>,
-    ) -> Result<(Vec<VertexId>, u64)> {
+    ) -> Result<Option<(Vec<VertexId>, u64)>> {
         validate_query_result_window(request.window, self.limits.max_query_result_vertices)?;
         self.validate_reachable_hop_request(
             "cypher_match_reachable_window",
@@ -5550,23 +18447,29 @@ impl GraphShard {
             request.src,
             request.hop_range,
             request.read_epoch,
+            request.trails,
         );
-        if let Some(cached) = self
-            .source_relationship_rows_cache
-            .lock()
-            .await
-            .get(&cache_key)
-        {
+        if let Some(cached) = if GraphStore::reads_committed_only() {
+            self.source_relationship_rows_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&cache_key)
+        } else {
+            None
+        } {
             self.cache_metrics
                 .record_hit(GraphCacheKind::RelationshipRows);
-            return Ok((
+            if !graph_kernel_sorted_ids_are_vertices(&cached) {
+                return Ok(None);
+            }
+            return Ok(Some((
                 graph_kernel_window_sorted_vertices(
                     cached.as_slice(),
                     request.window,
                     request.ascending,
                 )?,
                 0,
-            ));
+            )));
         }
         self.cache_metrics
             .record_miss(GraphCacheKind::RelationshipRows);
@@ -5581,28 +18484,286 @@ impl GraphShard {
         ))
         .await?;
         self.ensure_query_scan_edges("cypher_graph_kernel_page_window_edge_visits", edge_visits)?;
+        if request.trails
+            && !self
+                .kernel_reach_counts_trails(
+                    request.cell_id,
+                    request.edge_type,
+                    request.read_epoch,
+                    vertices.len() as u64,
+                    edge_visits,
+                    request.src,
+                    request.hop_range,
+                    request.budget,
+                )
+                .await?
+        {
+            return Ok(None);
+        }
         graph_kernel_order_vertices(&mut vertices, true);
+        if !graph_kernel_sorted_ids_are_vertices(&vertices) {
+            return Ok(None);
+        }
         let cached = Arc::new(vertices);
         let resident_bytes = source_relationship_rows_resident_bytes(&cache_key, &cached);
-        self.source_relationship_rows_cache
-            .lock()
-            .await
-            .insert_sized(
-                cache_key,
-                Arc::clone(&cached),
-                request.cell_id,
-                false,
-                resident_bytes,
-                &self.cache_metrics,
-            );
-        Ok((
+        if self.db.cacheable_at(request.read_epoch) {
+            self.source_relationship_rows_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert_sized(
+                    cache_key,
+                    Arc::clone(&cached),
+                    request.cell_id,
+                    false,
+                    resident_bytes,
+                    &self.cache_metrics,
+                );
+        }
+        Ok(Some((
             graph_kernel_window_sorted_vertices(
                 cached.as_slice(),
                 request.window,
                 request.ascending,
             )?,
             edge_visits,
-        ))
+        )))
+    }
+
+    /// Lets this shard compile, in the background, the topology of a type its
+    /// traversals keep walking from storage, so `topology_on_read` serves them
+    /// from memory until the next write to the type. For an owner holding the
+    /// shard in an `Arc` (the cluster does); the shard is held weakly.
+    pub fn enable_topology_on_read(self: &Arc<Self>) {
+        let _ = self.topology_self.set(Arc::downgrade(self));
+    }
+
+    /// `edge_type`'s topology compiled from storage, for a traversal with no
+    /// published matrix, at the query's snapshot. Keyed by the type's
+    /// `adjacency_generation`, which every topology change writes in its own
+    /// transaction (segment compaction keeps the visible edges): an entry is
+    /// exact at every snapshot that reads the same generation, and the next
+    /// write to the type retires it. A miss walks storage as before and
+    /// records the demand; a build runs in the background, so no query waits.
+    pub(super) async fn topology_on_read(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+    ) -> Result<Option<Arc<crate::sparse_kernel::CompiledGraphBlasMatrix>>> {
+        // A statement transaction reads its own writes; a compiled topology
+        // describes committed data only.
+        if !topology_on_read_enabled() || !GraphStore::reads_committed_only() {
+            return Ok(None);
+        }
+        let generation = self
+            .read_counter(&keys::adjacency_generation(cell_id, edge_type))
+            .await?;
+        if generation == 0 {
+            return Ok(None);
+        }
+        let key = MatrixCacheKey::new(cell_id, edge_type, generation);
+        if let Some(compiled) = self.graphblas_cache.lock().await.get(&key) {
+            self.cache_metrics.record_hit(GraphCacheKind::GraphBlas);
+            return Ok(Some(compiled));
+        }
+        self.note_topology_walk(cell_id, edge_type, generation);
+        Ok(None)
+    }
+
+    /// Counts a storage walk of `generation`, and schedules one build once a
+    /// generation has been walked `TOPOLOGY_WALKS_BEFORE_BUILD` times, unless one
+    /// is running or the type is backing off. Only walks pay for this: a query
+    /// served from memory never takes the lock.
+    fn note_topology_walk(&self, cell_id: &str, edge_type: &str, generation: StorageSequence) {
+        let Some(shard) = self.topology_self.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let previous = {
+            let mut demand = self
+                .topology_demand
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // One background build per shard at a time: bounds its memory and
+            // compute-pool share without the foreground compilation gate.
+            let busy = demand.values().any(|entry| entry.building);
+            let entry = demand
+                .entry((cell_id.to_string(), edge_type.to_string()))
+                .or_insert_with(|| crate::core::state::TopologyDemand {
+                    generation,
+                    walks: 0,
+                    building: false,
+                    built: None,
+                    not_before: now,
+                    backoff: TOPOLOGY_MIN_BACKOFF,
+                });
+            if entry.generation != generation {
+                // A write superseded the generation walked so far. A build of
+                // it that served for less than TOPOLOGY_MIN_USEFUL was wasted.
+                match entry.built {
+                    Some((built, at))
+                        if built == entry.generation
+                            && now.duration_since(at) < TOPOLOGY_MIN_USEFUL =>
+                    {
+                        entry.backoff = (entry.backoff * 2).min(TOPOLOGY_MAX_BACKOFF);
+                        entry.not_before = now + entry.backoff;
+                    }
+                    _ => entry.backoff = TOPOLOGY_MIN_BACKOFF,
+                }
+                entry.generation = generation;
+                entry.walks = 0;
+            }
+            entry.walks = entry.walks.saturating_add(1);
+            if busy || entry.walks < TOPOLOGY_WALKS_BEFORE_BUILD || now < entry.not_before {
+                return;
+            }
+            entry.building = true;
+            entry.built.map(|(built, _)| built)
+        };
+        let (cell, ty) = (cell_id.to_string(), edge_type.to_string());
+        runtime.spawn(async move {
+            let outcome = shard.build_topology_on_read(&cell, &ty).await;
+            let built = match outcome {
+                Ok(built) => built,
+                Err(error) => {
+                    tracing::debug!(%error, cell_id = %cell, edge_type = %ty, "topology build failed");
+                    None
+                }
+            };
+            let mut demand = shard
+                .topology_demand
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = demand.get_mut(&(cell.clone(), ty.clone())) {
+                entry.building = false;
+                match built {
+                    Some(generation) => {
+                        entry.built = Some((generation, std::time::Instant::now()));
+                        drop(demand);
+                        // The superseded generation is read by no snapshot now.
+                        if let Some(old) = previous.filter(|old| *old != generation) {
+                            let key = MatrixCacheKey::new(&cell, &ty, old);
+                            if let Ok(mut cache) = shard.graphblas_cache.try_lock() {
+                                cache.remove(&key);
+                            }
+                        }
+                    }
+                    // Too large, no room, or failed: not again before the backoff.
+                    None => {
+                        entry.backoff = (entry.backoff * 2).min(TOPOLOGY_MAX_BACKOFF);
+                        entry.not_before = std::time::Instant::now() + entry.backoff;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Compiles `edge_type`'s topology from storage at the current snapshot and
+    /// caches it under that snapshot's `adjacency_generation`, read from the
+    /// same snapshot as the edges. Bounded before anything is loaded: a type
+    /// with more edges than the matrix cache could hold is counted, not read,
+    /// and the entry only takes spare room, never evicting a published matrix.
+    /// Returns the generation built.
+    pub async fn build_topology_on_read(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+    ) -> Result<Option<StorageSequence>> {
+        validate_component("cell_id", cell_id)?;
+        validate_component("edge_type", edge_type)?;
+        let kernel = crate::sparse_kernel::default_matrix_kernel(&self.cache_policy);
+        if kernel == SparseKernelBackend::Adjacency {
+            return Ok(None);
+        }
+        // No `matrix_compilation_gate`: a foreground query loading a published
+        // matrix must never wait behind a background build (one permit by
+        // default). `note_topology_walk` runs one build per shard at a time.
+        // ~16 bytes an edge compiled (CSC index, pointer and ordinal shares).
+        let budget_edges = (self.graphblas_cache.lock().await.max_resident_bytes() / 16) as u64;
+        let max_edges = self.limits.max_artifact_build_edges.min(budget_edges);
+        let snapshot = self.db.snapshot().await?;
+        let sequence = snapshot.seq();
+        let read = GraphStore::scope_snapshot(snapshot, async {
+            let generation = self
+                .read_counter(&keys::adjacency_generation(cell_id, edge_type))
+                .await?;
+            if generation == 0
+                || self
+                    .graphblas_cache
+                    .lock()
+                    .await
+                    .get(&MatrixCacheKey::new(cell_id, edge_type, generation))
+                    .is_some()
+                || !self
+                    .topology_edges_at_most(cell_id, edge_type, max_edges)
+                    .await?
+            {
+                return Ok(None);
+            }
+            let adjacency = self
+                .canonical_adjacency_at(cell_id, edge_type, sequence)
+                .await?;
+            Ok::<_, GraphError>(Some((generation, adjacency)))
+        })
+        .await?;
+        let Some((generation, adjacency)) = read else {
+            return Ok(None);
+        };
+        let compiled = Arc::new(
+            run_graph_compute(
+                Arc::clone(&self.operation_metrics),
+                "topology_on_read_compile",
+                move || crate::sparse_kernel::compile_graphblas_matrix(&adjacency, kernel),
+            )
+            .await?,
+        );
+        let resident_bytes = compiled.estimated_resident_bytes();
+        let mut cache = self.graphblas_cache.lock().await;
+        if !cache.has_room_for(cell_id, resident_bytes) {
+            return Ok(None);
+        }
+        cache.insert_sized(
+            MatrixCacheKey::new(cell_id, edge_type, generation),
+            compiled,
+            cell_id.to_string(),
+            false,
+            resident_bytes,
+            &self.cache_metrics,
+        );
+        drop(cache);
+        tracing::info!(%cell_id, %edge_type, generation, resident_bytes, "compiled topology on read");
+        Ok(Some(generation))
+    }
+
+    /// Whether `edge_type` has at most `max_edges` out-edges at the scoped
+    /// snapshot, counted key by key and segment by segment until it is known,
+    /// so a type too large to compile costs a bounded scan and no memory.
+    async fn topology_edges_at_most(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+        max_edges: u64,
+    ) -> Result<bool> {
+        let [edges, _, segments] = keys::out_type_prefixes(cell_id, edge_type);
+        let mut counted = 0_u64;
+        let mut edge_keys = self.scan_remote_prefix(&edges).await?;
+        while edge_keys.next().await?.is_some() {
+            counted += 1;
+            if counted > max_edges {
+                return Ok(false);
+            }
+        }
+        let mut segment_keys = self.scan_remote_prefix(&segments).await?;
+        while let Some(kv) = segment_keys.next().await? {
+            let key = String::from_utf8_lossy(&kv.key).into_owned();
+            counted += decode_out_edge_segment(&key, &kv.value)?.destinations.len() as u64;
+            if counted > max_edges {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     async fn reachable_vertices_with_compiled_graph_kernel(
@@ -5623,26 +18784,34 @@ impl GraphShard {
         {
             let (min_hops, max_hops) = hop_range;
             budget.check("cypher_graphblas_artifact_lookup")?;
-            let Some(artifact) = self
+            let (compiled, overlay) = match self
                 .traced_latest_matrix_artifact(cell_id, edge_type, read_epoch)
                 .await?
-            else {
-                return Ok(None);
+            {
+                Some(artifact) => {
+                    budget.check("cypher_graphblas_compiled_matrix")?;
+                    let Some((compiled, overlay, rebuilt)) = self
+                        .compiled_graphblas_query_snapshot(
+                            cell_id,
+                            edge_type,
+                            artifact.base_epoch,
+                            read_epoch,
+                            budget,
+                        )
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    self.record_graphblas_snapshot(rebuilt);
+                    (compiled, overlay)
+                }
+                // No published matrix: one compiled from storage, exact at
+                // this snapshot's generation, needs no WAL overlay.
+                None => match self.topology_on_read(cell_id, edge_type).await? {
+                    Some(compiled) => (compiled, None),
+                    None => return Ok(None),
+                },
             };
-            budget.check("cypher_graphblas_compiled_matrix")?;
-            let Some((compiled, overlay, rebuilt)) = self
-                .compiled_graphblas_query_snapshot(
-                    cell_id,
-                    edge_type,
-                    artifact.base_epoch,
-                    read_epoch,
-                    budget,
-                )
-                .await?
-            else {
-                return Ok(None);
-            };
-            self.record_graphblas_snapshot(rebuilt);
             let traversal = run_graph_compute(
                 Arc::clone(&self.operation_metrics),
                 "graphblas_expand_range",
@@ -5690,7 +18859,38 @@ impl GraphShard {
                 .traced_latest_matrix_artifact(cell_id, edge_type, read_epoch)
                 .await?
             else {
-                return Ok(None);
+                // No published matrix: one compiled from storage, exact at
+                // this snapshot's generation, needs no WAL overlay.
+                let Some(compiled) = self.topology_on_read(cell_id, edge_type).await? else {
+                    return Ok(None);
+                };
+                // Inline or on the compute pool by the same rule as below.
+                let run_inline = compiled.prefer_inline_count(max_hops);
+                let compute = move || {
+                    crate::sparse_kernel::expand_range_count_compiled_graphblas(
+                        &compiled,
+                        &BTreeMap::new(),
+                        &[src],
+                        min_hops,
+                        max_hops,
+                    )
+                };
+                let traversal = if run_inline {
+                    // Yield first: the locks just released woke other queries into this
+                    // worker's LIFO slot, which no idle worker can steal, so computing
+                    // straight on serialised concurrent counts (fanout 100 x 20 hops, 8
+                    // workers: 4,785 q/s inline vs 17,477 with the yield).
+                    tokio::task::yield_now().await;
+                    run_graph_compute_inline(Arc::clone(&self.operation_metrics), compute)?
+                } else {
+                    run_graph_compute(
+                        Arc::clone(&self.operation_metrics),
+                        "graphblas_expand_range_count",
+                        compute,
+                    )
+                    .await?
+                };
+                return Ok(Some((traversal.vertices, traversal.edge_visits)));
             };
             self.operation_metrics.query_artifact_lookup_us.fetch_add(
                 artifact_started
@@ -5745,6 +18945,9 @@ impl GraphShard {
                 }
             };
             let traversal = if run_inline {
+                // See the yield above: computing inline right after the cache
+                // locks serialised concurrent counts behind one worker.
+                tokio::task::yield_now().await;
                 run_graph_compute_inline(Arc::clone(&self.operation_metrics), compute)?
             } else {
                 run_graph_compute(
@@ -6434,13 +19637,7 @@ impl GraphShard {
         }
 
         let snapshot = self.snapshot_at(cell_id, read_epoch).await?;
-        let scan_options = remote_scan_options_for_expected_items(
-            self.degree_for_cache_admission(
-                &snapshot.storage_snapshot,
-                &keys::degree_in(cell_id, edge_type, dst),
-            )
-            .await?,
-        );
+        let scan_options = remote_scan_options();
         let prefix = keys::in_prefix(cell_id, edge_type, dst);
         let mut iter = snapshot
             .storage_snapshot
@@ -6468,6 +19665,14 @@ impl GraphShard {
             .await
     }
 
+    #[cfg(feature = "opencypher")]
+    /// Whether `read_epoch` is the store's newest sequence. Unlike
+    /// `current_epoch` it does not re-read the cell's drop markers: the
+    /// query that asks checked them when it started.
+    async fn snapshot_is_latest(&self, read_epoch: StorageSequence) -> Result<bool> {
+        Ok(self.db.snapshot().await?.seq() == read_epoch)
+    }
+
     pub async fn current_epoch(&self, cell_id: &str) -> Result<StorageSequence> {
         validate_component("cell_id", cell_id)?;
         self.ensure_cell_readable(cell_id, "current_epoch").await?;
@@ -6481,13 +19686,11 @@ impl GraphShard {
     ) -> Result<()> {
         validate_component("cell_id", cell_id)?;
         if self
-            .read_remote(&keys::cell_drop_marker(cell_id))
+            .marker_present_in_query(&keys::cell_drop_marker(cell_id))
             .await?
-            .is_some()
             || self
-                .read_remote(&keys::cell_drop_pending_marker(cell_id))
+                .marker_present_in_query(&keys::cell_drop_pending_marker(cell_id))
                 .await?
-                .is_some()
         {
             return Err(GraphError::CellDropped {
                 operation,
@@ -6625,6 +19828,12 @@ impl GraphShard {
 pub(crate) struct QueryBudget {
     started_at: std::time::Instant,
     max_runtime_ms: Option<u64>,
+    /// The runtime limit on the coarse deadline clock, so `check` — called
+    /// per row and per edge — is an atomic load rather than a clock read (the
+    /// clock was 8% of a 250k-edge query), with no timer task per query.
+    /// `None` for no or a zero limit, or without the clock thread, where
+    /// `check` reads the clock.
+    deadline: Option<Arc<crate::core::deadline_clock::Deadline>>,
     cancellation_token: Option<QueryCancellationToken>,
     #[cfg(feature = "opencypher")]
     max_result_bytes: Option<u64>,
@@ -6637,9 +19846,22 @@ impl QueryBudget {
         max_runtime_ms: Option<u64>,
         cancellation_token: Option<QueryCancellationToken>,
     ) -> Self {
+        let started_at = std::time::Instant::now();
+        let deadline = max_runtime_ms.and_then(|limit_ms| {
+            // A zero limit has passed already; nothing to wait for.
+            if limit_ms == 0 {
+                return None;
+            }
+            crate::core::deadline_clock::Deadline::arm(
+                started_at,
+                std::time::Duration::from_millis(limit_ms),
+            )
+            .map(Arc::new)
+        });
         Self {
-            started_at: std::time::Instant::now(),
+            started_at,
             max_runtime_ms,
+            deadline,
             cancellation_token,
             #[cfg(feature = "opencypher")]
             max_result_bytes: None,
@@ -6652,6 +19874,11 @@ impl QueryBudget {
     pub(crate) fn with_max_result_bytes(mut self, max_result_bytes: Option<u64>) -> Self {
         self.max_result_bytes = max_result_bytes;
         self
+    }
+
+    #[cfg(feature = "opencypher")]
+    pub(crate) fn bounds_result_bytes(&self) -> bool {
+        self.max_result_bytes.is_some()
     }
 
     #[cfg(feature = "opencypher")]
@@ -6677,6 +19904,19 @@ impl QueryBudget {
         Ok(())
     }
 
+    /// Bytes of rows charged by `account_result_row` that will not be sent:
+    /// a top-k's dropped rows.
+    #[cfg(feature = "opencypher")]
+    pub(crate) fn release_result_bytes(&self, bytes: u64) {
+        if self.max_result_bytes.is_some() {
+            let _ =
+                self.result_bytes
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                        Some(current.saturating_sub(bytes))
+                    });
+        }
+    }
+
     pub(crate) fn check(&self, operation: &'static str) -> Result<()> {
         if let Some(token) = &self.cancellation_token {
             if !token.is_cancelled() {
@@ -6699,6 +19939,11 @@ impl QueryBudget {
         let Some(limit_ms) = self.max_runtime_ms else {
             return Ok(());
         };
+        if let Some(deadline) = &self.deadline {
+            if !deadline.passed() {
+                return Ok(());
+            }
+        }
         let elapsed_ms = self.started_at.elapsed().as_millis();
         if elapsed_ms >= u128::from(limit_ms) {
             return Err(GraphError::QueryTimeout {
@@ -6797,10 +20042,430 @@ fn validate_query_stats_refresh_kind(kind: &QueryStatsRefreshKind) -> Result<()>
 struct EdgeRowMatchState<'a> {
     cell_id: &'a str,
     read_epoch: StorageSequence,
+    /// Whether `read_epoch` is the newest, decided once per pattern.
+    latest_snapshot: bool,
+    /// The relationship records and edge metadata of the source being
+    /// expanded, read with one prefix scan each instead of per edge.
+    source_rows: Option<SourceRelationshipRows>,
     rows: &'a mut Vec<BindingRow>,
-    metadata_cache: &'a mut BTreeMap<VertexId, VertexMetadata>,
-    edge_metadata_cache: &'a mut BTreeMap<BoundRelationship, EdgeMetadata>,
+    metadata_cache: &'a mut BTreeMap<VertexId, Arc<VertexMetadata>>,
+    edge_metadata_cache: &'a mut BTreeMap<BoundRelationship, Arc<EdgeMetadata>>,
     budget: &'a QueryBudget,
+    /// `edge_type_has_relationship_records` for the type last expanded: it is
+    /// fixed for the query's snapshot, and asking per edge took a shard-wide
+    /// lock 2,000 times for a 2,000-edge expansion.
+    relationship_records: Option<(String, bool)>,
+    /// Where a known edge's relationships come from when no batch read them:
+    /// one cursor pair over the type's records and edge metadata, seeking
+    /// forward source by source (see `source_rows_through_cursor`).
+    relationship_cursor: Option<RelationshipCursor>,
+    /// Each row needs only its own `(src, dst)` relationships: set when
+    /// expanding into known destinations, where a source's whole out-list
+    /// was read to use one edge (a hub's thousands, per in-edge from it).
+    pairs_only: bool,
+}
+
+/// The cursors behind `EdgeRowMatchState::relationship_cursor`, and the last
+/// source they were read for: `PrefixCursor` only seeks forward.
+#[cfg(feature = "opencypher")]
+struct RelationshipCursor {
+    last_src: VertexId,
+    records: PrefixCursor,
+    metadata: PrefixCursor,
+}
+
+/// Ascending ids split into up to `STORAGE_FRONTIER_READ_CONCURRENCY` contiguous runs of
+/// at least `CURSOR_RUN_MIN`, one cursor each, read concurrently: a cursor
+/// amortises opening a scan, and the runs keep several object-store fetches
+/// in flight instead of one cursor's serial misses.
+/// Storage walks of one relationship type at one `adjacency_generation`
+/// before its topology is compiled (`GraphShard::topology_on_read`).
+const TOPOLOGY_WALKS_BEFORE_BUILD: u32 = 2;
+/// A compiled topology a write supersedes sooner than this was built for
+/// nothing: the type's next build waits twice as long, up to the maximum.
+const TOPOLOGY_MIN_USEFUL: std::time::Duration = std::time::Duration::from_secs(1);
+const TOPOLOGY_MIN_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+const TOPOLOGY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(64);
+
+/// `GRAPH_TOPOLOGY_ON_READ=0` turns `GraphShard::topology_on_read` off: every
+/// traversal without a published matrix walks storage, as before it.
+fn topology_on_read_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GRAPH_TOPOLOGY_ON_READ").as_deref() != Ok("0"))
+}
+
+/// `GRAPH_STORAGE_SKIP_EMPTY_SEGMENTS=0` opens the segment and tombstone
+/// cursors on every storage walk, as before `has_out_segments`, for A/B runs.
+fn skip_empty_segment_families() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var("GRAPH_STORAGE_SKIP_EMPTY_SEGMENTS").as_deref() != Ok("0"))
+}
+
+fn cursor_runs(ids: &[VertexId]) -> Vec<Vec<VertexId>> {
+    let runs = (ids.len() / CURSOR_RUN_MIN).clamp(1, STORAGE_FRONTIER_READ_CONCURRENCY);
+    ids.chunks(ids.len().div_ceil(runs).max(1))
+        .map(<[VertexId]>::to_vec)
+        .collect()
+}
+
+/// The least byte string greater than every string starting with `prefix`;
+/// `None` when there is none (empty, or all 0xFF).
+pub(super) fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut end = prefix.to_vec();
+    while let Some(last) = end.pop() {
+        if last < u8::MAX {
+            end.push(last + 1);
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// One storage iterator over a key family, read prefix by prefix in
+/// ascending order: each prefix costs a seek instead of a new scan.
+pub(super) struct PrefixCursor {
+    iter: slatedb::DbIterator,
+    /// The first entry past the last prefix read, which may open a later one.
+    pending: Option<slatedb::KeyValue>,
+    exhausted: bool,
+}
+
+impl PrefixCursor {
+    /// A cursor over a scan already opened, such as a transaction's (which
+    /// reads the transaction's own writes).
+    pub(super) fn over(iter: slatedb::DbIterator) -> Self {
+        Self {
+            iter,
+            pending: None,
+            exhausted: false,
+        }
+    }
+
+    async fn open(snapshot: &GraphStorageSnapshot, family: &str) -> Result<Self> {
+        // Neighbouring sources share blocks; caching them saves re-reading
+        // one per seek.
+        let options = remote_scan_options();
+        Ok(Self {
+            iter: snapshot
+                .scan_prefix_with_options(family.as_bytes(), .., &options)
+                .await?,
+            pending: None,
+            exhausted: false,
+        })
+    }
+
+    /// `open`, ending after the entries under `last`: the last prefix a run
+    /// will take. Unbounded, a take whose prefix and everything after it in
+    /// the family is deleted walks every tombstone to the family's end before
+    /// it can answer "empty" — once per run, so a cell whose hub was detached
+    /// read its 10k leaves' empty in-lists 10x slower than the live ones.
+    async fn open_until(snapshot: &GraphStorageSnapshot, family: &str, last: &str) -> Result<Self> {
+        let Some(end) = last
+            .strip_prefix(family)
+            .and_then(|suffix| prefix_successor(suffix.as_bytes()))
+        else {
+            return Self::open(snapshot, family).await;
+        };
+        let options = remote_scan_options();
+        Ok(Self {
+            iter: snapshot
+                .scan_prefix_with_options(family.as_bytes(), ..end, &options)
+                .await?,
+            pending: None,
+            exhausted: false,
+        })
+    }
+
+    /// Every entry under `prefix`. Prefixes must come in ascending order.
+    pub(super) async fn take(&mut self, prefix: &str) -> Result<Vec<slatedb::KeyValue>> {
+        let prefix = prefix.as_bytes();
+        let mut entries = Vec::new();
+        if !matches!(&self.pending, Some(kv) if kv.key.as_ref() >= prefix) {
+            // Nothing read so far reaches `prefix`, so seeking forward to it is
+            // past the last key returned.
+            self.pending = None;
+            if self.exhausted {
+                return Ok(entries);
+            }
+            self.iter.seek(prefix).await?;
+        }
+        loop {
+            let kv = match self.pending.take() {
+                Some(kv) => kv,
+                None => match self.iter.next().await? {
+                    Some(kv) => kv,
+                    None => {
+                        self.exhausted = true;
+                        return Ok(entries);
+                    }
+                },
+            };
+            if !kv.key.starts_with(prefix) {
+                self.pending = Some(kv);
+                return Ok(entries);
+            }
+            entries.push(kv);
+        }
+    }
+}
+
+#[cfg(feature = "opencypher")]
+struct SourceRelationshipRows {
+    src: VertexId,
+    records: BTreeMap<VertexId, Vec<(BoundRelationship, EdgeMetadata)>>,
+    metadata: BTreeMap<VertexId, EdgeMetadata>,
+}
+
+#[cfg(feature = "opencypher")]
+impl SourceRelationshipRows {
+    fn empty(src: VertexId) -> Self {
+        Self {
+            src,
+            records: BTreeMap::new(),
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    fn entry(sources: &mut BTreeMap<VertexId, Self>, src: VertexId) -> &mut Self {
+        sources.entry(src).or_insert_with(|| Self::empty(src))
+    }
+
+    /// What `relationships_for_edge` gives for `(src, dst)`: each record, plus
+    /// the structural edge when it carries properties of its own; or the
+    /// structural edge alone when the pair has no records.
+    fn rows(&self, edge_type: &str, dst: VertexId) -> Vec<(BoundRelationship, EdgeMetadata)> {
+        let structural = |metadata: EdgeMetadata| {
+            (
+                BoundRelationship {
+                    edge_type: edge_type.to_string().into(),
+                    src: self.src,
+                    dst,
+                    relationship_id: None,
+                },
+                metadata,
+            )
+        };
+        let metadata = self.metadata.get(&dst).cloned().unwrap_or_default();
+        match self.records.get(&dst) {
+            Some(records) if !records.is_empty() => {
+                let mut rows = records.clone();
+                if !metadata.properties.is_empty() {
+                    rows.push(structural(metadata));
+                }
+                rows
+            }
+            _ => vec![structural(metadata)],
+        }
+    }
+}
+
+#[cfg(feature = "opencypher")]
+/// A `MATCH … SET/REMOVE/DELETE` statement, matched and evaluated but with
+/// its metadata changes not yet committed.
+#[cfg(feature = "opencypher")]
+struct MutationPlan {
+    result: QueryMutationResult,
+    bindings: Vec<BindingRow>,
+    /// Properties the statement's SET and REMOVE assigned, counted as Neo4j
+    /// counts them (`VertexMutationApplyState::properties_set`).
+    properties_set: u64,
+    vertex_deltas: Vec<(VertexId, VertexDelta)>,
+    relationship_deltas: Vec<(RelationshipMetadataTarget, PropertyDelta)>,
+    read_set: StatementReadSet,
+    pending_vertices: BTreeMap<VertexId, VertexMetadata>,
+    pending_relationships: BTreeMap<BoundRelationship, EdgeMetadata>,
+    /// What its DELETEs removed, for its RETURN (`DELETED_IN_STATEMENT`).
+    deleted: crate::query::opencypher::DeletedEntities,
+    /// Its last run of DELETE items, written at commit, after its RETURN has
+    /// been checked (`check_tail_before_commit`), so an error there, or a
+    /// node refused for its relationships, leaves nothing written.
+    pending_deletes: PendingDeletes,
+}
+
+#[cfg(feature = "opencypher")]
+impl MutationPlan {
+    /// A statement that already committed everything it does (patternless).
+    fn committed(result: QueryMutationResult) -> Self {
+        Self {
+            result,
+            bindings: Vec::new(),
+            properties_set: 0,
+            vertex_deltas: Vec::new(),
+            relationship_deltas: Vec::new(),
+            read_set: StatementReadSet::default(),
+            pending_vertices: BTreeMap::new(),
+            pending_relationships: BTreeMap::new(),
+            deleted: Default::default(),
+            pending_deletes: PendingDeletes::default(),
+        }
+    }
+}
+
+/// Adds relationships a DELETE removed to the statement's `DeletedEntities`.
+/// A DELETE run of at least this many nodes and relationships is written in
+/// transactions of `BATCHED_DELETE_CHUNK` nodes, each committed once.
+#[cfg(feature = "opencypher")]
+const BATCHED_DELETE_MIN: usize = 64;
+#[cfg(feature = "opencypher")]
+const BATCHED_DELETE_CHUNK: usize = 4096;
+
+/// The nodes and relationships a run of consecutive DELETE items removes,
+/// written together when the run ends (`flush_pending_deletes`).
+#[cfg(feature = "opencypher")]
+#[derive(Default)]
+struct PendingDeletes {
+    relationships: BTreeSet<BoundRelationship>,
+    detach: BTreeSet<VertexId>,
+    plain: BTreeSet<VertexId>,
+}
+
+#[cfg(feature = "opencypher")]
+impl PendingDeletes {
+    /// One DELETE item's nodes and relationships, noted at once for the
+    /// clauses after it.
+    fn collect(
+        &mut self,
+        vertices: BTreeSet<VertexId>,
+        relationships: BTreeSet<BoundRelationship>,
+        detach: bool,
+        statement_deleted: &mut crate::query::opencypher::DeletedEntities,
+    ) {
+        note_deleted_relationships(statement_deleted, &relationships);
+        statement_deleted.vertices.extend(vertices.iter().copied());
+        self.relationships.extend(relationships);
+        if detach {
+            self.detach.extend(vertices);
+        } else {
+            self.plain.extend(vertices);
+        }
+    }
+}
+
+/// One node deletion in a statement's result counts.
+#[cfg(feature = "opencypher")]
+fn count_vertex_delete(result: &mut QueryMutationResult, delete: &VertexDeleteResult) {
+    result.deleted_edges = result
+        .deleted_edges
+        .saturating_add(delete.incident_edges_deleted);
+    if delete.vertex_deleted {
+        result.updated_vertices = result.updated_vertices.saturating_add(1);
+    } else if delete.incident_edges_deleted == 0 && delete.relationships_deleted == 0 {
+        result.noops = result.noops.saturating_add(1);
+    }
+}
+
+/// What `DELETE <expression>` deletes of one value: a node, a relationship,
+/// or a path's nodes and relationships; null nothing; anything else is a
+/// type error, as in Neo4j.
+#[cfg(feature = "opencypher")]
+fn collect_deleted_entities(
+    value: &QueryValue,
+    vertices: &mut BTreeSet<VertexId>,
+    relationships: &mut BTreeSet<BoundRelationship>,
+) -> Result<()> {
+    let relationship = |r: &QueryPathRelationship| BoundRelationship {
+        edge_type: Arc::from(r.edge_type.as_str()),
+        src: r.src,
+        dst: r.dst,
+        relationship_id: r.id,
+    };
+    match value {
+        QueryValue::Null => {}
+        QueryValue::Node(node) => {
+            vertices.insert(node.id);
+        }
+        QueryValue::VertexId(id) => {
+            vertices.insert(*id);
+        }
+        QueryValue::Relationship(r) => {
+            relationships.insert(relationship(r));
+        }
+        QueryValue::Path(path) => {
+            vertices.extend(path.nodes.iter().map(|node| node.id));
+            relationships.extend(path.relationships.iter().map(relationship));
+        }
+        _ => {
+            return Err(GraphError::UnsupportedQuery {
+                dialect: "OpenCypher",
+                feature: "DELETE takes nodes, relationships and paths (TypeError)".to_string(),
+            })
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "opencypher")]
+fn note_deleted_relationships(
+    deleted: &mut crate::query::opencypher::DeletedEntities,
+    relationships: &BTreeSet<BoundRelationship>,
+) {
+    for relationship in relationships {
+        deleted.relationships.insert((
+            relationship.edge_type.to_string(),
+            relationship.src,
+            relationship.dst,
+            relationship.relationship_id,
+        ));
+    }
+}
+
+/// The scalar a MERGE marks each of its rows with when a `MergeActions`
+/// follows it: whether the row's pattern was created (`true`) or matched.
+/// `MergeActions` takes it off again.
+#[cfg(feature = "opencypher")]
+const MERGE_CREATED: &str = "\0merge-created";
+
+#[cfg(feature = "opencypher")]
+tokio::task_local! {
+    /// The rows a write segment starts from: what the segment before it
+    /// produced (`execute_write_segments`). Unset, a write starts from one
+    /// empty row.
+    static SEGMENT_SEED: Vec<BindingRow>;
+    /// Set while a write segment runs that another segment follows: its rows
+    /// are read after it (`CreateGraphPlan::rows_read_after`).
+    static SEGMENTS_FOLLOW: bool;
+}
+
+/// Locks a statement takes on the records it read, after an optimistic
+/// attempt lost a conflict: 256 stripes shared by every shard in the process.
+#[cfg(feature = "opencypher")]
+static STATEMENT_RECORD_LOCKS: std::sync::LazyLock<Vec<Arc<tokio::sync::Mutex<()>>>> =
+    std::sync::LazyLock::new(|| {
+        (0..256)
+            .map(|_| Arc::new(tokio::sync::Mutex::new(())))
+            .collect()
+    });
+
+/// The lock stripes covering a statement's read set, sorted and distinct.
+#[cfg(feature = "opencypher")]
+fn statement_record_stripes(cell_id: &str, read_set: &StatementReadSet) -> Vec<usize> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let stripe = |key: &dyn Fn(&mut DefaultHasher)| {
+        let mut hasher = DefaultHasher::new();
+        cell_id.hash(&mut hasher);
+        key(&mut hasher);
+        (hasher.finish() % STATEMENT_RECORD_LOCKS.len() as u64) as usize
+    };
+    let mut stripes: Vec<usize> = read_set
+        .vertices
+        .iter()
+        .map(|(id, _)| stripe(&|h| id.hash(h)))
+        .chain(read_set.relationships.iter().map(|(target, _)| {
+            stripe(&|h| {
+                (
+                    target.edge_type.as_str(),
+                    target.src,
+                    target.dst,
+                    target.relationship_id,
+                )
+                    .hash(h)
+            })
+        }))
+        .collect();
+    stripes.sort_unstable();
+    stripes.dedup();
+    stripes
 }
 
 #[cfg(feature = "opencypher")]
@@ -6812,11 +20477,18 @@ struct VertexMutationApplyState<'a> {
     pending_edge_metadata: &'a mut BTreeMap<BoundRelationship, EdgeMetadata>,
     original_edge_metadata: &'a mut BTreeMap<BoundRelationship, EdgeMetadata>,
     budget: &'a QueryBudget,
+    /// Properties assigned, as Neo4j counts `properties_set`: every
+    /// `SetProperty`, changed or not; a removal of one that exists; and for
+    /// `SET x = {…}` every existing property it clears, a key it then sets
+    /// again counted once (`cleared`).
+    properties_set: u64,
+    cleared: BTreeSet<String>,
 }
 
 #[cfg(feature = "opencypher")]
 fn streaming_neighbor_page_edge(query: &ParsedRowQuery) -> Option<&RowEdgePattern> {
     if !query.union_arms.is_empty()
+        || !query.with_stages.is_empty()
         || query.predicate.is_some()
         || row_projections_have_aggregates(&query.projections)
         || query.pattern_groups.len() != 1
@@ -6853,7 +20525,9 @@ fn streaming_neighbor_page_edge(query: &ParsedRowQuery) -> Option<&RowEdgePatter
 
 #[cfg(feature = "opencypher")]
 fn row_node_has_only_id_property(node: &RowNodePattern) -> bool {
-    node.properties.keys().all(|property| property == "id")
+    node.properties
+        .keys()
+        .all(|property| !constrains_property(node, property))
 }
 
 #[cfg(feature = "opencypher")]
@@ -6863,6 +20537,9 @@ struct GraphKernelRowQueryRequest<'a> {
     hop_range: (u8, u8),
     projection: GraphKernelProjection,
     ascending: bool,
+    /// Cypher's one row per trail, not per endpoint: the kernel's distinct
+    /// endpoints answer it only once `kernel_reach_counts_trails` holds.
+    trails: bool,
 }
 
 #[cfg(feature = "opencypher")]
@@ -6875,6 +20552,7 @@ struct ReachableWindowRequest<'a> {
     window: QueryWindow,
     ascending: bool,
     budget: &'a QueryBudget,
+    trails: bool,
 }
 
 #[cfg(feature = "opencypher")]
@@ -6888,7 +20566,13 @@ enum GraphKernelProjection {
 fn graph_kernel_node_id_rows(
     vertices: Vec<VertexId>,
     budget: &QueryBudget,
-) -> Result<Vec<QueryRow>> {
+) -> Result<Option<Vec<QueryRow>>> {
+    // Every caller passes vertices ordered (`graph_kernel_order_vertices`, or
+    // a window of a set so ordered), so the largest is at one end.
+    let minted = |vertex: &VertexId| *vertex >= crate::query::opencypher::AUTO_VERTEX_ID_BASE;
+    if vertices.first().is_some_and(minted) || vertices.last().is_some_and(minted) {
+        return Ok(None);
+    }
     let mut rows = Vec::with_capacity(vertices.len());
     for vertex in vertices {
         budget.check("cypher_graph_kernel_project")?;
@@ -6896,7 +20580,29 @@ fn graph_kernel_node_id_rows(
         budget.account_result_row(&row)?;
         rows.push(row);
     }
-    Ok(rows)
+    Ok(Some(rows))
+}
+
+/// Whether every vertex's `id` is the vertex itself, so a kernel answers
+/// `v.id` and its order with vertex numbers. A vertex numbered from
+/// `AUTO_VERTEX_ID_BASE` has no integer `id` naming it: its `id` is absent,
+/// a string, a float or a large integer, which a vertex number neither shows
+/// nor sorts like (strings sort before numbers, nulls last). The general
+/// path answers those.
+#[cfg(feature = "opencypher")]
+fn graph_kernel_ids_are_vertices(vertices: &[VertexId]) -> bool {
+    vertices
+        .iter()
+        .all(|vertex| *vertex < crate::query::opencypher::AUTO_VERTEX_ID_BASE)
+}
+
+/// `graph_kernel_ids_are_vertices` of a set sorted ascending: its largest
+/// vertex decides, so a cached page pays one comparison.
+#[cfg(feature = "opencypher")]
+fn graph_kernel_sorted_ids_are_vertices(vertices: &[VertexId]) -> bool {
+    vertices
+        .last()
+        .is_none_or(|vertex| *vertex < crate::query::opencypher::AUTO_VERTEX_ID_BASE)
 }
 
 #[cfg(feature = "opencypher")]
@@ -6962,7 +20668,10 @@ fn graph_kernel_row_query_request(
     };
     let src = edge.src.id?;
     let hop_range = edge.hop_range?;
-    if edge.binding.is_some()
+    let trails = !edge.distinct_endpoints;
+    if hop_range.1 == UNBOUNDED_HOPS
+        || (trails && (hop_range.0 != 1 || !graph_kernel_trails_enabled()))
+        || edge.binding.is_some()
         || !edge.properties.is_empty()
         || !graph_kernel_node_pattern(&edge.src)
         || !graph_kernel_node_pattern(&edge.dst)
@@ -6983,7 +20692,17 @@ fn graph_kernel_row_query_request(
         hop_range,
         projection,
         ascending,
+        trails,
     })
+}
+
+/// `GRAPH_KERNEL_TRAILS=0` sends every trail-semantics pattern to the trail
+/// enumerator, as before the kernel could prove it answers them, for A/B
+/// benchmarks.
+#[cfg(feature = "opencypher")]
+fn graph_kernel_trails_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GRAPH_KERNEL_TRAILS").as_deref() != Ok("0"))
 }
 
 #[cfg(feature = "opencypher")]
@@ -7061,7 +20780,9 @@ fn source_relationship_id_projection_supported(
             }
             RowProjection::Property { .. }
             | RowProjection::CountAll
-            | RowProjection::Aggregate { .. } => false,
+            | RowProjection::Aggregate { .. }
+            | RowProjection::Variable { .. }
+            | RowProjection::Expression { .. } => false,
         })
 }
 
@@ -7088,9 +20809,13 @@ fn source_relationship_id_order_supported(
                 }
                 RowProjection::Property { .. }
                 | RowProjection::CountAll
-                | RowProjection::Aggregate { .. } => false,
+                | RowProjection::Aggregate { .. }
+                | RowProjection::Variable { .. }
+                | RowProjection::Expression { .. } => false,
             }),
-        RowSortExpression::Property { .. } | RowSortExpression::CountAll => false,
+        RowSortExpression::Property { .. }
+        | RowSortExpression::CountAll
+        | RowSortExpression::Expression { .. } => false,
     })
 }
 
@@ -7118,7 +20843,9 @@ fn source_relationship_id_page_order(
                         if edge.dst.binding.as_deref() == Some(binding.as_str())
                 )
             }),
-        RowSortExpression::Property { .. } | RowSortExpression::CountAll => false,
+        RowSortExpression::Property { .. }
+        | RowSortExpression::CountAll
+        | RowSortExpression::Expression { .. } => false,
     };
     orders_destination.then_some(sort.ascending)
 }
@@ -7185,7 +20912,10 @@ fn relationship_rows_projection_supported(
         RowProjection::Property { binding, property } => {
             edge.binding.as_deref() == Some(binding.as_str()) && property != "id"
         }
-        RowProjection::CountAll | RowProjection::Aggregate { .. } => false,
+        RowProjection::CountAll
+        | RowProjection::Aggregate { .. }
+        | RowProjection::Variable { .. }
+        | RowProjection::Expression { .. } => false,
     })
 }
 
@@ -7216,14 +20946,20 @@ fn relationship_rows_order_supported(
                 RowProjection::Property { binding, property } => {
                     edge.binding.as_deref() == Some(binding.as_str()) && property != "id"
                 }
-                RowProjection::CountAll | RowProjection::Aggregate { .. } => false,
+                RowProjection::CountAll
+                | RowProjection::Aggregate { .. }
+                | RowProjection::Variable { .. }
+                | RowProjection::Expression { .. } => false,
             }),
-        RowSortExpression::CountAll => false,
+        RowSortExpression::CountAll | RowSortExpression::Expression { .. } => false,
     })
 }
 
 #[cfg(feature = "opencypher")]
 fn graph_kernel_query_patterns(query: &ParsedRowQuery) -> Option<&[RowPattern]> {
+    if !query.with_stages.is_empty() {
+        return None;
+    }
     if query.pattern_groups.is_empty() {
         return Some(&query.patterns);
     }
@@ -7259,7 +20995,10 @@ fn graph_kernel_projection(
             }
         }
         RowProjection::CountAll => Some(GraphKernelProjection::CountAll),
-        RowProjection::Property { .. } | RowProjection::Aggregate { .. } => None,
+        RowProjection::Property { .. }
+        | RowProjection::Aggregate { .. }
+        | RowProjection::Variable { .. }
+        | RowProjection::Expression { .. } => None,
     }
 }
 
@@ -7297,7 +21036,9 @@ fn graph_kernel_order_supported(
                     _ => None,
                 }
             }
-            RowSortExpression::Property { .. } | RowSortExpression::CountAll => None,
+            RowSortExpression::Property { .. }
+            | RowSortExpression::CountAll
+            | RowSortExpression::Expression { .. } => None,
         },
         GraphKernelProjection::CountAll => match &sort.expression {
             RowSortExpression::CountAll => Some(true),
@@ -7308,7 +21049,9 @@ fn graph_kernel_order_supported(
                     None
                 }
             }
-            RowSortExpression::NodeId { .. } | RowSortExpression::Property { .. } => None,
+            RowSortExpression::NodeId { .. }
+            | RowSortExpression::Property { .. }
+            | RowSortExpression::Expression { .. } => None,
         },
     }
 }
@@ -7359,7 +21102,9 @@ fn streaming_neighbor_order_supported(
             }
             None => false,
         },
-        RowSortExpression::Property { .. } | RowSortExpression::CountAll => false,
+        RowSortExpression::Property { .. }
+        | RowSortExpression::CountAll
+        | RowSortExpression::Expression { .. } => false,
     }
 }
 
@@ -7470,7 +21215,7 @@ fn parse_vertex_property_index_key(key: &str) -> Result<(String, String, String,
     match parts.as_slice() {
         ["cell", cell_id, "vprop_idx", property, encoded, vertex_id] => Ok((
             (*cell_id).to_string(),
-            (*property).to_string(),
+            crate::codec::name_from_component(property)?.into_owned(),
             (*encoded).to_string(),
             parse_u64(key, vertex_id, "vertex_id")?,
         )),
@@ -7489,8 +21234,8 @@ fn parse_edge_property_index_key(
     match parts.as_slice() {
         ["cell", cell_id, "eprop_idx", edge_type, property, encoded, src, dst] => Ok((
             (*cell_id).to_string(),
-            (*edge_type).to_string(),
-            (*property).to_string(),
+            crate::codec::name_from_component(edge_type)?.into_owned(),
+            crate::codec::name_from_component(property)?.into_owned(),
             (*encoded).to_string(),
             parse_u64(key, src, "src")?,
             parse_u64(key, dst, "dst")?,
@@ -7502,21 +21247,333 @@ fn parse_edge_property_index_key(
     }
 }
 
+/// A sorted-vector map for the handful of variables a row binds. A B-tree
+/// allocates a whole node (eleven slots) even for one entry, and rows are
+/// cloned at every join: this allocates exactly what it holds, and nothing
+/// when empty. Lookups are a binary search over a few entries.
+#[cfg(feature = "opencypher")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct VecMap<K, V>(Vec<(K, V)>);
+
+#[cfg(feature = "opencypher")]
+impl<K, V> Default for VecMap<K, V> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+#[cfg(feature = "opencypher")]
+impl<K: Ord, V> VecMap<K, V> {
+    fn iter(&self) -> std::slice::Iter<'_, (K, V)> {
+        self.0.iter()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn position<Q: Ord + ?Sized>(&self, key: &Q) -> std::result::Result<usize, usize>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        self.0
+            .binary_search_by(|(candidate, _)| candidate.borrow().cmp(key))
+    }
+
+    fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        self.position(key).ok().map(|index| &self.0[index].1)
+    }
+
+    fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        self.position(key).is_ok()
+    }
+
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        match self.position(&key) {
+            Ok(index) => Some(std::mem::replace(&mut self.0[index].1, value)),
+            Err(index) => {
+                self.0.insert(index, (key, value));
+                None
+            }
+        }
+    }
+
+    fn remove<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        let index = self.position(key).ok()?;
+        Some(self.0.remove(index).1)
+    }
+
+    fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        let index = self.position(key).ok()?;
+        Some(&mut self.0[index].1)
+    }
+
+    /// Keeps the entries `keep` accepts; the order, and so the search, holds.
+    fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
+        self.0.retain(|(key, value)| keep(key, value));
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &K> {
+        self.0.iter().map(|(key, _)| key)
+    }
+}
+
+#[cfg(feature = "opencypher")]
+impl<'a, K, V> IntoIterator for &'a VecMap<K, V> {
+    type Item = (&'a K, &'a V);
+    type IntoIter = std::iter::Map<std::slice::Iter<'a, (K, V)>, fn(&'a (K, V)) -> (&'a K, &'a V)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter().map(|(key, value)| (key, value))
+    }
+}
+
+/// The set counterpart of `VecMap`.
+#[cfg(feature = "opencypher")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct VecSet<T>(Vec<T>);
+
+#[cfg(feature = "opencypher")]
+impl<T> Default for VecSet<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+#[cfg(feature = "opencypher")]
+impl<T: Ord> VecSet<T> {
+    fn contains<Q: Ord + ?Sized>(&self, value: &Q) -> bool
+    where
+        T: std::borrow::Borrow<Q>,
+    {
+        self.0
+            .binary_search_by(|candidate| candidate.borrow().cmp(value))
+            .is_ok()
+    }
+
+    /// Like `BTreeSet::insert`: false when the value was already there.
+    fn insert(&mut self, value: T) -> bool {
+        match self.0.binary_search(&value) {
+            Ok(_) => false,
+            Err(index) => {
+                self.0.insert(index, value);
+                true
+            }
+        }
+    }
+
+    /// Keeps the values `keep` accepts; the order, and so the search, holds.
+    fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        self.0.retain(|value| keep(value));
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+#[cfg(feature = "opencypher")]
+impl<'a, T> IntoIterator for &'a VecSet<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
 #[cfg(feature = "opencypher")]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct BindingRow {
-    values: BTreeMap<String, VertexId>,
-    null_values: BTreeSet<String>,
-    relationships: BTreeMap<String, BoundRelationship>,
-    null_relationships: BTreeSet<String>,
-    relationship_metadata: BTreeMap<BoundRelationship, EdgeMetadata>,
-    metadata: BTreeMap<String, VertexMetadata>,
+    values: VecMap<String, VertexId>,
+    null_values: VecSet<String>,
+    relationships: VecMap<String, BoundRelationship>,
+    null_relationships: VecSet<String>,
+    /// Shared like `metadata`: a join clones the row, not the properties
+    /// (a deep copy per row was ~2 KB for a three-relationship pattern).
+    relationship_metadata: VecMap<BoundRelationship, Arc<EdgeMetadata>>,
+    /// Shared with the query's metadata cache and every other row binding the
+    /// same vertex: rows are cloned at each join, the metadata is not.
+    metadata: VecMap<String, Arc<VertexMetadata>>,
+    /// Relationships bound by the MATCH clause being matched. One MATCH binds
+    /// a relationship at most once (Cypher's DIFFERENT RELATIONSHIPS), so a
+    /// join that would bind one twice is not a match. Cleared per clause:
+    /// separate MATCH clauses may reuse a relationship.
+    match_relationships: VecSet<BoundRelationship>,
+    /// Values a `WITH` computed — an aliased property, an aggregate — bound
+    /// by name. Nodes and relationships a `WITH` carries stay in `values` and
+    /// `relationships`, so their properties stay readable.
+    scalars: VecMap<String, QueryValue>,
+    charge: RowCharge,
+}
+
+/// The bytes `push_binding_row` charged for a row, returned to the query's
+/// account when the row drops, so the budget counts rows alive rather than
+/// every row each stage ever produced (LSQB q1 streams 8.7M rows through
+/// five stages; cumulative charging refused it at 1 GiB). A clone holds none.
+#[cfg(feature = "opencypher")]
+#[derive(Debug, Default)]
+struct RowCharge(u64);
+
+#[cfg(feature = "opencypher")]
+impl Clone for RowCharge {
+    fn clone(&self) -> Self {
+        Self(0)
+    }
+}
+
+#[cfg(feature = "opencypher")]
+impl PartialEq for RowCharge {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+#[cfg(feature = "opencypher")]
+impl Eq for RowCharge {}
+
+#[cfg(feature = "opencypher")]
+impl Drop for RowCharge {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            release_query_memory(self.0);
+        }
+    }
+}
+
+#[cfg(feature = "opencypher")]
+impl BindingRow {
+    /// Estimated heap bytes of this row as the query holds it: each slot and
+    /// its small allocation. Metadata behind `Arc`s is shared and not counted.
+    // ponytail: fixed per-entry estimates, calibrated on FinBench TCR4
+    // (~2.8 KB real per three-relationship row including join maps; this
+    // gives ~1.7 KB); measure per row if the limits need to be exact.
+    fn approx_bytes(&self) -> u64 {
+        const ROW: u64 = 7 * 24 + 64;
+        const NAME: u64 = 48;
+        const RELATIONSHIP: u64 = 112;
+        let n = |len: usize| len as u64;
+        ROW + n(self.values.0.len()) * (NAME + 8)
+            + n(self.null_values.0.len()) * NAME
+            + n(self.relationships.0.len()) * (NAME + RELATIONSHIP)
+            + n(self.null_relationships.0.len()) * NAME
+            + n(self.relationship_metadata.0.len()) * (RELATIONSHIP + 8)
+            + n(self.metadata.0.len()) * (NAME + 8)
+            + n(self.match_relationships.0.len()) * RELATIONSHIP
+            + n(self.scalars.0.len()) * (NAME + 64)
+    }
+}
+
+/// Estimated bytes of intermediate rows held by every running query.
+#[cfg(feature = "opencypher")]
+static QUERY_MEMORY_IN_USE: AtomicU64 = AtomicU64::new(0);
+
+/// One query's share of `QUERY_MEMORY_IN_USE`, returned when it finishes.
+#[cfg(feature = "opencypher")]
+#[derive(Default)]
+pub(crate) struct QueryMemoryAccount {
+    used: AtomicU64,
+}
+
+#[cfg(feature = "opencypher")]
+impl Drop for QueryMemoryAccount {
+    fn drop(&mut self) {
+        QUERY_MEMORY_IN_USE.fetch_sub(self.used.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "opencypher")]
+tokio::task_local! {
+    static QUERY_MEMORY: Arc<QueryMemoryAccount>;
+}
+
+/// Runs one query with its own memory account (see `charge_query_memory`).
+#[cfg(feature = "opencypher")]
+pub(crate) async fn with_query_memory<F: std::future::Future>(query: F) -> F::Output {
+    if QUERY_MEMORY.try_with(|_| ()).is_ok() {
+        return query.await;
+    }
+    QUERY_MEMORY
+        .scope(
+            Arc::new(QueryMemoryAccount::default()),
+            super::query_optimizer::with_node_access_cache(query),
+        )
+        .await
+}
+
+/// Without the row engine there are no intermediate rows to account for.
+#[cfg(not(feature = "opencypher"))]
+pub(crate) async fn with_query_memory<F: std::future::Future>(query: F) -> F::Output {
+    query.await
+}
+
+/// Charge `bytes` of intermediate rows to the running query and to the
+/// process. Past the query's limit the query is too big (a client error);
+/// past the process's, too many big queries run at once (retryable). Each row
+/// returns its charge when dropped (`RowCharge`); whatever is left returns
+/// when the query ends.
+#[cfg(feature = "opencypher")]
+fn charge_query_memory(bytes: u64, limits: &GraphLimits) -> Result<()> {
+    QUERY_MEMORY
+        .try_with(|account| {
+            let used = account.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
+            let total = QUERY_MEMORY_IN_USE.fetch_add(bytes, Ordering::Relaxed) + bytes;
+            if used > limits.max_query_memory_bytes {
+                return Err(GraphError::AdmissionRejected {
+                    operation: "query_memory_bytes",
+                    actual: used,
+                    limit: limits.max_query_memory_bytes,
+                });
+            }
+            if total > limits.max_total_query_memory_bytes {
+                return Err(GraphError::AdmissionRejected {
+                    operation: "query_memory_pool_bytes",
+                    actual: total,
+                    limit: limits.max_total_query_memory_bytes,
+                });
+            }
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
+}
+
+/// Return `bytes` a dropped row was charged. Saturating: a row dropped outside
+/// the query that charged it must not wrap either counter.
+#[cfg(feature = "opencypher")]
+fn release_query_memory(bytes: u64) {
+    let _ = QUERY_MEMORY.try_with(|account| {
+        if let Ok(used) = account
+            .used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                Some(used.saturating_sub(bytes))
+            })
+        {
+            let _ =
+                QUERY_MEMORY_IN_USE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+                    Some(total.saturating_sub(bytes.min(used)))
+                });
+        }
+    });
 }
 
 #[cfg(feature = "opencypher")]
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct BoundRelationship {
-    edge_type: String,
+    /// Shared: every row binding a relationship holds one (and its maps hold
+    /// more), so a `String` here was a heap allocation per copy.
+    edge_type: Arc<str>,
     src: VertexId,
     dst: VertexId,
     relationship_id: Option<RelationshipId>,
@@ -7529,13 +21586,13 @@ fn bound_relationship_delete_mutation(
 ) -> EdgeMutation {
     EdgeMutation {
         cell_id: context.cell_id.clone(),
-        edge_type: relationship.edge_type.clone(),
+        edge_type: relationship.edge_type.clone().to_string(),
         src: relationship.src,
         dst: relationship.dst,
         idempotency_key: format!(
             "{}.delete.{}.{}.{}.{}",
             context.idempotency_key,
-            relationship.edge_type,
+            crate::codec::name_component(&relationship.edge_type),
             relationship.src,
             relationship.dst,
             relationship
@@ -7591,14 +21648,18 @@ impl BindingRow {
         Some(row)
     }
 
+    /// An endpoint pair, not a relationship: variable-length reachability and
+    /// the single-pattern id fast path. It takes no part in uniqueness.
     fn from_edge(pattern: &RowEdgePattern, src: VertexId, dst: VertexId) -> Option<Self> {
         let relationship = BoundRelationship {
-            edge_type: pattern.edge_type.clone(),
+            edge_type: pattern.edge_type.clone().into(),
             src,
             dst,
             relationship_id: None,
         };
-        Self::from_relationship(pattern, relationship, EdgeMetadata::default())
+        let mut row = Self::from_relationship(pattern, relationship, EdgeMetadata::default())?;
+        row.match_relationships.clear();
+        Some(row)
     }
 
     fn from_relationship(
@@ -7606,6 +21667,9 @@ impl BindingRow {
         relationship: BoundRelationship,
         metadata: EdgeMetadata,
     ) -> Option<Self> {
+        if pattern.skip_self_loops && relationship.src == relationship.dst {
+            return None;
+        }
         let mut row = Self::default();
         if !row.bind(pattern.src.binding.as_deref(), relationship.src) {
             return None;
@@ -7616,7 +21680,9 @@ impl BindingRow {
         if !row.bind_relationship(pattern.binding.as_deref(), relationship.clone()) {
             return None;
         }
-        row.relationship_metadata.insert(relationship, metadata);
+        row.match_relationships.insert(relationship.clone());
+        row.relationship_metadata
+            .insert(relationship, Arc::new(metadata));
         Some(row)
     }
 
@@ -7668,6 +21734,159 @@ impl BindingRow {
             })
     }
 
+    /// A variable's identity: its node id or its relationship, as a string no
+    /// property can equal (NUL cannot occur in a query), so `a = b` compares
+    /// identity and `n = 5` is false. `None` when the variable is null.
+    fn variable_identity(&self, binding: &str) -> Result<Option<String>> {
+        if let Some(relationship) = self.relationships.get(binding) {
+            return Ok(Some(format!(
+                "\0relationship:{}:{}:{}:{}",
+                relationship.edge_type,
+                relationship.src,
+                relationship.dst,
+                relationship
+                    .relationship_id
+                    .map_or_else(|| "edge".to_string(), |id| id.to_string())
+            )));
+        }
+        if self.null_relationships.contains(binding) {
+            return Ok(None);
+        }
+        Ok(self
+            .get_optional(binding)?
+            .map(|vertex_id| format!("\0node:{vertex_id}")))
+    }
+
+    /// The row a `WITH` passes on: each column bound under its name.
+    fn from_with_columns(columns: &[QueryColumn], values: Vec<QueryValue>) -> Self {
+        let mut row = Self::default();
+        for (column, value) in columns.iter().zip(values) {
+            row.bind_value(column.name.clone(), value);
+        }
+        row
+    }
+
+    /// Binds `name` to a whole value: a node or relationship as one a later
+    /// MATCH can join on, anything else as a scalar.
+    fn bind_value(&mut self, name: String, value: QueryValue) {
+        let row = self;
+        {
+            match value {
+                QueryValue::Null => {
+                    row.null_values.insert(name);
+                }
+                QueryValue::Node(mut node) => {
+                    // `variable_value` lists an identity id with the properties;
+                    // stored metadata does not, and a later MATCH joins on
+                    // equality. A stored `id` (a text one, or one another node
+                    // held first) is metadata and stays.
+                    if id_property(node.id).is_some_and(|id| {
+                        node.properties.get("id") == Some(&VertexPropertyValue::Integer(id))
+                    }) {
+                        node.properties.remove("id");
+                    }
+                    row.values.insert(name.clone(), node.id);
+                    row.metadata.insert(
+                        name,
+                        Arc::new(VertexMetadata {
+                            labels: node.labels.into_iter().collect(),
+                            properties: node.properties,
+                        }),
+                    );
+                }
+                QueryValue::Relationship(relationship) => {
+                    let bound = BoundRelationship {
+                        edge_type: relationship.edge_type.into(),
+                        src: relationship.src,
+                        dst: relationship.dst,
+                        relationship_id: relationship.id,
+                    };
+                    row.relationships.insert(name, bound.clone());
+                    row.relationship_metadata.insert(
+                        bound,
+                        Arc::new(EdgeMetadata {
+                            properties: relationship.properties,
+                        }),
+                    );
+                }
+                scalar => {
+                    row.scalars.insert(name, scalar);
+                }
+            }
+        }
+    }
+
+    /// A variable's value: what a `WITH` computed, or the whole node or
+    /// relationship, from the metadata the match already hydrated; null when
+    /// OPTIONAL MATCH left it unbound. A node's `id` is listed with its
+    /// properties, as it was written.
+    fn variable_value(&self, binding: &str) -> Result<QueryValue> {
+        if let Some(value) = self.scalars.get(binding) {
+            return Ok(value.clone());
+        }
+        if let Some(relationship) = self.relationships.get(binding) {
+            // Deleted by this statement: the relationship, without properties.
+            if crate::query::opencypher::deleted_relationship(
+                &relationship.edge_type,
+                relationship.src,
+                relationship.dst,
+                relationship.relationship_id,
+            ) {
+                return Ok(QueryValue::Relationship(Box::new(QueryPathRelationship {
+                    id: relationship.relationship_id,
+                    edge_type: relationship.edge_type.clone().to_string(),
+                    src: relationship.src,
+                    dst: relationship.dst,
+                    properties: BTreeMap::new(),
+                })));
+            }
+            let metadata = self
+                .relationship_metadata
+                .get(relationship)
+                .ok_or_else(|| GraphError::UnsupportedQuery {
+                    dialect: "OpenCypher",
+                    feature: format!("metadata for relationship {binding} was not hydrated"),
+                })?;
+            return Ok(QueryValue::Relationship(Box::new(QueryPathRelationship {
+                id: relationship.relationship_id,
+                edge_type: relationship.edge_type.clone().to_string(),
+                src: relationship.src,
+                dst: relationship.dst,
+                properties: metadata.properties.clone(),
+            })));
+        }
+        if self.null_relationships.contains(binding) {
+            return Ok(QueryValue::Null);
+        }
+        let Some(id) = self.get_optional(binding)? else {
+            return Ok(QueryValue::Null);
+        };
+        // Deleted by this statement: the node, without labels or properties.
+        if crate::query::opencypher::deleted_vertex(id) {
+            return Ok(QueryValue::Node(Box::new(QueryPathNode {
+                id,
+                labels: Vec::new(),
+                properties: BTreeMap::new(),
+            })));
+        }
+        let metadata = self
+            .metadata
+            .get(binding)
+            .ok_or_else(|| GraphError::UnsupportedQuery {
+                dialect: "OpenCypher",
+                feature: format!("metadata for bound variable {binding} was not hydrated"),
+            })?;
+        let mut properties = metadata.properties.clone();
+        if let Some(id) = id_property(id) {
+            properties.insert("id".to_string(), VertexPropertyValue::Integer(id));
+        }
+        Ok(QueryValue::Node(Box::new(QueryPathNode {
+            id,
+            labels: metadata.labels.iter().cloned().collect(),
+            properties,
+        })))
+    }
+
     fn get_optional(&self, binding: &str) -> Result<Option<VertexId>> {
         if self.null_values.contains(binding) {
             return Ok(None);
@@ -7691,7 +21910,8 @@ impl BindingRow {
     fn mark_optional_pattern_nulls(&mut self, pattern: &RowPattern) {
         match pattern {
             RowPattern::Node(node) => self.mark_optional_node_nulls(node),
-            RowPattern::Edge(edge) => {
+            RowPattern::Edge(edge)
+            | RowPattern::EdgeAlternatives(RowEdgeAlternatives { edge, .. }) => {
                 if let Some(binding) = &edge.binding {
                     if !self.relationships.contains_key(binding) {
                         self.null_relationships.insert(binding.clone());
@@ -7713,6 +21933,11 @@ impl BindingRow {
 
     fn join(&self, other: &Self) -> Option<Self> {
         let mut joined = self.clone();
+        for relationship in &other.match_relationships {
+            if !joined.match_relationships.insert(relationship.clone()) {
+                return None;
+            }
+        }
         for (binding, value) in &other.values {
             if !joined.bind(Some(binding), *value) {
                 return None;
@@ -7726,7 +21951,9 @@ impl BindingRow {
         }
         for (binding, metadata) in &other.metadata {
             match joined.metadata.get(binding) {
-                Some(existing) if existing != metadata => return None,
+                Some(existing) if !Arc::ptr_eq(existing, metadata) && existing != metadata => {
+                    return None
+                }
                 Some(_) => {}
                 None => {
                     joined.metadata.insert(binding.clone(), metadata.clone());
@@ -7749,6 +21976,15 @@ impl BindingRow {
                 return None;
             }
             joined.null_relationships.insert(binding.clone());
+        }
+        for (binding, value) in &other.scalars {
+            match joined.scalars.get(binding) {
+                Some(existing) if existing != value => return None,
+                Some(_) => {}
+                None => {
+                    joined.scalars.insert(binding.clone(), value.clone());
+                }
+            }
         }
         for (relationship, metadata) in &other.relationship_metadata {
             match joined.relationship_metadata.get(relationship) {
@@ -7801,7 +22037,7 @@ fn binding_row_bound_names(row: &BindingRow) -> BTreeSet<String> {
 fn row_pattern_bound_names(pattern: &RowPattern) -> BTreeSet<String> {
     match pattern {
         RowPattern::Node(node) => node.binding.iter().cloned().collect(),
-        RowPattern::Edge(edge) => {
+        RowPattern::Edge(edge) | RowPattern::EdgeAlternatives(RowEdgeAlternatives { edge, .. }) => {
             let mut names = BTreeSet::new();
             if let Some(binding) = &edge.src.binding {
                 names.insert(binding.clone());
@@ -7830,6 +22066,7 @@ fn hash_joinable_pattern(pattern: &RowPattern) -> bool {
             node.id.is_none() && (!node.labels.is_empty() || node_has_metadata_constraints(node))
         }
         RowPattern::Edge(edge) => edge.hop_range.is_none() && !edge.properties.is_empty(),
+        RowPattern::EdgeAlternatives(_) => false,
     }
 }
 
@@ -7838,6 +22075,241 @@ fn hash_joinable_pattern(pattern: &RowPattern) -> bool {
 struct ProjectedQueryRow {
     row: QueryRow,
     sort_keys: Vec<QueryValue>,
+}
+
+/// What `GraphStore::parallel_pairs` knows of a type's parallel pairs.
+#[cfg(feature = "opencypher")]
+enum ParallelPairs {
+    Untrusted,
+    TooMany,
+    Exact(BTreeMap<(VertexId, VertexId), u64>),
+}
+
+/// Per trail step, which walked edges may stand for more than one
+/// relationship (`trail_parallel_pairs`): all of them (`Unknown`), the pairs
+/// of a type read whole (`All`), or those of each walked source, sought as
+/// the walk reaches it while `seeking` (`BySource`; a source never sought may
+/// be any, and every edge may be until `trusted`: no structural properties).
+#[cfg(feature = "opencypher")]
+enum TrailParallelPairs {
+    Unknown,
+    All(BTreeMap<(VertexId, VertexId), u64>),
+    BySource {
+        known: BTreeMap<VertexId, BTreeSet<VertexId>>,
+        seeking: bool,
+        trusted: bool,
+    },
+}
+
+#[cfg(feature = "opencypher")]
+impl TrailParallelPairs {
+    fn may_be_parallel(&self, (src, dst): (VertexId, VertexId)) -> bool {
+        match self {
+            Self::Unknown => true,
+            Self::All(pairs) => pairs.contains_key(&(src, dst)),
+            Self::BySource { known, trusted, .. } => {
+                !trusted || known.get(&src).is_none_or(|dsts| dsts.contains(&dst))
+            }
+        }
+    }
+}
+
+/// The relationships of each stored edge a trail walk has read, by
+/// `(step, src, dst)`.
+#[cfg(feature = "opencypher")]
+type TrailEdgeRelationships =
+    BTreeMap<(usize, VertexId, VertexId), Vec<(BoundRelationship, EdgeMetadata)>>;
+
+/// Sources whose relationship records one trail level holds at once
+/// (`read_level_relationships`).
+#[cfg(feature = "opencypher")]
+const LEVEL_RELATIONSHIP_SOURCES: usize = 64;
+
+/// The `(src, dst)` edges a trail level's step will visit, by source, that
+/// `wanted` keeps: every neighbour of every trail end, with the self-loops an
+/// undirected step's outgoing half already took skipped.
+#[cfg(feature = "opencypher")]
+fn level_pairs<T>(
+    trails: &[T],
+    neighbors_of: &BTreeMap<VertexId, BTreeSet<VertexId>>,
+    incoming: bool,
+    loops_seen_outgoing: bool,
+    wanted: impl Fn((VertexId, VertexId)) -> bool,
+) -> BTreeMap<VertexId, BTreeSet<VertexId>>
+where
+    T: TrailEnd,
+{
+    let mut pairs = BTreeMap::<VertexId, BTreeSet<VertexId>>::new();
+    for trail in trails {
+        let end = trail.end();
+        for &neighbor in neighbors_of.get(&end).into_iter().flatten() {
+            if loops_seen_outgoing && neighbor == end {
+                continue;
+            }
+            let pair = if incoming {
+                (neighbor, end)
+            } else {
+                (end, neighbor)
+            };
+            if wanted(pair) {
+                pairs.entry(pair.0).or_default().insert(pair.1);
+            }
+        }
+    }
+    pairs
+}
+
+/// The vertex a trail currently ends at.
+#[cfg(feature = "opencypher")]
+trait TrailEnd {
+    fn end(&self) -> VertexId;
+}
+
+/// Where `try_execute_ordered_pair_top_k` applies: the pattern joining `e`
+/// to `x`, and each of its halves as `(type, e is the source)`.
+#[cfg(feature = "opencypher")]
+struct OrderedPairTopK {
+    pattern: usize,
+    e: String,
+    x: String,
+    steps: Vec<(String, bool)>,
+}
+
+/// One group with a LIMIT, no WITH, DISTINCT or aggregate; every projection
+/// a vertex id or a property, every one of them sort keys (so rows tied on
+/// every key are equal, and which of them a LIMIT keeps cannot differ from
+/// the general path); the first two keys the vertex ids of `e` then `x`,
+/// ascending (`e.id` is `NodeId` while integer ids are pinned); `x` bound
+/// only by a single-hop pattern to `e` of known types; no path variables.
+#[cfg(feature = "opencypher")]
+fn ordered_pair_top_k_plan(query: &ParsedRowQuery, window: QueryWindow) -> Option<OrderedPairTopK> {
+    let [group] = query.pattern_groups.as_slice() else {
+        return None;
+    };
+    if window.limit.is_none()
+        || group.optional
+        || group.binds_paths()
+        || !query.with_stages.is_empty()
+        || query.distinct
+        || !query.union_arms.is_empty()
+        || query.order_by.len() < 2
+        || row_projections_have_aggregates(&query.projections)
+    {
+        return None;
+    }
+    let projected_node = |binding: &str| {
+        query
+            .projections
+            .iter()
+            .zip(&query.columns)
+            .find_map(|(projection, column)| {
+                matches!(projection, RowProjection::NodeId { binding: b } if b == binding)
+                    .then_some(column.name.as_str())
+            })
+    };
+    let sort_node = |sort: &RowSort| -> Option<String> {
+        if !sort.ascending {
+            return None;
+        }
+        match &sort.expression {
+            RowSortExpression::NodeId { binding } => Some(binding.clone()),
+            RowSortExpression::Column { name } => {
+                let index = query
+                    .columns
+                    .iter()
+                    .position(|column| &column.name == name)?;
+                match &query.projections[index] {
+                    RowProjection::NodeId { binding } => Some(binding.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    };
+    let e = sort_node(&query.order_by[0])?;
+    let x = sort_node(&query.order_by[1])?;
+    if e == x || projected_node(&e).is_none() || projected_node(&x).is_none() {
+        return None;
+    }
+    // Every column a sort key.
+    for (projection, column) in query.projections.iter().zip(&query.columns) {
+        let covered = query
+            .order_by
+            .iter()
+            .any(|sort| match (&sort.expression, projection) {
+                (RowSortExpression::Column { name }, _) => name == &column.name,
+                (
+                    RowSortExpression::NodeId { binding: a },
+                    RowProjection::NodeId { binding: b },
+                ) => a == b,
+                (
+                    RowSortExpression::Property {
+                        binding: a,
+                        property: p,
+                    },
+                    RowProjection::Property {
+                        binding: b,
+                        property: q,
+                    },
+                ) => a == b && p == q,
+                _ => false,
+            });
+        let plain = matches!(
+            projection,
+            RowProjection::NodeId { .. } | RowProjection::Property { .. }
+        );
+        if !covered || !plain {
+            return None;
+        }
+    }
+    // `x` appears in exactly one pattern: a single hop between `e` and `x`.
+    let mentions = |pattern: &RowPattern, binding: &str| match pattern {
+        RowPattern::Node(node) => node.binding.as_deref() == Some(binding),
+        RowPattern::Edge(edge) | RowPattern::EdgeAlternatives(RowEdgeAlternatives { edge, .. }) => {
+            edge.src.binding.as_deref() == Some(binding)
+                || edge.dst.binding.as_deref() == Some(binding)
+        }
+    };
+    let mut joins = group
+        .patterns
+        .iter()
+        .enumerate()
+        .filter(|(_, pattern)| mentions(pattern, &x));
+    let (pattern, joining) = joins.next()?;
+    if joins.next().is_some() || !mentions(joining, &e) {
+        return None;
+    }
+    let halves = match joining {
+        RowPattern::Edge(edge) => vec![edge.clone()],
+        RowPattern::EdgeAlternatives(alternatives) => alternatives.expand()?,
+        RowPattern::Node(_) => return None,
+    };
+    let mut steps = Vec::with_capacity(halves.len());
+    for half in &halves {
+        if half.hop_range.is_some() {
+            return None;
+        }
+        let e_is_source = half.src.binding.as_deref() == Some(e.as_str());
+        let x_end = if e_is_source { &half.dst } else { &half.src };
+        if x_end.binding.as_deref() != Some(x.as_str()) || x_end.id.is_some() {
+            return None;
+        }
+        steps.push((half.edge_type.clone(), e_is_source));
+    }
+    Some(OrderedPairTopK {
+        pattern,
+        e,
+        x,
+        steps,
+    })
+}
+
+/// Rows a top-k of `keep` buffers before selecting: twice the rows kept, so
+/// selection stays linear per row, and at least 1,024 so small limits do not
+/// select per row.
+#[cfg(feature = "opencypher")]
+fn top_k_buffer(keep: usize) -> usize {
+    keep.saturating_mul(2).max(1024)
 }
 
 #[cfg(feature = "opencypher")]
@@ -7864,9 +22336,110 @@ enum RowScalarValue {
 enum AggregateAccumulator {
     CountAll(u64),
     CountExpression(u64),
-    Sum(u128),
-    Avg { sum: u128, count: u64 },
+    /// Equivalence keys of the values seen (`equivalence_value`).
+    CountDistinct(BTreeSet<QueryValue>),
+    Sum(NumericSum),
+    Avg {
+        sum: NumericSum,
+        count: u64,
+    },
+    Min(Option<QueryValue>),
+    Max(Option<QueryValue>),
     Collect(Vec<QueryValue>),
+    CollectDistinct {
+        seen: BTreeSet<QueryValue>,
+        values: Vec<QueryValue>,
+    },
+    /// Welford's running mean and sum of squared deviations: one pass, and
+    /// no catastrophic cancellation of a naive sum of squares.
+    StDev {
+        count: u64,
+        mean: QueryFloat,
+        squares: QueryFloat,
+        population: bool,
+    },
+    /// `sum`, `avg`, `stDev` or `stDevP` of DISTINCT values: the plain
+    /// accumulator, fed each value whose equivalence key is new.
+    Distinct {
+        seen: BTreeSet<QueryValue>,
+        inner: Box<AggregateAccumulator>,
+    },
+    /// The numbers seen (equivalence keys too, with DISTINCT), and `p` as
+    /// read on the first of them, as Neo4j reads it.
+    Percentile {
+        values: Vec<VertexPropertyValue>,
+        seen: Option<BTreeSet<QueryValue>>,
+        percentile: Option<QueryFloat>,
+        continuous: bool,
+    },
+}
+
+/// A running sum over any numbers: integers exactly, floats alongside. The
+/// result is an integer until the first float, as in Cypher. Or over
+/// durations, added unit by unit (`DurationValue.add`); Neo4j refuses a mix.
+#[cfg(feature = "opencypher")]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct NumericSum {
+    integer: i128,
+    float: Option<QueryFloat>,
+    numbers: bool,
+    duration: Option<crate::core::temporal::CypherDuration>,
+}
+
+#[cfg(feature = "opencypher")]
+impl NumericSum {
+    fn add(&mut self, value: &VertexPropertyValue, function: &str) -> Result<()> {
+        let unsupported = |feature: String| GraphError::UnsupportedQuery {
+            dialect: "OpenCypher",
+            feature,
+        };
+        let mixed = || {
+            unsupported(format!(
+                "{function}() cannot mix numbers and durations (TypeError)"
+            ))
+        };
+        if let VertexPropertyValue::Duration(value) = value {
+            if self.numbers {
+                return Err(mixed());
+            }
+            self.duration = Some(match self.duration {
+                None => *value,
+                Some(sum) => sum.checked_add(*value).ok_or_else(|| {
+                    unsupported(format!(
+                        "{function} aggregate overflowed a duration (ArithmeticError)"
+                    ))
+                })?,
+            });
+            return Ok(());
+        }
+        if self.duration.is_some() {
+            return Err(mixed());
+        }
+        self.numbers = true;
+        let integer = match value {
+            VertexPropertyValue::Integer(value) => i128::from(*value),
+            VertexPropertyValue::SignedInteger(value) => i128::from(*value),
+            VertexPropertyValue::Float(value) => {
+                let float = self.float.map_or(0.0, |float| float.0);
+                self.float = Some(QueryFloat(float + value.0));
+                return Ok(());
+            }
+            _ => {
+                return Err(unsupported(format!(
+                    "{function} aggregate requires numeric values"
+                )));
+            }
+        };
+        self.integer = self
+            .integer
+            .checked_add(integer)
+            .ok_or_else(|| unsupported(format!("{function} aggregate overflowed")))?;
+        Ok(())
+    }
+
+    fn total(&self) -> f64 {
+        self.integer as f64 + self.float.map_or(0.0, |float| float.0)
+    }
 }
 
 #[cfg(feature = "opencypher")]
@@ -7879,27 +22452,65 @@ fn constrain_row_pattern(pattern: &RowPattern, row: &BindingRow) -> Result<Optio
             RowPattern::Node(node)
         }
         RowPattern::Edge(edge) => {
-            if let Some(binding) = &edge.binding {
-                if row.null_relationships.contains(binding) {
-                    return Ok(None);
-                }
-            }
-            let Some(src) = constrain_row_node_pattern(&edge.src, row)? else {
+            let Some(edge) = constrain_row_edge_pattern(edge, row)? else {
                 return Ok(None);
             };
-            let Some(dst) = constrain_row_node_pattern(&edge.dst, row)? else {
+            RowPattern::Edge(edge)
+        }
+        RowPattern::EdgeAlternatives(alternatives) => {
+            let Some(edge) = constrain_row_edge_pattern(&alternatives.edge, row)? else {
                 return Ok(None);
             };
-            RowPattern::Edge(RowEdgePattern {
-                binding: edge.binding.clone(),
-                edge_type: edge.edge_type.clone(),
-                src,
-                dst,
-                properties: edge.properties.clone(),
-                hop_range: edge.hop_range,
+            RowPattern::EdgeAlternatives(RowEdgeAlternatives {
+                edge,
+                ..alternatives.clone()
             })
         }
     }))
+}
+
+/// `into |= from`, for source bitsets of equal length.
+#[cfg(feature = "opencypher")]
+fn or_into(into: &mut [u64], from: &[u64]) {
+    for (into, from) in into.iter_mut().zip(from) {
+        *into |= *from;
+    }
+}
+
+#[cfg(feature = "opencypher")]
+fn constrain_row_edge_pattern(
+    edge: &RowEdgePattern,
+    row: &BindingRow,
+) -> Result<Option<RowEdgePattern>> {
+    if let Some(binding) = &edge.binding {
+        if row.null_relationships.contains(binding) {
+            return Ok(None);
+        }
+    }
+    let Some(src) = constrain_row_node_pattern(&edge.src, row)? else {
+        return Ok(None);
+    };
+    let Some(dst) = constrain_row_node_pattern(&edge.dst, row)? else {
+        return Ok(None);
+    };
+    Ok(Some(RowEdgePattern {
+        src,
+        dst,
+        ..edge.clone()
+    }))
+}
+
+/// The concrete edges of a pattern whose types the query has resolved.
+#[cfg(feature = "opencypher")]
+pub(super) fn resolved_edge_alternatives(
+    alternatives: &RowEdgeAlternatives,
+) -> Result<Vec<RowEdgePattern>> {
+    alternatives
+        .expand()
+        .ok_or_else(|| GraphError::UnsupportedQuery {
+            dialect: "OpenCypher",
+            feature: "relationship types were not resolved before matching".to_string(),
+        })
 }
 
 #[cfg(feature = "opencypher")]
@@ -7922,7 +22533,7 @@ fn constrain_row_node_pattern(
     let mut constrained = node.clone();
     constrained.id = Some(bound_id);
     if let Some(metadata) = row.metadata.get(binding) {
-        if !vertex_metadata_matches(metadata, &constrained) {
+        if !vertex_metadata_matches(metadata, &constrained, bound_id) {
             return Ok(None);
         }
     }
@@ -7950,6 +22561,71 @@ fn row_matches_edge_pattern(row: &BindingRow, pattern: &RowEdgePattern) -> Resul
             .get(property)
             .is_some_and(|existing| vertex_property_values_equal(existing, value))
     }))
+}
+
+/// The first of `keys` whose other side every row carries: a node it holds
+/// metadata for, or a value a WITH/UNWIND bound (`UNWIND $rows AS row MATCH
+/// (n {id: row.id})`).
+#[cfg(feature = "opencypher")]
+fn join_key_every_row_carries<'k>(
+    keys: &'k [crate::query::opencypher::RowJoinKey],
+    rows: &[BindingRow],
+) -> Option<&'k crate::query::opencypher::RowJoinKey> {
+    // A key a row carries as it is first (`a.id = i`, often a seek); a
+    // computed one (`a.g = i % 100`) only when none applies, so a statement
+    // with both seeks as it did before computed keys existed.
+    let (plain, computed): (Vec<_>, Vec<_>) = keys.iter().partition(|key| key.expression.is_none());
+    plain.into_iter().chain(computed).find(|key| {
+        if let Some(expression) = &key.expression {
+            // A computed key: every name it reads bound in every row, a
+            // node with its metadata (`i + 1`, `a.k * 2`).
+            let mut names = BTreeSet::new();
+            expression_references(expression, &mut names);
+            return rows.iter().all(|row| {
+                names.iter().all(|name| {
+                    row.scalars.contains_key(name)
+                        || (row.values.contains_key(name) && row.metadata.contains_key(name))
+                })
+            });
+        }
+        rows.iter().all(|row| {
+            row.scalars.contains_key(&key.other)
+                || (!key.other_property.is_empty()
+                    && row.values.contains_key(&key.other)
+                    && row.metadata.contains_key(&key.other))
+        })
+    })
+}
+
+/// The value `row` carries for the other side of `key`; `None` for null.
+#[cfg(feature = "opencypher")]
+fn join_key_row_value(
+    row: &BindingRow,
+    key: &crate::query::opencypher::RowJoinKey,
+) -> Result<Option<VertexPropertyValue>> {
+    if let Some(expression) = &key.expression {
+        // A value no stored property can equal (a map, a node) matches
+        // nothing, as the comparison would find nothing equal.
+        return Ok(match eval_query_value(row, expression)? {
+            QueryValue::Null => None,
+            value => value.to_property(),
+        });
+    }
+    if key.other_property.is_empty() {
+        Ok(row
+            .scalars
+            .get(&key.other)
+            .and_then(scalar_property)
+            .map(|value| value.into_owned()))
+    } else if row.scalars.contains_key(&key.other) || key.other_property == "id" {
+        binding_property(row, &key.other, &key.other_property)
+    } else {
+        Ok(row
+            .metadata
+            .get(&key.other)
+            .and_then(|metadata| metadata.properties.get(&key.other_property))
+            .cloned())
+    }
 }
 
 #[cfg(feature = "opencypher")]
@@ -7980,7 +22656,7 @@ fn relationship_identity_for_pattern(
         pattern.dst.binding.as_deref(),
     ) {
         return Ok(BoundRelationship {
-            edge_type: pattern.edge_type.clone(),
+            edge_type: pattern.edge_type.clone().into(),
             src: row.get(src_binding)?,
             dst: row.get(dst_binding)?,
             relationship_id: None,
@@ -7989,7 +22665,7 @@ fn relationship_identity_for_pattern(
     let mut matches = row
         .relationship_metadata
         .keys()
-        .filter(|relationship| relationship.edge_type == pattern.edge_type);
+        .filter(|relationship| *relationship.edge_type == *pattern.edge_type);
     let Some(relationship) = matches.next().cloned() else {
         return Err(GraphError::UnsupportedQuery {
             dialect: "OpenCypher",
@@ -8025,54 +22701,2130 @@ fn row_matches_node(row: &BindingRow, node: &RowNodePattern) -> Result<bool> {
             feature: format!("metadata for bound variable {binding} was not hydrated"),
         });
     };
-    Ok(vertex_metadata_matches(metadata, node))
+    Ok(vertex_metadata_matches(metadata, node, row.get(binding)?))
+}
+
+/// Whether every vertex `access` yields already satisfies all of `node`'s
+/// labels and properties: a label scan of its only label, or a property seek
+/// of its only property. Then no candidate needs a metadata read to match.
+#[cfg(feature = "opencypher")]
+fn access_proves_pattern(node: &RowNodePattern, access: &RowQueryAccess) -> bool {
+    let mut properties = node
+        .properties
+        .keys()
+        .filter(|key| constrains_property(node, key));
+    match access {
+        RowQueryAccess::VertexLabelScan { label } => {
+            node.labels.len() == 1 && node.labels.contains(label) && properties.next().is_none()
+        }
+        RowQueryAccess::VertexPropertyIndex { property } => {
+            node.labels.is_empty() && properties.eq([property])
+        }
+        _ => false,
+    }
+}
+
+/// Drops from `node` the labels and property values `proof` (a pattern its
+/// vertices were proven to match) already guarantees; anything else stays.
+#[cfg(feature = "opencypher")]
+fn strip_proven_constraints(node: &mut RowNodePattern, proof: &RowNodePattern) {
+    node.labels.retain(|label| !proof.labels.contains(label));
+    node.properties
+        .retain(|key, value| key == "id" || proof.properties.get(key) != Some(value));
+}
+
+/// `patterns` with every occurrence of `proof`'s binding relieved of what
+/// `proof` guarantees — for the patterns after the one that seeded it.
+#[cfg(feature = "opencypher")]
+fn strip_proven_binding(patterns: &[RowPattern], proof: &RowNodePattern) -> Vec<RowPattern> {
+    let mut patterns = patterns.to_vec();
+    let strip = |node: &mut RowNodePattern| {
+        if node.binding.is_some() && node.binding == proof.binding {
+            strip_proven_constraints(node, proof);
+        }
+    };
+    for pattern in &mut patterns {
+        match pattern {
+            RowPattern::Node(node) => strip(node),
+            RowPattern::Edge(edge)
+            | RowPattern::EdgeAlternatives(RowEdgeAlternatives { edge, .. }) => {
+                strip(&mut edge.src);
+                strip(&mut edge.dst);
+            }
+        }
+    }
+    patterns
+}
+
+/// A streamed query's seed vertices, handed out a chunk at a time: a label
+/// seed read lazily from its index, any other access's candidates listed.
+#[cfg(feature = "opencypher")]
+struct SeedCandidates {
+    buffered: std::collections::VecDeque<VertexId>,
+    label_index: Option<slatedb::DbIterator>,
+    /// Seeds per chunk: never more than a query may hold as candidates, or
+    /// each chunk's expansion is refused for the limit paging was to avoid.
+    chunk: usize,
+}
+
+#[cfg(feature = "opencypher")]
+impl SeedCandidates {
+    fn listed(vertices: Vec<VertexId>, chunk: usize) -> Self {
+        Self {
+            buffered: vertices.into(),
+            label_index: None,
+            chunk,
+        }
+    }
+
+    fn label(iter: slatedb::DbIterator, chunk: usize) -> Self {
+        Self {
+            buffered: std::collections::VecDeque::new(),
+            label_index: Some(iter),
+            chunk,
+        }
+    }
+
+    /// Reads ahead until more than one chunk is buffered or the index ends.
+    async fn exceeds_one_chunk(&mut self, budget: &QueryBudget) -> Result<bool> {
+        self.fill(self.chunk + 1, budget).await?;
+        Ok(self.buffered.len() > self.chunk)
+    }
+
+    /// The next chunk, empty once every candidate has been handed out.
+    async fn next_chunk(&mut self, budget: &QueryBudget) -> Result<Vec<VertexId>> {
+        self.next_chunk_of(self.chunk, budget).await
+    }
+
+    /// The next `len` candidates at most, reading no further ahead.
+    async fn next_chunk_of(&mut self, len: usize, budget: &QueryBudget) -> Result<Vec<VertexId>> {
+        self.fill(len, budget).await?;
+        let take = self.buffered.len().min(len);
+        Ok(self.buffered.drain(..take).collect())
+    }
+
+    async fn fill(&mut self, len: usize, budget: &QueryBudget) -> Result<()> {
+        let Some(iter) = &mut self.label_index else {
+            return Ok(());
+        };
+        while self.buffered.len() < len {
+            let Some(kv) = iter.next().await? else {
+                self.label_index = None;
+                return Ok(());
+            };
+            budget.check("cypher_vertex_label_index")?;
+            let key = String::from_utf8_lossy(&kv.key).into_owned();
+            self.buffered.push_back(decode_u64(&key, &kv.value)?);
+        }
+        Ok(())
+    }
+}
+
+/// The group's nodes a query could stream from: unpinned, bound, and
+/// constrained by a label, seek or property an index can enumerate.
+#[cfg(feature = "opencypher")]
+fn streaming_seed_candidates(group: &RowMatchGroup) -> Vec<&RowNodePattern> {
+    let seekable = |node: &&RowNodePattern| {
+        node.id.is_none()
+            && node.binding.is_some()
+            && (!node.labels.is_empty()
+                || !node.seeks.is_empty()
+                || node
+                    .properties
+                    .keys()
+                    .any(|property| constrains_property(node, property)))
+    };
+    group
+        .patterns
+        .iter()
+        .flat_map(|pattern| match pattern {
+            RowPattern::Node(node) => vec![node],
+            RowPattern::Edge(edge)
+            | RowPattern::EdgeAlternatives(RowEdgeAlternatives { edge, .. }) => {
+                vec![&edge.src, &edge.dst]
+            }
+        })
+        .filter(seekable)
+        .collect()
+}
+
+/// Whether a node of the group is pinned by id: the planned path then starts
+/// from that one vertex, and streaming from any label would read them all.
+#[cfg(feature = "opencypher")]
+fn group_is_anchored(group: &RowMatchGroup) -> bool {
+    group.patterns.iter().any(|pattern| match pattern {
+        RowPattern::Node(node) => node.id.is_some(),
+        RowPattern::Edge(edge) | RowPattern::EdgeAlternatives(RowEdgeAlternatives { edge, .. }) => {
+            edge.src.id.is_some() || edge.dst.id.is_some()
+        }
+    })
+}
+
+/// Whether `row` binds either end of `edge` to a vertex.
+#[cfg(feature = "opencypher")]
+fn edge_endpoint_bound(edge: &RowEdgePattern, row: &BindingRow) -> bool {
+    [&edge.src, &edge.dst].into_iter().any(|end| {
+        end.binding
+            .as_ref()
+            .is_some_and(|name| row.values.contains_key(name))
+    })
+}
+
+/// Whether `relationship_predicate_seed_rows` or `prefix_predicate_seed_rows`
+/// could seed this group for input rows binding `bound`: a constraint on one
+/// of the group's relationships, or a prefix on a binding the rows leave free.
+#[cfg(feature = "opencypher")]
+fn group_seeds_per_row(group: &RowMatchGroup, bound: &BTreeSet<String>) -> bool {
+    let predicate = group.predicate.as_ref();
+    // Not when the rows bind an end of the relationship: they expand from it
+    // instead (`relationship_predicate_seed_rows`), together.
+    let relationship_seed = group_relationship_constraint(group).is_some_and(|constraint| {
+        group.patterns.iter().any(|pattern| match pattern {
+            RowPattern::Edge(edge)
+            | RowPattern::EdgeAlternatives(RowEdgeAlternatives { edge, .. }) => {
+                edge.binding.as_deref() == Some(constraint.binding.as_str())
+                    && ![&edge.src, &edge.dst].into_iter().any(|end| {
+                        end.binding
+                            .as_ref()
+                            .is_some_and(|name| bound.contains(name))
+                    })
+            }
+            RowPattern::Node(_) => false,
+        })
+    });
+    let prefix_seed = matches!(
+        predicate,
+        Some(RowPredicate::StartsWith {
+            expression: RowExpression::Property { binding, .. },
+            ..
+        }) if !bound.contains(binding)
+    );
+    relationship_seed || prefix_seed
+}
+
+/// The relationship property a group can seed from: its WHERE's
+/// (`WHERE r.w = 3`), else a literal in a fixed-length relationship's own
+/// pattern (`-[r:T {w: 3}]->`, which the matcher still checks whole); the
+/// pattern form read every relationship and took 1.1 s against the WHERE
+/// form's 0.17 s.
+#[cfg(feature = "opencypher")]
+fn group_relationship_constraint(
+    group: &RowMatchGroup,
+) -> Option<RowPredicateRelationshipPropertyConstraint> {
+    group
+        .predicate
+        .as_ref()
+        .and_then(row_predicate_relationship_property_constraint)
+        .or_else(|| {
+            group.patterns.iter().find_map(|pattern| match pattern {
+                RowPattern::Edge(edge) if edge.hop_range.is_none() => {
+                    let binding = edge.binding.clone()?;
+                    let (property, value) = edge.properties.iter().next()?;
+                    Some(RowPredicateRelationshipPropertyConstraint {
+                        binding,
+                        property: property.clone(),
+                        values: vec![value.clone()],
+                    })
+                }
+                _ => None,
+            })
+        })
+}
+
+/// Whether the pattern's `property` is a constraint a vertex's metadata must
+/// meet. Every property is, but an integer `id` equal to the identity the
+/// pattern pins: that vertex's `id` is its identity. A text `id`, or any `id`
+/// on a pattern the row binds to another vertex, is an ordinary property, as
+/// in Neo4j (it was skipped by name, so `(n:L {id: 'a'})` matched every `L`).
+#[cfg(feature = "opencypher")]
+fn constrains_property(node: &RowNodePattern, property: &str) -> bool {
+    property != "id"
+        || !matches!(
+            (node.id, node.properties.get("id")),
+            (Some(id), Some(VertexPropertyValue::Integer(value))) if id == *value
+        )
+}
+
+/// The vertex an `id` equal to `value` names by identity: an integer below
+/// the automatic range, given as an integer or an equal float (`2 = 2.0`).
+#[cfg(feature = "opencypher")]
+fn integer_id_value(value: &VertexPropertyValue) -> Option<VertexId> {
+    let id = match value {
+        VertexPropertyValue::Integer(id) => *id,
+        VertexPropertyValue::SignedInteger(id) => u64::try_from(*id).ok()?,
+        VertexPropertyValue::Float(QueryFloat(float))
+            if float.fract() == 0.0 && *float >= 0.0 && *float < 2f64.powi(62) =>
+        {
+            *float as u64
+        }
+        _ => return None,
+    };
+    id_property(id)
+}
+
+/// A node's `id` value: its identity when that is an integer id a client
+/// named, else the `id` it stores (a text id, or none).
+#[cfg(feature = "opencypher")]
+fn vertex_id_value(vertex_id: VertexId, metadata: &VertexMetadata) -> Option<VertexPropertyValue> {
+    match id_property(vertex_id) {
+        Some(id) => Some(VertexPropertyValue::Integer(id)),
+        None => metadata.properties.get("id").cloned(),
+    }
+}
+
+#[cfg(feature = "opencypher")]
+/// Whether everything `node` asks of a vertex `seed` asks too: the same
+/// binding, and no label, property, id or join of its own (a seek is an
+/// access hint, not a check: `row_matches_node` never reads it).
+/// A `PROFILE` step for the strategy that answered a query, or for its
+/// projection after the matcher: the rows it returned and its reads since
+/// `reads` (`None` outside `PROFILE`, when this records nothing).
+#[cfg(feature = "opencypher")]
+fn profiled_strategy(operator: &str, result: QueryResultSet, reads: Option<u64>) -> QueryResultSet {
+    if let Some(reads) = reads {
+        crate::core::state::record_profile_step(
+            operator,
+            result
+                .columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            result
+                .columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect(),
+            result.rows.len() as u64,
+            crate::core::state::profile_reads().unwrap_or(reads) - reads,
+        );
+    }
+    result
+}
+
+/// What the stages and `RETURN` after the matcher do, as Neo4j names it.
+#[cfg(feature = "opencypher")]
+fn profile_projection_name(query: &ParsedRowQuery) -> &'static str {
+    if row_projections_have_aggregates(&query.projections) {
+        "EagerAggregation"
+    } else if query.distinct {
+        "Distinct"
+    } else if !query.order_by.is_empty() && query.window.limit.is_some() {
+        "Top"
+    } else if !query.order_by.is_empty() {
+        "Sort"
+    } else {
+        "Projection"
+    }
+}
+
+/// A `PROFILE` step for a clause's `WHERE`: the rows it kept and its reads
+/// since `reads` (pattern predicates included).
+#[cfg(feature = "opencypher")]
+fn record_profile_filter(predicate: &RowPredicate, kept: u64, reads: u64) {
+    let mut read = BTreeSet::new();
+    crate::query::opencypher::predicate_metadata_reads(predicate, &mut read);
+    // Entries are `binding` or `binding\0id`.
+    let identifiers = read
+        .into_iter()
+        .filter_map(|entry| entry.split('\0').next().map(str::to_string))
+        .filter(|binding| !binding.starts_with("__hydradb"))
+        .collect::<BTreeSet<_>>();
+    crate::core::state::record_profile_step(
+        "Filter",
+        String::new(),
+        identifiers.into_iter().collect(),
+        kept,
+        crate::core::state::profile_reads().unwrap_or(reads) - reads,
+    );
+}
+
+/// How a pattern step ran, as a Neo4j-style operator: whether its ends were
+/// already bound decides a scan, a seek, an expand or a check.
+#[cfg(feature = "opencypher")]
+fn profile_operator(
+    pattern: &RowPattern,
+    bound: &BTreeSet<String>,
+) -> (&'static str, String, Vec<String>) {
+    let is_bound = |binding: &Option<String>| binding.as_ref().is_some_and(|b| bound.contains(b));
+    let name = |binding: &Option<String>| binding.clone().unwrap_or_default();
+    // `(u:U {g})`: the labels and the properties it seeks by.
+    let node_text = |node: &RowNodePattern| {
+        let labels = node
+            .labels
+            .iter()
+            .map(|l| format!(":{l}"))
+            .collect::<String>();
+        let mut keys = node
+            .properties
+            .keys()
+            .map(String::as_str)
+            .chain(node.seeks.iter().map(RowPropertySeek::property))
+            .collect::<Vec<_>>();
+        if node.id.is_some() {
+            keys.insert(0, "id");
+        }
+        keys.dedup();
+        if keys.is_empty() {
+            format!("({}{labels})", name(&node.binding))
+        } else {
+            format!("({}{labels} {{{}}})", name(&node.binding), keys.join(", "))
+        }
+    };
+    let anchored = |node: &RowNodePattern| {
+        node.id.is_some() || !node.properties.is_empty() || !node.seeks.is_empty()
+    };
+    let (edge, types) = match pattern {
+        RowPattern::Node(node) => {
+            let operator = if is_bound(&node.binding) {
+                "Filter"
+            } else if node.id.is_some() {
+                "NodeByIdSeek"
+            } else if !node.properties.is_empty() || !node.seeks.is_empty() {
+                "NodeIndexSeek"
+            } else if !node.labels.is_empty() {
+                "NodeByLabelScan"
+            } else {
+                "AllNodesScan"
+            };
+            return (
+                operator,
+                node_text(node),
+                node.binding.iter().cloned().collect(),
+            );
+        }
+        RowPattern::Edge(edge) => (edge, edge.edge_type.clone()),
+        RowPattern::EdgeAlternatives(RowEdgeAlternatives { edge, .. }) => {
+            (edge, format!("{}|…", edge.edge_type))
+        }
+    };
+    let (src, dst) = (is_bound(&edge.src.binding), is_bound(&edge.dst.binding));
+    let operator = match (edge.hop_range.is_some(), src, dst) {
+        (true, _, _) => "VarLengthExpand(All)",
+        (false, true, true) => "Expand(Into)",
+        (false, true, false) | (false, false, true) => "Expand(All)",
+        // From an end found by id or index, then its relationships.
+        (false, false, false) if anchored(&edge.src) || anchored(&edge.dst) => "Expand(All)",
+        (false, false, false) if !edge.properties.is_empty() => "DirectedRelationshipIndexSeek",
+        (false, false, false) => "DirectedRelationshipTypeScan",
+    };
+    let hops = edge
+        .hop_range
+        .map(|(min, max)| format!("*{min}..{max}"))
+        .unwrap_or_default();
+    (
+        operator,
+        format!(
+            "{}-[{}:{types}{hops}]->{}",
+            node_text(&edge.src),
+            name(&edge.binding),
+            node_text(&edge.dst)
+        ),
+        [&edge.src.binding, &edge.binding, &edge.dst.binding]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect(),
+    )
+}
+
+#[cfg(feature = "opencypher")]
+fn node_constraints_within(node: &RowNodePattern, seed: &RowNodePattern) -> bool {
+    node.binding.is_some()
+        && node.binding == seed.binding
+        && node.labels.is_subset(&seed.labels)
+        && node
+            .properties
+            .iter()
+            .all(|(key, value)| seed.properties.get(key) == Some(value))
+        && (node.id.is_none() || node.id == seed.id)
+        && node.join_on.is_empty()
 }
 
 #[cfg(feature = "opencypher")]
 fn node_has_metadata_constraints(node: &RowNodePattern) -> bool {
-    !node.labels.is_empty() || node.properties.keys().any(|property| property != "id")
+    !node.labels.is_empty()
+        || node
+            .properties
+            .keys()
+            .any(|property| constrains_property(node, property))
+}
+
+/// Whether `vertex_id`, matched by `node`, needs its metadata loaded: for the
+/// pattern's own labels and properties, or for what the query reads. A node
+/// read only for its id (`hydrate_ids_only`) needs none when the id is the
+/// integer a client named.
+#[cfg(feature = "opencypher")]
+fn vertex_needs_metadata(node: &RowNodePattern, vertex_id: VertexId) -> bool {
+    node_has_metadata_constraints(node)
+        || (node.hydrate && !(node.hydrate_ids_only && id_property(vertex_id).is_some()))
 }
 
 #[cfg(feature = "opencypher")]
-fn vertex_metadata_matches(metadata: &VertexMetadata, node: &RowNodePattern) -> bool {
+fn vertex_metadata_matches(
+    metadata: &VertexMetadata,
+    node: &RowNodePattern,
+    vertex_id: VertexId,
+) -> bool {
     node.labels
         .iter()
         .all(|label| metadata.labels.contains(label))
         && node
             .properties
             .iter()
-            .filter(|(property, _)| property.as_str() != "id")
+            .filter(|(property, _)| constrains_property(node, property))
             .all(|(property, value)| {
-                metadata
-                    .properties
-                    .get(property)
-                    .is_some_and(|existing| vertex_property_values_equal(existing, value))
+                let existing = if property == "id" {
+                    vertex_id_value(vertex_id, metadata)
+                } else {
+                    metadata.properties.get(property).cloned()
+                };
+                existing.is_some_and(|existing| vertex_property_values_equal(&existing, value))
             })
 }
 
 #[cfg(feature = "opencypher")]
-fn row_predicate_matches(row: &BindingRow, predicate: &RowPredicate) -> Result<bool> {
-    Ok(match predicate {
-        RowPredicate::Compare { left, op, right } => compare_row_values(
-            eval_row_expression(row, left)?,
-            *op,
-            eval_row_expression(row, right)?,
-        )?,
-        RowPredicate::StartsWith { expression, prefix } => {
-            match eval_row_expression(row, expression)? {
-                RowScalarValue::Value(VertexPropertyValue::String(value)) => {
-                    value.starts_with(prefix)
-                }
-                RowScalarValue::Value(_) | RowScalarValue::Missing => false,
+fn pattern_predicates<'a>(predicate: &'a RowPredicate, out: &mut Vec<&'a RowPredicate>) {
+    match predicate {
+        RowPredicate::Pattern { .. } => out.push(predicate),
+        RowPredicate::And(left, right) | RowPredicate::Or(left, right) => {
+            pattern_predicates(left, out);
+            pattern_predicates(right, out);
+        }
+        RowPredicate::Not(inner) => pattern_predicates(inner, out),
+        // Inside an operand: `COUNT { … } > 1`, `CASE WHEN (a)-->(b) …`.
+        RowPredicate::Compare { left, right, .. } => {
+            expression_pattern_predicates(left, out);
+            expression_pattern_predicates(right, out);
+        }
+        RowPredicate::StringMatch {
+            expression,
+            pattern: other,
+            ..
+        }
+        | RowPredicate::InList {
+            expression,
+            list: other,
+        } => {
+            expression_pattern_predicates(expression, out);
+            expression_pattern_predicates(other, out);
+        }
+        RowPredicate::StartsWith { expression, .. }
+        | RowPredicate::EndsWith { expression, .. }
+        | RowPredicate::Contains { expression, .. }
+        | RowPredicate::IsNull { expression, .. }
+        | RowPredicate::In { expression, .. } => expression_pattern_predicates(expression, out),
+    }
+}
+
+/// The pattern predicates inside an expression: a `CASE` condition (how a
+/// pattern or a subquery is a value), at any depth.
+#[cfg(feature = "opencypher")]
+fn expression_pattern_predicates<'a>(
+    expression: &'a RowExpression,
+    out: &mut Vec<&'a RowPredicate>,
+) {
+    match expression {
+        RowExpression::Case { branches, default } => {
+            for (condition, value) in branches {
+                pattern_predicates(condition, out);
+                expression_pattern_predicates(value, out);
+            }
+            if let Some(default) = default {
+                expression_pattern_predicates(default, out);
             }
         }
+        RowExpression::Function { arguments, .. } | RowExpression::List(arguments) => {
+            for argument in arguments {
+                expression_pattern_predicates(argument, out);
+            }
+        }
+        RowExpression::Map(entries) => {
+            for (_, value) in entries {
+                expression_pattern_predicates(value, out);
+            }
+        }
+        // Patterns over the element are resolved per element instead
+        // (`resolve_comprehensions`).
+        RowExpression::ListComprehension { list, .. } => expression_pattern_predicates(list, out),
+        RowExpression::Reduce { init, list, .. } => {
+            expression_pattern_predicates(init, out);
+            expression_pattern_predicates(list, out);
+        }
+        RowExpression::Arithmetic { left, right, .. } => {
+            expression_pattern_predicates(left, out);
+            expression_pattern_predicates(right, out);
+        }
+        RowExpression::NodeId { .. }
+        | RowExpression::Property { .. }
+        | RowExpression::Literal(_)
+        | RowExpression::Variable { .. } => {}
+    }
+}
+
+/// The path through `meeting`: back along `forward` to the source, then on
+/// along `backward` to the target.
+#[cfg(feature = "opencypher")]
+fn join_shortest_path(
+    forward: &std::collections::HashMap<VertexId, Option<(VertexId, BoundRelationship)>>,
+    backward: &std::collections::HashMap<VertexId, Option<(VertexId, BoundRelationship)>>,
+    meeting: VertexId,
+) -> (Vec<VertexId>, Vec<BoundRelationship>) {
+    let mut nodes = vec![meeting];
+    let mut steps = Vec::new();
+    let mut vertex = meeting;
+    while let Some(Some((previous, step))) = forward.get(&vertex) {
+        nodes.push(*previous);
+        steps.push(step.clone());
+        vertex = *previous;
+    }
+    nodes.reverse();
+    steps.reverse();
+    let mut vertex = meeting;
+    while let Some(Some((next, step))) = backward.get(&vertex) {
+        nodes.push(*next);
+        steps.push(step.clone());
+        vertex = *next;
+    }
+    (nodes, steps)
+}
+
+/// Whether a relationship pattern's name can be read, so its properties are
+/// needed: any name but the hidden ones a counted query gives, which only its
+/// uniqueness check uses, and that needs the identity alone.
+#[cfg(feature = "opencypher")]
+fn relationship_name_is_read(edge: &RowEdgePattern) -> bool {
+    edge.binding
+        .as_deref()
+        .is_some_and(|binding| !binding.starts_with(COUNTED_RELATIONSHIP_PREFIX))
+}
+
+/// A counted row's identity once compacted: its live vertex and relationship
+/// bindings.
+#[cfg(feature = "opencypher")]
+type FactorizedRowKey = (Vec<(String, VertexId)>, Vec<(String, BoundRelationship)>);
+
+/// Drops every binding of `row` not in `live`, with its metadata and
+/// per-clause relationship set, and returns what is left as the row's key.
+#[cfg(feature = "opencypher")]
+fn compact_binding_row(row: &mut BindingRow, live: &BTreeSet<String>) -> FactorizedRowKey {
+    row.values.retain(|name, _| live.contains(name));
+    row.null_values.retain(|name| live.contains(name));
+    row.relationships.retain(|name, _| live.contains(name));
+    row.null_relationships.retain(|name| live.contains(name));
+    row.metadata.retain(|name, _| live.contains(name));
+    let kept: BTreeSet<BoundRelationship> = (&row.relationships)
+        .into_iter()
+        .map(|(_, relationship)| relationship.clone())
+        .collect();
+    row.relationship_metadata
+        .retain(|relationship, _| kept.contains(relationship));
+    row.match_relationships = VecSet::default();
+    row.scalars = VecMap::default();
+    (
+        (&row.values)
+            .into_iter()
+            .map(|(name, id)| (name.clone(), *id))
+            .collect(),
+        (&row.relationships)
+            .into_iter()
+            .map(|(name, relationship)| (name.clone(), relationship.clone()))
+            .collect(),
+    )
+}
+
+/// The top-level AND conjuncts of `predicate`.
+#[cfg(feature = "opencypher")]
+fn predicate_conjuncts<'a>(predicate: &'a RowPredicate, out: &mut Vec<&'a RowPredicate>) {
+    match predicate {
         RowPredicate::And(left, right) => {
-            row_predicate_matches(row, left)? && row_predicate_matches(row, right)?
+            predicate_conjuncts(left, out);
+            predicate_conjuncts(right, out);
         }
-        RowPredicate::Or(left, right) => {
-            row_predicate_matches(row, left)? || row_predicate_matches(row, right)?
+        other => out.push(other),
+    }
+}
+
+/// Every variable `predicate` reads, a pattern predicate's included.
+#[cfg(feature = "opencypher")]
+fn predicate_references(predicate: &RowPredicate, out: &mut BTreeSet<String>) {
+    match predicate {
+        RowPredicate::Compare { left, right, .. } => {
+            expression_references(left, out);
+            expression_references(right, out);
         }
-        RowPredicate::Not(inner) => !row_predicate_matches(row, inner)?,
+        RowPredicate::StartsWith { expression, .. }
+        | RowPredicate::EndsWith { expression, .. }
+        | RowPredicate::Contains { expression, .. }
+        | RowPredicate::IsNull { expression, .. }
+        | RowPredicate::In { expression, .. } => expression_references(expression, out),
+        RowPredicate::InList { expression, list }
+        | RowPredicate::StringMatch {
+            expression,
+            pattern: list,
+            ..
+        } => {
+            expression_references(expression, out);
+            expression_references(list, out);
+        }
+        RowPredicate::And(left, right) | RowPredicate::Or(left, right) => {
+            predicate_references(left, out);
+            predicate_references(right, out);
+        }
+        RowPredicate::Not(inner) => predicate_references(inner, out),
+        RowPredicate::Pattern {
+            patterns,
+            predicate,
+            subquery,
+            ..
+        } => {
+            if let Some(subquery) = subquery {
+                out.extend(subquery.imports.iter().cloned());
+            }
+            out.extend(patterns.iter().flat_map(row_pattern_bindings));
+            if let Some(predicate) = predicate {
+                predicate_references(predicate, out);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "opencypher")]
+fn expression_references(expression: &RowExpression, out: &mut BTreeSet<String>) {
+    match expression {
+        RowExpression::NodeId { binding }
+        | RowExpression::Property { binding, .. }
+        | RowExpression::Variable { binding } => {
+            out.insert(binding.clone());
+        }
+        RowExpression::Literal(_) => {}
+        RowExpression::Function { arguments, .. } | RowExpression::List(arguments) => {
+            for argument in arguments {
+                expression_references(argument, out);
+            }
+        }
+        RowExpression::Map(entries) => {
+            for (_, value) in entries {
+                expression_references(value, out);
+            }
+        }
+        RowExpression::ListComprehension {
+            variable,
+            list,
+            predicate,
+            map,
+            ..
+        } => {
+            expression_references(list, out);
+            let mut inner = BTreeSet::new();
+            if let Some(predicate) = predicate {
+                predicate_references(predicate, &mut inner);
+            }
+            if let Some(map) = map {
+                expression_references(map, &mut inner);
+            }
+            inner.remove(variable);
+            out.extend(inner);
+        }
+        RowExpression::Reduce {
+            accumulator,
+            init,
+            variable,
+            list,
+            step,
+        } => {
+            expression_references(init, out);
+            expression_references(list, out);
+            let mut inner = BTreeSet::new();
+            expression_references(step, &mut inner);
+            inner.remove(accumulator);
+            inner.remove(variable);
+            out.extend(inner);
+        }
+        RowExpression::Arithmetic { left, right, .. } => {
+            expression_references(left, out);
+            expression_references(right, out);
+        }
+        RowExpression::Case { branches, default } => {
+            for (condition, value) in branches {
+                predicate_references(condition, out);
+                expression_references(value, out);
+            }
+            if let Some(default) = default {
+                expression_references(default, out);
+            }
+        }
+    }
+}
+
+/// Whether `pattern` binds `binding` as a node.
+#[cfg(feature = "opencypher")]
+fn binds_node(pattern: &RowPattern, binding: &str) -> bool {
+    let is = |node: &RowNodePattern| node.binding.as_deref() == Some(binding);
+    match pattern {
+        RowPattern::Node(node) => is(node),
+        RowPattern::Edge(edge) | RowPattern::EdgeAlternatives(RowEdgeAlternatives { edge, .. }) => {
+            is(&edge.src) || is(&edge.dst)
+        }
+    }
+}
+
+/// The pairs of one MATCH's relationship patterns (by index) that nothing
+/// proves bind different relationships, or `None` for a pattern counting does
+/// not take (variable-length, untyped and unresolved). Two patterns cannot
+/// when their types differ; when both are directed and a conjunct `u <> v`
+/// separates their sources or their destinations; or when they share a node
+/// and a conjunct `u <> v` separates their other ends (`(a)-[:K]-(b)-[:K]-(c)
+/// WHERE a <> c`: one relationship for both would make `a` and `c` the same
+/// vertex). Strict orders on ids separate too, transitively — GAP's triangle
+/// `WHERE a.id < b.id AND b.id < c.id`. Variable-length and untyped-unresolved patterns are not proved.
+#[cfg(feature = "opencypher")]
+fn unproven_relationship_pairs<'a>(
+    patterns: &'a [RowPattern],
+    conjuncts: &[&'a RowPredicate],
+) -> Option<Vec<(usize, usize)>> {
+    struct Shape<'a> {
+        index: usize,
+        types: BTreeSet<&'a str>,
+        directed: bool,
+        src: Option<&'a str>,
+        dst: Option<&'a str>,
+    }
+    let mut shapes = Vec::new();
+    for (index, pattern) in patterns.iter().enumerate() {
+        match pattern {
+            RowPattern::Node(_) => {}
+            RowPattern::Edge(edge) => {
+                if edge.hop_range.is_some() {
+                    return None;
+                }
+                shapes.push(Shape {
+                    index,
+                    types: BTreeSet::from([edge.edge_type.as_str()]),
+                    directed: true,
+                    src: edge.src.binding.as_deref(),
+                    dst: edge.dst.binding.as_deref(),
+                });
+            }
+            RowPattern::EdgeAlternatives(alternatives) => {
+                let Some(types) = &alternatives.edge_types else {
+                    return None;
+                };
+                if alternatives.edge.hop_range.is_some() {
+                    return None;
+                }
+                shapes.push(Shape {
+                    index,
+                    types: types.iter().map(String::as_str).collect(),
+                    directed: !alternatives.undirected,
+                    src: alternatives.edge.src.binding.as_deref(),
+                    dst: alternatives.edge.dst.binding.as_deref(),
+                });
+            }
+        }
+    }
+    // Vertices a conjunct keeps apart: `u <> v` on the variables or their ids,
+    // or a chain of strict orders on ids (`a.id < b.id AND b.id < c.id` keeps
+    // `a` and `c` apart too).
+    let identity = |expression: &'a RowExpression, ordered: bool| match expression {
+        RowExpression::NodeId { binding } => Some(binding.as_str()),
+        RowExpression::Variable { binding } if !ordered => Some(binding.as_str()),
+        _ => None,
+    };
+    let mut unequal = Vec::new();
+    let mut less = Vec::new();
+    for conjunct in conjuncts {
+        if let RowPredicate::Compare { left, op, right } = conjunct {
+            let ordered = !matches!(op, RowComparisonOp::Ne);
+            let (Some(left), Some(right)) = (identity(left, ordered), identity(right, ordered))
+            else {
+                continue;
+            };
+            match op {
+                RowComparisonOp::Ne => unequal.push((left, right)),
+                RowComparisonOp::Lt => less.push((left, right)),
+                RowComparisonOp::Gt => less.push((right, left)),
+                RowComparisonOp::Eq | RowComparisonOp::Lte | RowComparisonOp::Gte => {}
+            }
+        }
+    }
+    let precedes = |from: &str, to: &str| {
+        let mut frontier = vec![from];
+        let mut seen = BTreeSet::new();
+        while let Some(node) = frontier.pop() {
+            for &(smaller, larger) in &less {
+                if smaller == node && seen.insert(larger) {
+                    if larger == to {
+                        return true;
+                    }
+                    frontier.push(larger);
+                }
+            }
+        }
+        false
+    };
+    let differ = |u: Option<&str>, v: Option<&str>| {
+        let (Some(u), Some(v)) = (u, v) else {
+            return false;
+        };
+        unequal
+            .iter()
+            .any(|&(left, right)| (left == u && right == v) || (left == v && right == u))
+            || precedes(u, v)
+            || precedes(v, u)
+    };
+    let mut pairs = Vec::new();
+    for (position, first) in shapes.iter().enumerate() {
+        for second in &shapes[position + 1..] {
+            if first.types.is_disjoint(&second.types) {
+                continue;
+            }
+            if first.directed
+                && second.directed
+                && (differ(first.src, second.src) || differ(first.dst, second.dst))
+            {
+                continue;
+            }
+            let shared = [first.src, first.dst]
+                .into_iter()
+                .flatten()
+                .find(|node| [second.src, second.dst].contains(&Some(*node)));
+            if let Some(shared) = shared {
+                let first_other = if first.src == Some(shared) {
+                    first.dst
+                } else {
+                    first.src
+                };
+                let second_other = if second.src == Some(shared) {
+                    second.dst
+                } else {
+                    second.src
+                };
+                if differ(first_other, second_other) {
+                    continue;
+                }
+            }
+            pairs.push((first.index, second.index));
+        }
+    }
+    Some(pairs)
+}
+
+/// A counted query's step: the patterns it matches (one, or an extension
+/// and the patterns closing back to bound vertices), its intersection, the
+/// conjuncts it decides, the variables read after it, and the relationship
+/// names its clause must not bind again.
+#[cfg(feature = "opencypher")]
+struct FactorizedStep {
+    patterns: Vec<RowPattern>,
+    intersect: Option<IntersectStep>,
+    ready: Option<RowPredicate>,
+    live: BTreeSet<String>,
+    unique: BTreeSet<String>,
+    /// An OPTIONAL clause, matched by the row path's OPTIONAL handling.
+    optional: Option<RowMatchGroup>,
+    /// Set when the intersection itself is the match: each candidate's weight
+    /// is the product of its multiplicities in the lists, no matcher runs.
+    counted: Option<CountedIntersection>,
+}
+
+/// What an intersection step that counts without matching still checks: the
+/// labels its patterns put on each vertex, as ascending members of them.
+#[cfg(feature = "opencypher")]
+struct CountedIntersection {
+    labels: Vec<(String, Vec<VertexId>)>,
+    /// Set when the extension variable is read by nothing after the step and
+    /// by no conjunct but id comparisons: candidates are then summed into
+    /// their row's weight instead of becoming rows (FAQ-style elimination of
+    /// the variable — Abo Khamis et al., PODS 2016; Kùzu's unflat vectors).
+    eliminate: Option<EliminatedExtension>,
+}
+
+/// The step's conjuncts, split for an eliminated extension: comparisons of
+/// the candidate's id, and whatever is left for the row.
+#[cfg(feature = "opencypher")]
+struct EliminatedExtension {
+    candidate: Vec<(RowComparisonOp, IdOperand)>,
+    row: Option<RowPredicate>,
+}
+
+#[cfg(feature = "opencypher")]
+enum IdOperand {
+    Bound(String),
+    Literal(i128),
+}
+
+/// The vertex an EXTEND/INTERSECT step binds and the adjacency lists, one per
+/// pattern tying it to a bound vertex, its candidates lie in.
+#[cfg(feature = "opencypher")]
+struct IntersectStep {
+    binding: String,
+    lists: Vec<AdjacencyListRef>,
+}
+
+/// The neighbours of the vertex bound to `from` over `edge_types`, out and/or
+/// in. `closer` is the remaining pattern it stands for (`None`: the step's own).
+#[cfg(feature = "opencypher")]
+struct AdjacencyListRef {
+    from: String,
+    edge_types: Vec<String>,
+    outgoing: bool,
+    incoming: bool,
+    closer: Option<usize>,
+}
+
+/// The next pattern a counted query matches, among those connected to what
+/// is bound. First a filter (every end bound), then an extension other
+/// patterns close back to bound vertices (an intersection, as in Graphflow's
+/// query vertex ordering — Mhedhbi and Salihoglu, VLDB 2019), then the one
+/// leaving the fewest bound vertices still needed — variables die and rows
+/// merge as early as possible — then the one whose new vertex the most
+/// remaining patterns touch; ties keep the planner's order. LSQB q3 otherwise
+/// bound three people per country through their cities before the KNOWS
+/// triangle pruned them (259³ rows for the largest country), and q1, seeded
+/// mid-chain, carried its seed through the whole chain before closing the
+/// chain's short end.
+#[cfg(feature = "opencypher")]
+fn next_counted_pattern(
+    remaining: &std::collections::VecDeque<(RowPattern, usize)>,
+    bound: &BTreeSet<String>,
+    reverse_index: bool,
+) -> Option<usize> {
+    if remaining.is_empty() {
+        return None;
+    }
+    type Key = (
+        u8,
+        std::cmp::Reverse<usize>,
+        usize,
+        std::cmp::Reverse<usize>,
+    );
+    let mut best = None::<(Key, usize)>;
+    for (index, (pattern, group)) in remaining.iter().enumerate() {
+        let names = row_pattern_node_bindings(pattern);
+        let unbound: Vec<&String> = names.iter().filter(|name| !bound.contains(*name)).collect();
+        let connected = bound.is_empty() || unbound.len() < names.len();
+        if !connected {
+            continue;
+        }
+        // Bound vertices, this pattern's included, a later pattern still needs.
+        let still_needed = bound
+            .iter()
+            .chain(names.iter())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|name| {
+                remaining.iter().enumerate().any(|(other, (later, _))| {
+                    other != index && row_pattern_node_bindings(later).contains(*name)
+                })
+            })
+            .count();
+        let (class, touching) = match unbound.as_slice() {
+            [] => (3, 0),
+            [new] => {
+                let closes = intersection_closers(
+                    pattern,
+                    bound,
+                    *group,
+                    remaining,
+                    reverse_index,
+                    Some(index),
+                )
+                .is_some();
+                let touching = remaining
+                    .iter()
+                    .filter(|(other, _)| row_pattern_node_bindings(other).contains(*new))
+                    .count();
+                (if closes { 2 } else { 1 }, touching)
+            }
+            _ => (0, 0),
+        };
+        let key: Key = (
+            class,
+            std::cmp::Reverse(still_needed),
+            touching,
+            std::cmp::Reverse(index),
+        );
+        if best.as_ref().is_none_or(|(best_key, _)| key > *best_key) {
+            best = Some((key, index));
+        }
+    }
+    // Nothing connects: the planner's next pattern starts a cross product.
+    Some(best.map_or(0, |(_, index)| index))
+}
+
+/// The node variables a pattern binds (its relationship's name aside).
+#[cfg(feature = "opencypher")]
+fn row_pattern_node_bindings(pattern: &RowPattern) -> BTreeSet<String> {
+    match pattern {
+        RowPattern::Node(node) => node.binding.iter().cloned().collect(),
+        RowPattern::Edge(edge) | RowPattern::EdgeAlternatives(RowEdgeAlternatives { edge, .. }) => {
+            edge.src
+                .binding
+                .iter()
+                .chain(edge.dst.binding.iter())
+                .cloned()
+                .collect()
+        }
+    }
+}
+
+/// When `pattern` binds one new vertex from a bound one and remaining
+/// patterns of its clause tie that vertex to other bound vertices, the
+/// vertex and the lists to intersect (the pattern's own first).
+#[cfg(feature = "opencypher")]
+fn intersection_closers(
+    pattern: &RowPattern,
+    bound: &BTreeSet<String>,
+    group: usize,
+    remaining: &std::collections::VecDeque<(RowPattern, usize)>,
+    reverse_index: bool,
+    itself: Option<usize>,
+) -> Option<(String, Vec<AdjacencyListRef>)> {
+    let (extension, own) = adjacency_list(pattern, bound, None, reverse_index)?;
+    let mut lists = vec![own];
+    for (index, (candidate, candidate_group)) in remaining.iter().enumerate() {
+        if *candidate_group != group || Some(index) == itself {
+            continue;
+        }
+        let mut with_extension = bound.clone();
+        with_extension.remove(&extension);
+        if let Some((vertex, list)) =
+            adjacency_list(candidate, &with_extension, Some(index), reverse_index)
+        {
+            if vertex == extension {
+                lists.push(list);
+            }
+        }
+    }
+    (lists.len() > 1).then_some((extension, lists))
+}
+
+/// For a one-hop, single-relationship pattern with exactly one end in
+/// `bound`: the other end and the list that reaches it from the bound one.
+#[cfg(feature = "opencypher")]
+fn adjacency_list(
+    pattern: &RowPattern,
+    bound: &BTreeSet<String>,
+    closer: Option<usize>,
+    reverse_index: bool,
+) -> Option<(String, AdjacencyListRef)> {
+    let (edge, edge_types, undirected) = match pattern {
+        RowPattern::Edge(edge) => (edge, vec![edge.edge_type.clone()], false),
+        RowPattern::EdgeAlternatives(alternatives) => (
+            &alternatives.edge,
+            alternatives.edge_types.clone()?,
+            alternatives.undirected,
+        ),
+        RowPattern::Node(_) => return None,
+    };
+    if edge.hop_range.is_some() {
+        return None;
+    }
+    let src = edge.src.binding.as_ref()?;
+    let dst = edge.dst.binding.as_ref()?;
+    if src == dst {
+        return None;
+    }
+    let (from, to, outgoing) = match (bound.contains(src), bound.contains(dst)) {
+        (true, false) => (src, dst, true),
+        (false, true) => (dst, src, false),
+        _ => return None,
+    };
+    let (outgoing, incoming) = if undirected {
+        (true, true)
+    } else {
+        (outgoing, !outgoing)
+    };
+    if incoming && !reverse_index {
+        return None;
+    }
+    Some((
+        to.clone(),
+        AdjacencyListRef {
+            from: from.clone(),
+            edge_types,
+            outgoing,
+            incoming,
+            closer,
+        },
+    ))
+}
+
+/// The values in every one of `lists` (each sorted, without repeats): the
+/// shortest walked, each value looked up in the others by binary search.
+#[cfg(feature = "opencypher")]
+fn intersect_sorted_lists(mut lists: Vec<&[VertexId]>) -> Vec<VertexId> {
+    lists.sort_by_key(|list| list.len());
+    let Some((shortest, others)) = lists.split_first() else {
+        return Vec::new();
+    };
+    shortest
+        .iter()
+        .copied()
+        .filter(|value| others.iter().all(|list| list.binary_search(value).is_ok()))
+        .collect()
+}
+
+/// The name a relationship pattern binds, giving it a hidden one if it has
+/// none, so a counted row can keep the relationship until its partners match.
+#[cfg(feature = "opencypher")]
+fn name_relationship_pattern(pattern: &mut RowPattern, group: usize, index: usize) -> String {
+    let edge = match pattern {
+        RowPattern::Edge(edge) | RowPattern::EdgeAlternatives(RowEdgeAlternatives { edge, .. }) => {
+            edge
+        }
+        RowPattern::Node(_) => unreachable!("only relationship patterns pair up"),
+    };
+    edge.binding
+        .get_or_insert_with(|| format!("{COUNTED_RELATIONSHIP_PREFIX}{group}:{index}"))
+        .clone()
+}
+
+#[cfg(feature = "opencypher")]
+fn relationship_pattern_name(pattern: &RowPattern) -> Option<String> {
+    match pattern {
+        RowPattern::Edge(edge) | RowPattern::EdgeAlternatives(RowEdgeAlternatives { edge, .. }) => {
+            edge.binding.clone()
+        }
+        RowPattern::Node(_) => None,
+    }
+}
+
+/// The relationship names matched whose partners are not all matched yet.
+#[cfg(feature = "opencypher")]
+fn open_conflicts(
+    partners: &BTreeMap<String, BTreeSet<String>>,
+    matched: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    partners
+        .iter()
+        .filter(|(name, others)| matched.contains(*name) && !others.is_subset(matched))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// The elimination of an intersection step's extension variable, when
+/// nothing after the step reads it and the step's conjuncts read it only in
+/// id comparisons with bound variables or integer literals.
+#[cfg(feature = "opencypher")]
+fn eliminated_extension(extension: &str, step: &FactorizedStep) -> Option<EliminatedExtension> {
+    if step.live.contains(extension) {
+        return None;
+    }
+    let mut conjuncts = Vec::new();
+    if let Some(predicate) = &step.ready {
+        predicate_conjuncts(predicate, &mut conjuncts);
+    }
+    let mut candidate = Vec::new();
+    let mut row: Option<RowPredicate> = None;
+    for conjunct in conjuncts {
+        let mut names = BTreeSet::new();
+        predicate_references(conjunct, &mut names);
+        if !names.contains(extension) {
+            if has_pattern_predicate(conjunct) {
+                return None;
+            }
+            row = Some(match row {
+                Some(left) => RowPredicate::And(Box::new(left), Box::new(conjunct.clone())),
+                None => conjunct.clone(),
+            });
+            continue;
+        }
+        let RowPredicate::Compare { left, op, right } = conjunct else {
+            return None;
+        };
+        // A variable stands for its id only under equality: nodes have no order.
+        fn identity(expression: &RowExpression, op: RowComparisonOp) -> Option<&str> {
+            match expression {
+                RowExpression::NodeId { binding } => Some(binding.as_str()),
+                RowExpression::Variable { binding }
+                    if matches!(op, RowComparisonOp::Eq | RowComparisonOp::Ne) =>
+                {
+                    Some(binding.as_str())
+                }
+                _ => None,
+            }
+        }
+        let operand = |expression: &RowExpression| match expression {
+            RowExpression::Literal(VertexPropertyValue::Integer(value)) => {
+                Some(IdOperand::Literal(i128::from(*value)))
+            }
+            RowExpression::Literal(VertexPropertyValue::SignedInteger(value)) => {
+                Some(IdOperand::Literal(i128::from(*value)))
+            }
+            other => identity(other, *op)
+                .filter(|name| *name != extension)
+                .map(|name| IdOperand::Bound(name.to_string())),
+        };
+        // Written either way round; flipped to `candidate op operand`.
+        let flipped = match op {
+            RowComparisonOp::Lt => RowComparisonOp::Gt,
+            RowComparisonOp::Gt => RowComparisonOp::Lt,
+            RowComparisonOp::Lte => RowComparisonOp::Gte,
+            RowComparisonOp::Gte => RowComparisonOp::Lte,
+            other => *other,
+        };
+        if identity(left, *op) == Some(extension) {
+            candidate.push((*op, operand(right)?));
+        } else if identity(right, *op) == Some(extension) {
+            candidate.push((flipped, operand(left)?));
+        } else {
+            return None;
+        }
+    }
+    Some(EliminatedExtension { candidate, row })
+}
+
+/// Whether a candidate id satisfies `candidate op operand` for each filter.
+#[cfg(feature = "opencypher")]
+fn candidate_passes(
+    row: &BindingRow,
+    candidate: VertexId,
+    filters: &[(RowComparisonOp, IdOperand)],
+) -> Result<bool> {
+    let candidate = i128::from(candidate);
+    for (op, operand) in filters {
+        let other = match operand {
+            IdOperand::Literal(value) => *value,
+            IdOperand::Bound(name) => i128::from(row.get(name)?),
+        };
+        let holds = match op {
+            RowComparisonOp::Eq => candidate == other,
+            RowComparisonOp::Ne => candidate != other,
+            RowComparisonOp::Lt => candidate < other,
+            RowComparisonOp::Gt => candidate > other,
+            RowComparisonOp::Lte => candidate <= other,
+            RowComparisonOp::Gte => candidate >= other,
+        };
+        if !holds {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `predicate` holds a pattern, which only the general path resolves.
+/// Input rows per chunk when a stage's MATCH is streamed.
+#[cfg(feature = "opencypher")]
+const MATCH_CHUNK_ROWS: usize = 1_024;
+
+/// Whether a stage's MATCH can stream into the aggregate of the clause that
+/// consumes its rows: that clause aggregates, and has no pattern to answer
+/// for a batch of rows first.
+#[cfg(feature = "opencypher")]
+fn streams_into_aggregate(projections: &[RowProjection], order_by: &[RowSort]) -> bool {
+    row_projections_have_aggregates(projections)
+        && projection_pattern_predicates(projections, order_by).is_none()
+        && pattern_comprehensions(projections, order_by).is_empty()
+}
+
+/// `SKIP + LIMIT` when the rows after the last WITH stage only feed a plain
+/// `RETURN … ORDER BY … LIMIT`: no aggregate, DISTINCT, or pattern to answer
+/// per batch, so the best rows can be kept as matches arrive.
+/// Every property of `binding` the query reads, or `None` when something may
+/// need the whole record (a bare variable, a pattern predicate, a WITH stage,
+/// an aggregate). `id` is the identity and needs no property.
+#[cfg(feature = "opencypher")]
+fn properties_read_by(query: &ParsedRowQuery, binding: &str) -> Option<BTreeSet<String>> {
+    fn expression(e: &RowExpression, binding: &str, out: &mut BTreeSet<String>) -> Option<()> {
+        match e {
+            RowExpression::Property {
+                binding: b,
+                property,
+            } => {
+                if b == binding && property != "id" {
+                    out.insert(property.clone());
+                }
+            }
+            RowExpression::Variable { binding: b } if b == binding => return None,
+            RowExpression::Variable { .. }
+            | RowExpression::NodeId { .. }
+            | RowExpression::Literal(_) => {}
+            RowExpression::Function { arguments, .. } | RowExpression::List(arguments) => {
+                for argument in arguments {
+                    expression(argument, binding, out)?;
+                }
+            }
+            RowExpression::Map(entries) => {
+                for (_, value) in entries {
+                    expression(value, binding, out)?;
+                }
+            }
+            RowExpression::Arithmetic { left, right, .. } => {
+                expression(left, binding, out)?;
+                expression(right, binding, out)?;
+            }
+            RowExpression::Case { branches, default } => {
+                for (condition, value) in branches {
+                    predicate(condition, binding, out)?;
+                    expression(value, binding, out)?;
+                }
+                if let Some(default) = default {
+                    expression(default, binding, out)?;
+                }
+            }
+            // Its element variable may shadow names; not worth the risk.
+            RowExpression::ListComprehension { .. } | RowExpression::Reduce { .. } => return None,
+        }
+        Some(())
+    }
+    fn predicate(p: &RowPredicate, binding: &str, out: &mut BTreeSet<String>) -> Option<()> {
+        match p {
+            RowPredicate::Compare { left, right, .. } => {
+                expression(left, binding, out)?;
+                expression(right, binding, out)
+            }
+            RowPredicate::StartsWith { expression: e, .. }
+            | RowPredicate::EndsWith { expression: e, .. }
+            | RowPredicate::Contains { expression: e, .. }
+            | RowPredicate::IsNull { expression: e, .. }
+            | RowPredicate::In { expression: e, .. } => expression(e, binding, out),
+            RowPredicate::InList {
+                expression: e,
+                list,
+            }
+            | RowPredicate::StringMatch {
+                expression: e,
+                pattern: list,
+                ..
+            } => {
+                expression(e, binding, out)?;
+                expression(list, binding, out)
+            }
+            RowPredicate::And(l, r) | RowPredicate::Or(l, r) => {
+                predicate(l, binding, out)?;
+                predicate(r, binding, out)
+            }
+            RowPredicate::Not(inner) => predicate(inner, binding, out),
+            RowPredicate::Pattern { .. } => None,
+        }
+    }
+    if !query.with_stages.is_empty() {
+        return None;
+    }
+    let mut out = BTreeSet::new();
+    for projection in &query.projections {
+        match projection {
+            RowProjection::Property {
+                binding: b,
+                property,
+            } => {
+                if b == binding && property != "id" {
+                    out.insert(property.clone());
+                }
+            }
+            RowProjection::Variable { binding: b } if b == binding => return None,
+            RowProjection::Variable { .. }
+            | RowProjection::NodeId { .. }
+            | RowProjection::CountAll => {}
+            RowProjection::Expression { expression: e } => expression(e, binding, &mut out)?,
+            // An aggregate's argument reads what any expression does
+            // (`count(DISTINCT u.g)`: `g`); `count(u)` names the node and
+            // refuses, as a bare variable does.
+            // `count(u)` / `count(DISTINCT u)` of the node itself counts its
+            // identity, which no property is needed for.
+            RowProjection::Aggregate {
+                function: RowAggregateFunction::Count | RowAggregateFunction::CountDistinct,
+                expression: RowExpression::Variable { binding: b },
+            } if b == binding => {}
+            RowProjection::Aggregate { expression: e, .. } => expression(e, binding, &mut out)?,
+        }
+    }
+    for sort in &query.order_by {
+        match &sort.expression {
+            RowSortExpression::Property {
+                binding: b,
+                property,
+            } => {
+                if b == binding && property != "id" {
+                    out.insert(property.clone());
+                }
+            }
+            RowSortExpression::Expression { expression: e } => expression(e, binding, &mut out)?,
+            RowSortExpression::NodeId { .. }
+            | RowSortExpression::Column { .. }
+            | RowSortExpression::CountAll => {}
+        }
+    }
+    for p in query.predicate.iter().chain(
+        query
+            .pattern_groups
+            .iter()
+            .filter_map(|group| group.predicate.as_ref()),
+    ) {
+        predicate(p, binding, &mut out)?;
+    }
+    for pattern in &query.patterns {
+        if let RowPattern::Node(node) = pattern {
+            if node.binding.as_deref() == Some(binding) {
+                out.extend(node.properties.keys().cloned());
+            }
+        }
+    }
+    Some(out)
+}
+
+#[cfg(feature = "opencypher")]
+fn top_k_after_last_stage(query: &ParsedRowQuery, window: QueryWindow) -> Option<usize> {
+    let limit = window.limit?;
+    let stage = query.with_stages.last()?;
+    (!stage.then_match.is_empty()
+        && !query.order_by.is_empty()
+        && !query.distinct
+        && !row_projections_have_aggregates(&query.projections)
+        && projection_pattern_predicates(&query.projections, &query.order_by).is_none()
+        && pattern_comprehensions(&query.projections, &query.order_by).is_empty())
+    .then(|| {
+        usize::try_from(window.skip)
+            .unwrap_or(usize::MAX)
+            .saturating_add(limit)
+    })
+}
+
+/// `top_k_after_last_stage` for a last WITH that no MATCH follows: the
+/// RETURN orders and limits that stage's rows directly.
+#[cfg(feature = "opencypher")]
+fn top_k_after_final_with(query: &ParsedRowQuery, window: QueryWindow) -> Option<usize> {
+    let limit = window.limit?;
+    let stage = query.with_stages.last()?;
+    (stage.then_match.is_empty()
+        && stage.call.is_none()
+        && !query.order_by.is_empty()
+        && !query.distinct
+        && !row_projections_have_aggregates(&query.projections)
+        && projection_pattern_predicates(&query.projections, &query.order_by).is_none()
+        && pattern_comprehensions(&query.projections, &query.order_by).is_empty())
+    .then(|| {
+        usize::try_from(window.skip)
+            .unwrap_or(usize::MAX)
+            .saturating_add(limit)
+    })
+}
+
+/// The first `keep` of `rows` by RETURN's ORDER BY, input order breaking ties.
+#[cfg(feature = "opencypher")]
+fn top_binding_rows(
+    rows: Vec<BindingRow>,
+    query: &ParsedRowQuery,
+    keep: usize,
+    budget: &QueryBudget,
+) -> Result<Vec<BindingRow>> {
+    let mut keyed = Vec::with_capacity(rows.len());
+    for (index, binding) in rows.into_iter().enumerate() {
+        budget.check("cypher_top_k")?;
+        let row = project_binding_row(&binding, &query.projections)?;
+        let sort_keys = sort_keys_for_row(&binding, &row, &query.columns, &query.order_by)?;
+        keyed.push((index, ProjectedQueryRow { row, sort_keys }, binding));
+    }
+    keyed.sort_by(|left, right| {
+        compare_projected_rows(&left.1, &right.1, &query.order_by).then(left.0.cmp(&right.0))
+    });
+    keyed.truncate(keep);
+    Ok(keyed.into_iter().map(|(_, _, binding)| binding).collect())
+}
+
+/// Per `UNWIND` of `query.with_stages[index]`: whether its source is a
+/// variable that nothing after it reads, so expanded rows need not carry it.
+/// The one step `COUNT { (n)-[:T]->() }` (or `<-`) matches, as lowered:
+/// the import passed on, one single-hop typed edge from it to a fresh
+/// anonymous node, then `RETURN 1`, with nothing else constraining either
+/// end, the relationship or the rows. `(type, outgoing from n, n)`.
+#[cfg(feature = "opencypher")]
+fn degree_count_step(subquery: &RowSubquery) -> Option<(&str, bool, &str)> {
+    let plain_stage = |stage: &RowWithStage| {
+        !stage.distinct
+            && stage.order_by.is_empty()
+            && stage.window.is_default()
+            && stage.predicate.is_none()
+            && stage.unwind.is_empty()
+            && stage.call.is_none()
+    };
+    let unconstrained = |node: &RowNodePattern| {
+        node.id.is_none()
+            && node.labels.is_empty()
+            && node.properties.is_empty()
+            && node.seeks.is_empty()
+            && node.join_on.is_empty()
+    };
+    let ([import], [arm], SubqueryValue::Count, false) = (
+        subquery.imports.as_slice(),
+        subquery.arms.as_slice(),
+        subquery.value,
+        subquery.optional,
+    ) else {
+        return None;
+    };
+    let [first, last] = arm.as_slice() else {
+        return None;
+    };
+    let [group] = first.then_match.as_slice() else {
+        return None;
+    };
+    let [RowPattern::Edge(edge)] = group.patterns.as_slice() else {
+        return None;
+    };
+    let passes_import = matches!(first.projections.as_slice(),
+        [RowProjection::Variable { binding }] if binding == import);
+    let returns_one = matches!(
+        last.projections.as_slice(),
+        [RowProjection::Expression {
+            expression: RowExpression::Literal(VertexPropertyValue::Integer(1))
+        }]
+    );
+    let anonymous = |node: &RowNodePattern| {
+        node.binding
+            .as_deref()
+            .is_some_and(|b| b.starts_with(crate::query::opencypher::HIDDEN_BINDING_PREFIX))
+    };
+    let outgoing = if edge.src.binding.as_deref() == Some(import.as_str()) && anonymous(&edge.dst) {
+        true
+    } else if edge.dst.binding.as_deref() == Some(import.as_str()) && anonymous(&edge.src) {
+        false
+    } else {
+        return None;
+    };
+    (passes_import
+        && returns_one
+        && plain_stage(first)
+        && plain_stage(last)
+        && last.then_match.is_empty()
+        && group.predicate.is_none()
+        && !group.optional
+        && group.shortest_paths.is_empty()
+        && group.named_paths.is_empty()
+        && edge.binding.is_none()
+        && edge.properties.is_empty()
+        && edge.hop_range.is_none()
+        && !edge.edge_type.is_empty()
+        && unconstrained(&edge.src)
+        && unconstrained(&edge.dst))
+    .then_some((edge.edge_type.as_str(), outgoing, import.as_str()))
+}
+
+/// A subquery's answer as a value: whether it returned a row, how many, or
+/// its one column as a list.
+#[cfg(feature = "opencypher")]
+fn subquery_answer(subquery: &RowSubquery, answers: &[BindingRow]) -> Result<QueryValue> {
+    Ok(match subquery.value {
+        SubqueryValue::Exists | SubqueryValue::Rows => QueryValue::Bool(!answers.is_empty()),
+        SubqueryValue::Count => QueryValue::Count(answers.len() as u64),
+        SubqueryValue::Collect => {
+            let column = RowProjection::Variable {
+                binding: subquery.outputs[0].clone(),
+            };
+            QueryValue::List(
+                answers
+                    .iter()
+                    .map(|answer| project_single_binding_value(answer, &column))
+                    .collect::<Result<_>>()?,
+            )
+        }
+    })
+}
+
+/// What `merge_path_from_anchor` merges: `(anchor)-[edge_type {edge}]->(node)`
+/// (or `<-`), with this row's values.
+#[cfg(feature = "opencypher")]
+struct MergePath<'a> {
+    anchor: VertexId,
+    anchor_is_src: bool,
+    edge_type: &'a str,
+    edge: EdgeMetadata,
+    node: VertexMetadata,
+}
+
+/// A write's counts, whatever it returned (rows from a write report none).
+#[cfg(feature = "opencypher")]
+fn output_mutation(output: QueryOutput) -> QueryMutationResult {
+    match output {
+        QueryOutput::Mutation(result) => result,
+        _ => QueryMutationResult::default(),
+    }
+}
+
+/// What a row binds to a subquery's imports: rows equal here get equal
+/// answers.
+#[cfg(feature = "opencypher")]
+fn subquery_import_key(row: &BindingRow, imports: &[String]) -> String {
+    format!(
+        "{:?}",
+        imports
+            .iter()
+            .map(|name| (
+                row.values.get(name),
+                row.relationships.get(name),
+                row.scalars.get(name),
+            ))
+            .collect::<Vec<_>>()
+    )
+}
+
+/// The MATCH groups of `stages`, and of their `CALL { … }` subqueries.
+#[cfg(feature = "opencypher")]
+fn stage_match_groups<'a>(stages: &'a mut [RowWithStage], out: &mut Vec<&'a mut RowMatchGroup>) {
+    for stage in stages {
+        out.extend(stage.then_match.iter_mut());
+        if let Some(call) = stage.call.as_deref_mut() {
+            for arm in &mut call.arms {
+                stage_match_groups(arm, out);
+            }
+        }
+    }
+}
+
+/// Copies the bindings named `names` (node, relationship, value or null)
+/// from `from` into `into`.
+#[cfg(feature = "opencypher")]
+fn bind_row_outputs(into: &mut BindingRow, from: &BindingRow, names: &[String]) {
+    for name in names {
+        if let Some(id) = from.values.get(name) {
+            into.values.insert(name.clone(), *id);
+            if let Some(metadata) = from.metadata.get(name) {
+                into.metadata.insert(name.clone(), Arc::clone(metadata));
+            }
+        } else if let Some(relationship) = from.relationships.get(name) {
+            if let Some(metadata) = from.relationship_metadata.get(relationship) {
+                into.relationship_metadata
+                    .insert(relationship.clone(), Arc::clone(metadata));
+            }
+            into.relationships
+                .insert(name.clone(), relationship.clone());
+        } else if let Some(value) = from.scalars.get(name) {
+            into.scalars.insert(name.clone(), value.clone());
+        } else if from.null_relationships.contains(name) {
+            into.null_relationships.insert(name.clone());
+        } else {
+            into.null_values.insert(name.clone());
+        }
+    }
+}
+
+#[cfg(feature = "opencypher")]
+fn unwind_source_drops(query: &ParsedRowQuery, index: usize) -> Vec<bool> {
+    let stage = &query.with_stages[index];
+    let mut later = BTreeSet::new();
+    let projections = |projections: &[RowProjection], out: &mut BTreeSet<String>| {
+        for projection in projections {
+            match projection {
+                RowProjection::NodeId { binding }
+                | RowProjection::Property { binding, .. }
+                | RowProjection::Variable { binding } => {
+                    out.insert(binding.clone());
+                }
+                RowProjection::Expression { expression }
+                | RowProjection::Aggregate { expression, .. } => {
+                    expression_references(expression, out);
+                }
+                RowProjection::CountAll => {}
+            }
+        }
+    };
+    let sorts = |order_by: &[RowSort], out: &mut BTreeSet<String>| {
+        for sort in order_by {
+            match &sort.expression {
+                RowSortExpression::NodeId { binding }
+                | RowSortExpression::Property { binding, .. } => {
+                    out.insert(binding.clone());
+                }
+                RowSortExpression::Column { name } => {
+                    out.insert(name.clone());
+                }
+                RowSortExpression::Expression { expression } => {
+                    expression_references(expression, out);
+                }
+                RowSortExpression::CountAll => {}
+            }
+        }
+    };
+    let groups = |groups: &[RowMatchGroup], out: &mut BTreeSet<String>| {
+        for group in groups {
+            out.extend(group.patterns.iter().flat_map(row_pattern_bindings));
+            if let Some(predicate) = &group.predicate {
+                predicate_references(predicate, out);
+            }
+        }
+    };
+    groups(&stage.then_match, &mut later);
+    for next in &query.with_stages[index + 1..] {
+        projections(&next.projections, &mut later);
+        sorts(&next.order_by, &mut later);
+        if let Some(predicate) = &next.predicate {
+            predicate_references(predicate, &mut later);
+        }
+        for (expression, _) in &next.unwind {
+            expression_references(expression, &mut later);
+        }
+        groups(&next.then_match, &mut later);
+    }
+    projections(&query.projections, &mut later);
+    sorts(&query.order_by, &mut later);
+    // Each UNWIND also keeps what the stage's later UNWINDs read.
+    let mut drops = vec![false; stage.unwind.len()];
+    for (index, (expression, _)) in stage.unwind.iter().enumerate().rev() {
+        if let RowExpression::Variable { binding } = expression {
+            drops[index] = !later.contains(binding);
+        }
+        expression_references(expression, &mut later);
+    }
+    drops
+}
+
+/// The list comprehensions in a stage's projected and sorted expressions whose
+/// predicate holds a pattern (`[p IN posts WHERE (p)-[:HAS_TAG]->()]`).
+#[cfg(feature = "opencypher")]
+fn pattern_comprehensions<'a>(
+    projections: &'a [RowProjection],
+    order_by: &'a [RowSort],
+) -> Vec<&'a RowExpression> {
+    fn walk<'a>(expression: &'a RowExpression, out: &mut Vec<&'a RowExpression>) {
+        match expression {
+            RowExpression::ListComprehension {
+                list,
+                predicate,
+                map,
+                ..
+            } => {
+                walk(list, out);
+                // A pattern over the element in the filter or the value
+                // (`[x IN nodes(p) | size([(x)-->(:Y) | 1])]`, TCK Pattern2 [7]).
+                let mut in_map = Vec::new();
+                if let Some(map) = map {
+                    expression_pattern_predicates(map, &mut in_map);
+                }
+                if predicate.as_deref().is_some_and(has_pattern_predicate) || !in_map.is_empty() {
+                    out.push(expression);
+                }
+            }
+            RowExpression::Reduce { init, list, .. } => {
+                walk(init, out);
+                walk(list, out);
+            }
+            RowExpression::Case { branches, default } => {
+                branches.iter().for_each(|(_, value)| walk(value, out));
+                if let Some(default) = default {
+                    walk(default, out);
+                }
+            }
+            RowExpression::Function { arguments, .. } | RowExpression::List(arguments) => {
+                arguments.iter().for_each(|argument| walk(argument, out));
+            }
+            RowExpression::Map(entries) => entries.iter().for_each(|(_, value)| walk(value, out)),
+            RowExpression::Arithmetic { left, right, .. } => {
+                walk(left, out);
+                walk(right, out);
+            }
+            RowExpression::NodeId { .. }
+            | RowExpression::Property { .. }
+            | RowExpression::Literal(_)
+            | RowExpression::Variable { .. } => {}
+        }
+    }
+    let mut out = Vec::new();
+    for projection in projections {
+        if let RowProjection::Expression { expression }
+        | RowProjection::Aggregate { expression, .. } = projection
+        {
+            walk(expression, &mut out);
+        }
+    }
+    for sort in order_by {
+        if let RowSortExpression::Expression { expression } = &sort.expression {
+            walk(expression, &mut out);
+        }
+    }
+    out
+}
+
+/// Pattern predicates by key: their patterns and `EXISTS { … WHERE }` condition.
+#[cfg(feature = "opencypher")]
+/// Pattern predicates (`RowPredicate::Pattern`) by key.
+type PatternChecks = BTreeMap<String, RowPredicate>;
+
+/// The pattern predicates inside a stage's projected and sorted expressions
+/// (`not((a)-[:KNOWS]-(b)) AS isNew`, `CASE WHEN (a)-->(b) …`), as one
+/// conjunction the batched resolver answers before the stage projects.
+#[cfg(feature = "opencypher")]
+fn projection_pattern_predicates(
+    projections: &[RowProjection],
+    order_by: &[RowSort],
+) -> Option<RowPredicate> {
+    fn in_expression(expression: &RowExpression, out: &mut PatternChecks) {
+        let mut found = Vec::new();
+        expression_pattern_predicates(expression, &mut found);
+        for check in found {
+            if let RowPredicate::Pattern { key, .. } = check {
+                out.entry(key.clone()).or_insert_with(|| check.clone());
+            }
+        }
+    }
+    let mut found = BTreeMap::new();
+    for projection in projections {
+        if let RowProjection::Expression { expression }
+        | RowProjection::Aggregate { expression, .. } = projection
+        {
+            in_expression(expression, &mut found);
+        }
+    }
+    for sort in order_by {
+        if let RowSortExpression::Expression { expression } = &sort.expression {
+            in_expression(expression, &mut found);
+        }
+    }
+    found
+        .into_values()
+        .reduce(|left, right| RowPredicate::And(Box::new(left), Box::new(right)))
+}
+
+/// A record claim another writer holds, refused without waiting under the
+/// store's lock (`ExplicitTransaction::claim`): retryable once the lock is let
+/// go, since the holder is queued for it.
+#[cfg(feature = "opencypher")]
+fn is_busy_record_claim(err: &GraphError) -> bool {
+    matches!(err, GraphError::StatementReadConflict { key, .. }
+        if key.starts_with("statement-record-claim/"))
+}
+
+/// A retry's jittered pause, growing with the attempt (50 µs · 2^attempt,
+/// capped at 2^10).
+#[cfg(feature = "opencypher")]
+fn retry_pause(attempt: u32) -> std::time::Duration {
+    let ceiling_us = 50_u64 << attempt.min(10);
+    let jitter = u64::from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos(),
+    );
+    std::time::Duration::from_micros(jitter % ceiling_us)
+}
+
+/// Whether a write's tail reads nothing of the store beyond the rows the
+/// write bound: no MATCH, `CALL { … }`, UNION, pattern or subquery anywhere
+/// in it (property reads of its bound nodes are point reads). Conservative:
+/// a pattern hidden elsewhere only costs the statement the shorter wait.
+#[cfg(feature = "opencypher")]
+fn tail_reads_only_its_rows(tail: &crate::query::opencypher::ParsedRowQuery) -> bool {
+    let no_pattern = |predicate: &Option<RowPredicate>| {
+        predicate
+            .as_ref()
+            .is_none_or(|predicate| !has_pattern_predicate(predicate))
+    };
+    tail.patterns.is_empty()
+        && tail.pattern_groups.is_empty()
+        && tail.union_arms.is_empty()
+        && no_pattern(&tail.predicate)
+        && projection_pattern_predicates(&tail.projections, &tail.order_by).is_none()
+        && tail.with_stages.iter().all(|stage| {
+            stage.then_match.is_empty()
+                && stage.call.is_none()
+                && no_pattern(&stage.predicate)
+                && projection_pattern_predicates(&stage.projections, &stage.order_by).is_none()
+                && stage.unwind.iter().all(|(expression, _)| {
+                    let mut found = Vec::new();
+                    expression_pattern_predicates(expression, &mut found);
+                    found.is_empty()
+                })
+        })
+}
+
+#[cfg(feature = "opencypher")]
+fn has_pattern_predicate(predicate: &RowPredicate) -> bool {
+    let mut found = Vec::new();
+    pattern_predicates(predicate, &mut found);
+    !found.is_empty()
+}
+
+#[cfg(feature = "opencypher")]
+fn row_predicate_matches(row: &BindingRow, predicate: &RowPredicate) -> Result<bool> {
+    Ok(row_predicate_truth(row, predicate)? == Some(true))
+}
+
+/// Cypher's three-valued logic: `None` is null. A missing or incomparable
+/// operand makes a comparison null, and only a true predicate keeps a row —
+/// so `NOT (missing = 1)` stays null instead of becoming true.
+#[cfg(feature = "opencypher")]
+fn row_predicate_truth(row: &BindingRow, predicate: &RowPredicate) -> Result<Option<bool>> {
+    // A node, relationship or path variable evaluates to its identity, a
+    // string no value equals: right for `=` and `<>`, but it has no order,
+    // and `n < r` or `'' < n` is null, not a comparison of those strings.
+    let entity = |expression: &RowExpression| matches!(expression, RowExpression::Variable { binding } if !row.scalars.contains_key(binding));
+    Ok(match predicate {
+        RowPredicate::Compare { left, op, right }
+            if !matches!(op, RowComparisonOp::Eq | RowComparisonOp::Ne)
+                && (entity(left) || entity(right)) =>
+        {
+            None
+        }
+        RowPredicate::Compare {
+            left,
+            op: op @ (RowComparisonOp::Eq | RowComparisonOp::Ne),
+            right,
+        } if let Some(equal) = uppercased_equality(row, left, right)
+            .or_else(|| uppercased_equality(row, right, left)) =>
+        {
+            Some(equal == (*op == RowComparisonOp::Eq))
+        }
+        RowPredicate::Compare { left, op, right } => {
+            match (
+                eval_row_expression(row, left),
+                eval_row_expression(row, right),
+            ) {
+                (Ok(l), Ok(r)) => compare_row_values(l, *op, r),
+                // A list, node or relationship operand: Cypher's comparison
+                // of whole values.
+                _ => compare_values_cypher(
+                    &eval_query_value(row, left)?,
+                    *op,
+                    &eval_query_value(row, right)?,
+                ),
+            }
+        }
+        RowPredicate::StartsWith { expression, prefix } => {
+            string_operand(row, expression)?.map(|value| value.starts_with(prefix.as_str()))
+        }
+        RowPredicate::EndsWith { expression, suffix } => {
+            string_operand(row, expression)?.map(|value| value.ends_with(suffix.as_str()))
+        }
+        RowPredicate::Contains {
+            expression,
+            substring,
+        } => string_operand(row, expression)?.map(|value| value.contains(substring.as_str())),
+        RowPredicate::StringMatch {
+            expression,
+            op,
+            pattern,
+        } => op.matches(
+            string_operand(row, expression)?.as_deref(),
+            string_operand(row, pattern)?.as_deref(),
+        ),
+        // The whole value, so a path, node or list held by a variable tests
+        // too, not only a scalar.
+        RowPredicate::IsNull {
+            expression,
+            negated,
+        } => Some(matches!(eval_query_value(row, expression)?, QueryValue::Null) != *negated),
+        RowPredicate::In { expression, values } => match eval_row_expression(row, expression) {
+            Ok(RowScalarValue::Value(value)) => Some(
+                values
+                    .iter()
+                    .any(|candidate| vertex_property_values_equal(&value, candidate)),
+            ),
+            // `null IN []` is false: no element to be unknown against.
+            Ok(RowScalarValue::Missing) => values.is_empty().then_some(false),
+            // A list, map or entity (`[1] IN [1, 2]`): equality of whole
+            // values, as `InList`; an error the value really raises, raises.
+            Err(_) => in_list_truth(
+                &eval_query_value(row, expression)?,
+                &values
+                    .iter()
+                    .map(|value| QueryValue::from_property(value.clone()))
+                    .collect::<Vec<_>>(),
+            ),
+        },
+        RowPredicate::InList { expression, list } => match eval_query_value(row, list)? {
+            QueryValue::Null => None,
+            QueryValue::List(elements) => {
+                in_list_truth(&eval_query_value(row, expression)?, &elements)
+            }
+            _ => {
+                return Err(GraphError::UnsupportedQuery {
+                    dialect: "OpenCypher",
+                    feature: "the right side of IN must be a list".to_string(),
+                })
+            }
+        },
+        // A type error on one side does not decide a conjunction the other
+        // side makes false (nor a disjunction it makes true): Neo4j, which
+        // evaluates the cheaper side first, answers `toUpper(n.s) <> 'R' AND
+        // n.k <> 7` where `n.s` is a number on the row `n.k = 7` excludes.
+        // Only a type error: anything else (a cancelled or over-budget
+        // query, a storage error) still fails it.
+        RowPredicate::And(left, right) => match row_predicate_truth(row, left) {
+            Ok(Some(false)) => Some(false),
+            Err(err) => match (&err, row_predicate_truth(row, right)) {
+                (GraphError::UnsupportedQuery { .. }, Ok(Some(false))) => Some(false),
+                _ => return Err(err),
+            },
+            Ok(left) => match (left, row_predicate_truth(row, right)?) {
+                (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            },
+        },
+        RowPredicate::Or(left, right) => match row_predicate_truth(row, left) {
+            Ok(Some(true)) => Some(true),
+            Err(err) => match (&err, row_predicate_truth(row, right)) {
+                (GraphError::UnsupportedQuery { .. }, Ok(Some(true))) => Some(true),
+                _ => return Err(err),
+            },
+            Ok(left) => match (left, row_predicate_truth(row, right)?) {
+                (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            },
+        },
+        RowPredicate::Not(inner) => row_predicate_truth(row, inner)?.map(|value| !value),
+        // `COUNT { }` / `COLLECT { }`: the predicate only carries the
+        // subquery; its answer is the value read under `key`.
+        RowPredicate::Pattern {
+            subquery: Some(subquery),
+            key,
+            ..
+        } if matches!(
+            subquery.value,
+            SubqueryValue::Count | SubqueryValue::Collect
+        ) && row.scalars.contains_key(key) =>
+        {
+            Some(true)
+        }
+        RowPredicate::Pattern { key, .. } => match row.scalars.get(key) {
+            Some(QueryValue::Bool(matched)) => Some(*matched),
+            Some(QueryValue::Null) => None,
+            _ => {
+                return Err(GraphError::UnsupportedQuery {
+                    dialect: "OpenCypher",
+                    feature: "a pattern predicate here is not executable in Query engine"
+                        .to_string(),
+                })
+            }
+        },
+    })
+}
+
+/// `value IN elements`, three-valued: true on an equal element, null when
+/// none is equal but one is unknown (`2 IN [null, 1]`), else false.
+#[cfg(feature = "opencypher")]
+fn in_list_truth(value: &QueryValue, elements: &[QueryValue]) -> Option<bool> {
+    let mut unknown = false;
+    for element in elements {
+        match cypher_values_equal(value, element) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => unknown = true,
+        }
+    }
+    (!unknown).then_some(false)
+}
+
+/// The string a string predicate tests, or `None` (null) when the operand is
+/// missing or not a string: a list, map, node or relationship too, as in
+/// Neo4j (a node variable is not its identity string here).
+#[cfg(feature = "opencypher")]
+fn string_operand(row: &BindingRow, expression: &RowExpression) -> Result<Option<String>> {
+    if let RowExpression::Variable { binding } = expression {
+        if !row.scalars.contains_key(binding) {
+            return Ok(None);
+        }
+    }
+    Ok(match eval_row_expression(row, expression) {
+        Ok(RowScalarValue::Value(VertexPropertyValue::String(value))) => Some(value),
+        Ok(RowScalarValue::Value(_) | RowScalarValue::Missing) => None,
+        // Not a scalar; evaluated whole, so an error it really raises does.
+        Err(_) => match eval_query_value(row, expression)? {
+            QueryValue::Property(VertexPropertyValue::String(value)) => Some(value),
+            _ => None,
+        },
     })
 }
 
@@ -8090,8 +24842,30 @@ fn predicate_guarantees_string_property(
                     property: candidate_property,
                 },
             ..
+        }
+        | RowPredicate::EndsWith {
+            expression:
+                RowExpression::Property {
+                    binding: candidate_binding,
+                    property: candidate_property,
+                },
+            ..
+        }
+        | RowPredicate::Contains {
+            expression:
+                RowExpression::Property {
+                    binding: candidate_binding,
+                    property: candidate_property,
+                },
+            ..
         } => candidate_binding == binding && candidate_property == property,
-        RowPredicate::StartsWith { .. } => false,
+        RowPredicate::StartsWith { .. }
+        | RowPredicate::EndsWith { .. }
+        | RowPredicate::Contains { .. }
+        | RowPredicate::StringMatch { .. }
+        | RowPredicate::IsNull { .. }
+        | RowPredicate::In { .. }
+        | RowPredicate::InList { .. } => false,
         RowPredicate::And(left, right) => {
             predicate_guarantees_string_property(left, binding, property)
                 || predicate_guarantees_string_property(right, binding, property)
@@ -8100,7 +24874,7 @@ fn predicate_guarantees_string_property(
             predicate_guarantees_string_property(left, binding, property)
                 && predicate_guarantees_string_property(right, binding, property)
         }
-        RowPredicate::Compare { .. } | RowPredicate::Not(_) => false,
+        RowPredicate::Compare { .. } | RowPredicate::Not(_) | RowPredicate::Pattern { .. } => false,
     }
 }
 
@@ -8119,6 +24893,9 @@ pub(super) fn ordered_string_vertex_index_spec<'a>(
     query: &'a ParsedRowQuery,
     window: QueryWindow,
 ) -> Option<OrderedStringVertexIndexSpec<'a>> {
+    if !query.with_stages.is_empty() {
+        return None;
+    }
     let [RowPattern::Node(node)] = query.patterns.as_slice() else {
         return None;
     };
@@ -8194,9 +24971,25 @@ pub(super) fn row_predicate_relationship_property_constraint(
             }
             Some(left)
         }
-        RowPredicate::Compare { .. } | RowPredicate::StartsWith { .. } | RowPredicate::Not(_) => {
-            None
-        }
+        // `r.p IN [a, b]` is the same index seed as `r.p = a OR r.p = b`.
+        RowPredicate::In {
+            expression: RowExpression::Property { binding, property },
+            values,
+        } => Some(RowPredicateRelationshipPropertyConstraint {
+            binding: binding.clone(),
+            property: property.clone(),
+            values: values.clone(),
+        }),
+        RowPredicate::Compare { .. }
+        | RowPredicate::StartsWith { .. }
+        | RowPredicate::EndsWith { .. }
+        | RowPredicate::Contains { .. }
+        | RowPredicate::StringMatch { .. }
+        | RowPredicate::IsNull { .. }
+        | RowPredicate::In { .. }
+        | RowPredicate::InList { .. }
+        | RowPredicate::Not(_)
+        | RowPredicate::Pattern { .. } => None,
     }
 }
 
@@ -8221,8 +25014,26 @@ fn row_property_literal_equality(
 #[cfg(feature = "opencypher")]
 fn eval_row_expression(row: &BindingRow, expression: &RowExpression) -> Result<RowScalarValue> {
     match expression {
+        RowExpression::NodeId { binding } if row.scalars.contains_key(binding) => {
+            Ok(match binding_property(row, binding, "id")? {
+                Some(value) => RowScalarValue::Value(value),
+                None => RowScalarValue::Missing,
+            })
+        }
+        RowExpression::NodeId { binding }
+            if row.relationships.contains_key(binding)
+                || row.null_relationships.contains(binding) =>
+        {
+            Ok(match binding_property(row, binding, "id")? {
+                Some(value) => RowScalarValue::Value(value),
+                None => RowScalarValue::Missing,
+            })
+        }
         RowExpression::NodeId { binding } => match row.get_optional(binding)? {
-            Some(value) => Ok(RowScalarValue::Value(VertexPropertyValue::Integer(value))),
+            Some(_) => Ok(match binding_property(row, binding, "id")? {
+                Some(value) => RowScalarValue::Value(value),
+                None => RowScalarValue::Missing,
+            }),
             None => Ok(RowScalarValue::Missing),
         },
         RowExpression::Property { binding, property } => {
@@ -8232,6 +25043,37 @@ fn eval_row_expression(row: &BindingRow, expression: &RowExpression) -> Result<R
             })
         }
         RowExpression::Literal(value) => Ok(RowScalarValue::Value(value.clone())),
+        RowExpression::Variable { binding } if row.scalars.contains_key(binding) => {
+            match scalar_property(row.scalars.get(binding).unwrap_or(&QueryValue::Null)) {
+                Some(value) => Ok(RowScalarValue::Value(value.into_owned())),
+                None => Err(GraphError::UnsupportedQuery {
+                    dialect: "OpenCypher",
+                    feature: format!("WHERE cannot compare the list {binding} yet"),
+                }),
+            }
+        }
+        RowExpression::Variable { binding } => Ok(match row.variable_identity(binding)? {
+            Some(identity) => RowScalarValue::Value(VertexPropertyValue::String(identity)),
+            None => RowScalarValue::Missing,
+        }),
+        RowExpression::Function { .. }
+        | RowExpression::Arithmetic { .. }
+        | RowExpression::Case { .. }
+        | RowExpression::List(_)
+        | RowExpression::Map(_)
+        | RowExpression::ListComprehension { .. }
+        | RowExpression::Reduce { .. } => match eval_query_value(row, expression)? {
+            QueryValue::Null => Ok(RowScalarValue::Missing),
+            value => match scalar_property(&value) {
+                Some(value) => Ok(RowScalarValue::Value(value.into_owned())),
+                None => Err(GraphError::UnsupportedQuery {
+                    dialect: "OpenCypher",
+                    feature:
+                        "WHERE cannot compare lists, nodes or relationships from a function yet"
+                            .to_string(),
+                }),
+            },
+        },
     }
 }
 
@@ -8240,20 +25082,136 @@ fn compare_row_values(
     left: RowScalarValue,
     op: RowComparisonOp,
     right: RowScalarValue,
-) -> Result<bool> {
+) -> Option<bool> {
     let (RowScalarValue::Value(left), RowScalarValue::Value(right)) = (left, right) else {
-        return Ok(false);
+        return None;
     };
     compare_vertex_property_values(&left, op, &right)
 }
 
+/// Cypher's comparison of any two values, three-valued (`None` is null):
+/// lists element by element (equal only at equal length; ordered
+/// lexicographically, a null or incomparable element making the answer
+/// null), nodes and relationships by identity (equality only), and values of
+/// different kinds unequal and unordered.
+#[cfg(feature = "opencypher")]
+fn compare_values_cypher(
+    left: &QueryValue,
+    op: RowComparisonOp,
+    right: &QueryValue,
+) -> Option<bool> {
+    use std::cmp::Ordering;
+    let equality = matches!(op, RowComparisonOp::Eq | RowComparisonOp::Ne);
+    let finish = |equal: Option<bool>| {
+        equal.map(|equal| {
+            if op == RowComparisonOp::Eq {
+                equal
+            } else {
+                !equal
+            }
+        })
+    };
+    match (left, right) {
+        (QueryValue::Null, _) | (_, QueryValue::Null) => None,
+        (QueryValue::List(left), QueryValue::List(right)) => {
+            if equality {
+                if left.len() != right.len() {
+                    return finish(Some(false));
+                }
+                let mut unknown = false;
+                for (l, r) in left.iter().zip(right) {
+                    match compare_values_cypher(l, RowComparisonOp::Eq, r) {
+                        Some(false) => return finish(Some(false)),
+                        None => unknown = true,
+                        Some(true) => {}
+                    }
+                }
+                return finish((!unknown).then_some(true));
+            }
+            for (l, r) in left.iter().zip(right) {
+                match compare_values_cypher(l, RowComparisonOp::Eq, r) {
+                    Some(true) => continue,
+                    _ => {
+                        let less = compare_values_cypher(l, RowComparisonOp::Lt, r)?;
+                        let ordering = if less {
+                            Ordering::Less
+                        } else {
+                            Ordering::Greater
+                        };
+                        return Some(compare_ordering(ordering, op));
+                    }
+                }
+            }
+            Some(compare_ordering(left.len().cmp(&right.len()), op))
+        }
+        (QueryValue::Node(left), QueryValue::Node(right)) if equality => {
+            finish(Some(left.id == right.id))
+        }
+        (QueryValue::Relationship(left), QueryValue::Relationship(right)) if equality => {
+            finish(Some(left == right))
+        }
+        // The same nodes in order over the same relationships, whichever way
+        // each was traversed.
+        (QueryValue::Path(left), QueryValue::Path(right)) if equality => finish(Some(
+            left.nodes
+                .iter()
+                .map(|node| node.id)
+                .eq(right.nodes.iter().map(|node| node.id))
+                && left.relationships == right.relationships,
+        )),
+        (QueryValue::Map(left), QueryValue::Map(right)) if equality => {
+            if left.len() != right.len() || left.keys().ne(right.keys()) {
+                return finish(Some(false));
+            }
+            let mut unknown = false;
+            for (l, r) in left.values().zip(right.values()) {
+                match compare_values_cypher(l, RowComparisonOp::Eq, r) {
+                    Some(false) => return finish(Some(false)),
+                    None => unknown = true,
+                    Some(true) => {}
+                }
+            }
+            finish((!unknown).then_some(true))
+        }
+        _ => match (left.to_property(), right.to_property()) {
+            (Some(l), Some(r))
+                if !matches!(l, VertexPropertyValue::List(_))
+                    && !matches!(r, VertexPropertyValue::List(_)) =>
+            {
+                compare_vertex_property_values(&l, op, &r)
+            }
+            // Different kinds: never equal, never ordered.
+            _ if equality => finish(Some(false)),
+            _ => None,
+        },
+    }
+}
+
+/// `None` when an ordered comparison has no answer (a string against a
+/// number): in Cypher that is null, which filters the row, not an error.
 #[cfg(feature = "opencypher")]
 fn compare_vertex_property_values(
     left: &VertexPropertyValue,
     op: RowComparisonOp,
     right: &VertexPropertyValue,
-) -> Result<bool> {
-    Ok(match op {
+) -> Option<bool> {
+    if matches!(left, VertexPropertyValue::List(_)) || matches!(right, VertexPropertyValue::List(_))
+    {
+        return compare_values_cypher(
+            &QueryValue::from_property(left.clone()),
+            op,
+            &QueryValue::from_property(right.clone()),
+        );
+    }
+    // NaN is a number unequal to and unordered with every number, itself
+    // included (`0.0 / 0.0 = 0.0 / 0.0` is false, `<>` true, `<` and `>=`
+    // false; TCK Comparison1 [8], Comparison2 [5]). `numeric_property_order`
+    // keeps its total order for sorting, where NaN sorts last.
+    let is_nan = |value: &VertexPropertyValue| matches!(value, VertexPropertyValue::Float(QueryFloat(value)) if value.is_nan());
+    if (is_nan(left) || is_nan(right)) && numeric_property_order(left, right).is_some() {
+        return Some(op == RowComparisonOp::Ne);
+    }
+    Some(match op {
         RowComparisonOp::Eq => numeric_property_order(left, right)
             .map(|ordering| compare_ordering(ordering, op))
             .unwrap_or(left == right),
@@ -8267,14 +25225,10 @@ fn compare_vertex_property_values(
                     (VertexPropertyValue::String(left), VertexPropertyValue::String(right)) => {
                         compare_ordering(left.cmp(right), op)
                     }
-                    _ => {
-                        return Err(GraphError::UnsupportedQuery {
-                            dialect: "OpenCypher",
-                            feature:
-                                "ordered comparisons require numeric or matching string values"
-                                    .to_string(),
-                        });
+                    (VertexPropertyValue::Bool(left), VertexPropertyValue::Bool(right)) => {
+                        compare_ordering(left.cmp(right), op)
                     }
+                    _ => compare_ordering(crate::core::temporal::compare(left, right)?, op),
                 },
             }
         }
@@ -8282,7 +25236,10 @@ fn compare_vertex_property_values(
 }
 
 #[cfg(feature = "opencypher")]
-fn vertex_property_values_equal(left: &VertexPropertyValue, right: &VertexPropertyValue) -> bool {
+pub(crate) fn vertex_property_values_equal(
+    left: &VertexPropertyValue,
+    right: &VertexPropertyValue,
+) -> bool {
     compare_vertex_property_values(left, RowComparisonOp::Eq, right).unwrap_or(false)
 }
 
@@ -8298,6 +25255,24 @@ fn compare_ordering(ordering: std::cmp::Ordering, op: RowComparisonOp) -> bool {
     }
 }
 
+/// `n.id`: the vertex id when it is an integer id, else the node's stored
+/// `id` property (a text id, or null for a node created without one).
+#[cfg(feature = "opencypher")]
+fn node_id_value(row: &BindingRow, binding: &str) -> Result<QueryValue> {
+    if row.relationships.contains_key(binding) || row.null_relationships.contains(binding) {
+        return Ok(binding_property(row, binding, "id")?
+            .map_or(QueryValue::Null, QueryValue::from_property));
+    }
+    Ok(match row.get_optional(binding)? {
+        Some(vertex) => match id_property(vertex) {
+            Some(id) => QueryValue::VertexId(id),
+            None => binding_property(row, binding, "id")?
+                .map_or(QueryValue::Null, QueryValue::from_property),
+        },
+        None => QueryValue::Null,
+    })
+}
+
 #[cfg(feature = "opencypher")]
 fn binding_property(
     row: &BindingRow,
@@ -8307,17 +25282,50 @@ fn binding_property(
     if row.null_values.contains(binding) || row.null_relationships.contains(binding) {
         return Ok(None);
     }
-    if row.values.contains_key(binding) && property == "id" {
-        return Ok(Some(VertexPropertyValue::Integer(row.get(binding)?)));
+    if let Some(value) = row.scalars.get(binding) {
+        return match RowFunction::Field.apply(&[
+            value.clone(),
+            QueryValue::Property(VertexPropertyValue::String(property.to_string())),
+        ])? {
+            QueryValue::Null => Ok(None),
+            QueryValue::Property(value) => Ok(Some(value)),
+            _ => Err(GraphError::UnsupportedQuery {
+                dialect: "OpenCypher",
+                feature: format!("{binding}.{property} is not a property value"),
+            }),
+        };
     }
     if let Some(relationship) = row.relationships.get(binding) {
-        if property == "id" {
-            return Err(GraphError::UnsupportedQuery {
-                dialect: "OpenCypher",
-                feature: "relationship id properties are not executable in Query engine"
-                    .to_string(),
+        if crate::query::opencypher::deleted_relationship(
+            &relationship.edge_type,
+            relationship.src,
+            relationship.dst,
+            relationship.relationship_id,
+        ) {
+            return Err(GraphError::DeletedEntityAccess {
+                entity: format!("Relationship {binding}"),
             });
         }
+    } else if let Some(&vertex) = row.values.get(binding) {
+        if crate::query::opencypher::deleted_vertex(vertex) {
+            return Err(GraphError::DeletedEntityAccess {
+                entity: format!("Node with id {vertex}"),
+            });
+        }
+    }
+    if row.values.contains_key(binding) && property == "id" {
+        if let Some(id) = id_property(row.get(binding)?) {
+            return Ok(Some(VertexPropertyValue::Integer(id)));
+        }
+        // No integer id: a text `id` is an ordinary property.
+        return Ok(row
+            .metadata
+            .get(binding)
+            .and_then(|metadata| metadata.properties.get("id"))
+            .cloned());
+    }
+    if let Some(relationship) = row.relationships.get(binding) {
+        // A relationship's `id` is an ordinary property.
         let Some(metadata) = row.relationship_metadata.get(relationship) else {
             return Err(GraphError::UnsupportedQuery {
                 dialect: "OpenCypher",
@@ -8335,22 +25343,89 @@ fn binding_property(
     Ok(metadata.properties.get(property).cloned())
 }
 
+/// `toUpper(n.p) = 'LIT'` without a string made: `n.p`'s characters,
+/// uppercased one by one (exactly `str::to_uppercase`), against the
+/// literal's. Three allocations per row were most of a case-insensitive
+/// scan. `None`, for the general path, unless `n` is a bound node whose
+/// stored `p` (not `id`) is a string, read as `binding_property` reads it.
+#[cfg(feature = "opencypher")]
+fn uppercased_equality(
+    row: &BindingRow,
+    function: &RowExpression,
+    literal: &RowExpression,
+) -> Option<bool> {
+    let RowExpression::Literal(VertexPropertyValue::String(literal)) = literal else {
+        return None;
+    };
+    let RowExpression::Function {
+        function: RowFunction::ToUpper,
+        arguments,
+    } = function
+    else {
+        return None;
+    };
+    let [RowExpression::Property { binding, property }] = arguments.as_slice() else {
+        return None;
+    };
+    if property == "id"
+        || row.scalars.contains_key(binding)
+        || row.relationships.contains_key(binding)
+        || row.null_values.contains(binding)
+        || row.null_relationships.contains(binding)
+    {
+        return None;
+    }
+    let vertex = *row.values.get(binding)?;
+    if crate::query::opencypher::deleted_vertex(vertex) {
+        return None;
+    }
+    let VertexPropertyValue::String(value) = row.metadata.get(binding)?.properties.get(property)?
+    else {
+        return None;
+    };
+    Some(
+        value
+            .chars()
+            .flat_map(char::to_uppercase)
+            .eq(literal.chars()),
+    )
+}
+
 #[cfg(feature = "opencypher")]
 fn project_binding_row(row: &BindingRow, projections: &[RowProjection]) -> Result<QueryRow> {
     let mut values = Vec::with_capacity(projections.len());
     for projection in projections {
         match projection {
+            // A field of a WITH-computed value (`m.id`, `m.msg` of a map).
+            RowProjection::NodeId { binding } if row.scalars.contains_key(binding) => {
+                values.push(eval_query_value(
+                    row,
+                    &RowExpression::NodeId {
+                        binding: binding.clone(),
+                    },
+                )?);
+            }
+            RowProjection::Property { binding, property } if row.scalars.contains_key(binding) => {
+                values.push(eval_query_value(
+                    row,
+                    &RowExpression::Property {
+                        binding: binding.clone(),
+                        property: property.clone(),
+                    },
+                )?);
+            }
             RowProjection::NodeId { binding } => {
-                values.push(match row.get_optional(binding)? {
-                    Some(value) => QueryValue::VertexId(value),
-                    None => QueryValue::Null,
-                });
+                values.push(node_id_value(row, binding)?);
             }
             RowProjection::Property { binding, property } => {
                 values.push(match binding_property(row, binding, property)? {
-                    Some(value) => QueryValue::Property(value),
+                    Some(value) => QueryValue::from_property(value),
                     None => QueryValue::Null,
                 });
+            }
+            RowProjection::Variable { binding } => values.push(row.variable_value(binding)?),
+            RowProjection::Expression { expression } => {
+                values.push(eval_query_value(row, expression)?);
             }
             RowProjection::CountAll | RowProjection::Aggregate { .. } => {
                 return Err(GraphError::UnsupportedQuery {
@@ -8396,8 +25471,14 @@ fn project_relationship_row(
                     .properties
                     .get(property)
                     .cloned()
-                    .map(QueryValue::Property)
+                    .map(QueryValue::from_property)
                     .unwrap_or(QueryValue::Null)
+            }
+            RowProjection::Variable { .. } | RowProjection::Expression { .. } => {
+                return Err(GraphError::UnsupportedQuery {
+                    dialect: "OpenCypher",
+                    feature: "relationship fast path projects only ids and properties".to_string(),
+                });
             }
             RowProjection::CountAll | RowProjection::Aggregate { .. } => {
                 return Err(GraphError::UnsupportedQuery {
@@ -8437,7 +25518,7 @@ fn relationship_rows_from_cache_value(
         .map(|entry| {
             (
                 BoundRelationship {
-                    edge_type: edge_type.to_string(),
+                    edge_type: edge_type.to_string().into(),
                     src,
                     dst,
                     relationship_id: entry.relationship_id,
@@ -8475,11 +25556,17 @@ fn sort_keys_for_relationship_row(
                     .properties
                     .get(property)
                     .cloned()
-                    .map(QueryValue::Property)
+                    .map(QueryValue::from_property)
                     .unwrap_or(QueryValue::Null)
             }
             RowSortExpression::Column { name } => {
                 projected_column_value(row, &query.columns, name)?
+            }
+            RowSortExpression::Expression { .. } => {
+                return Err(GraphError::UnsupportedQuery {
+                    dialect: "OpenCypher",
+                    feature: "relationship fast path cannot sort by an expression".to_string(),
+                });
             }
             RowSortExpression::CountAll => {
                 return Err(GraphError::UnsupportedQuery {
@@ -8531,72 +25618,116 @@ fn aggregate_projected_rows(
     order_by: &[RowSort],
     budget: &QueryBudget,
 ) -> Result<Vec<ProjectedQueryRow>> {
-    let group_projection_indexes: Vec<_> = projections
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, projection)| (!is_aggregate_projection(projection)).then_some(idx))
-        .collect();
-    let aggregate_projection_indexes: Vec<_> = projections
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, projection)| is_aggregate_projection(projection).then_some(idx))
-        .collect();
+    let mut aggregation = Aggregation::new(projections);
+    for binding in &bindings {
+        aggregation.add(binding, budget)?;
+    }
+    aggregation.finish(columns, order_by, budget)
+}
 
-    let mut groups = BTreeMap::<Vec<QueryValue>, Vec<AggregateAccumulator>>::new();
-    if bindings.is_empty() && group_projection_indexes.is_empty() {
-        groups.insert(
-            Vec::new(),
-            aggregate_projection_indexes
+/// Aggregate state fed one row at a time, so rows can be dropped as they
+/// are counted instead of all being held until the end.
+#[cfg(feature = "opencypher")]
+struct Aggregation<'a> {
+    projections: &'a [RowProjection],
+    group_indexes: Vec<usize>,
+    aggregate_indexes: Vec<usize>,
+    /// Keyed by Cypher equivalence (1 and 1.0 are one group); the first key
+    /// seen is the one projected.
+    groups: BTreeMap<Vec<QueryValue>, (Vec<QueryValue>, Vec<AggregateAccumulator>)>,
+}
+
+#[cfg(feature = "opencypher")]
+impl<'a> Aggregation<'a> {
+    fn new(projections: &'a [RowProjection]) -> Self {
+        Self {
+            projections,
+            group_indexes: projections
                 .iter()
-                .map(|idx| new_aggregate_accumulator(&projections[*idx]))
-                .collect::<Result<_>>()?,
-        );
+                .enumerate()
+                .filter_map(|(idx, projection)| {
+                    (!is_aggregate_projection(projection)).then_some(idx)
+                })
+                .collect(),
+            aggregate_indexes: projections
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, projection)| is_aggregate_projection(projection).then_some(idx))
+                .collect(),
+            groups: BTreeMap::new(),
+        }
     }
 
-    for binding in bindings {
+    fn new_states(&self) -> Result<Vec<AggregateAccumulator>> {
+        self.aggregate_indexes
+            .iter()
+            .map(|idx| new_aggregate_accumulator(&self.projections[*idx]))
+            .collect()
+    }
+
+    fn add(&mut self, binding: &BindingRow, budget: &QueryBudget) -> Result<()> {
         budget.check("cypher_aggregate_group")?;
-        let mut group_key = Vec::with_capacity(group_projection_indexes.len());
-        for idx in &group_projection_indexes {
-            group_key.push(project_single_binding_value(&binding, &projections[*idx])?);
+        let mut group_key = Vec::with_capacity(self.group_indexes.len());
+        for idx in &self.group_indexes {
+            group_key.push(project_single_binding_value(
+                binding,
+                &self.projections[*idx],
+            )?);
         }
-        let states = match groups.entry(group_key) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
-                aggregate_projection_indexes
+        let states = match self.groups.entry(equivalence_key(&group_key)) {
+            std::collections::btree_map::Entry::Occupied(entry) => &mut entry.into_mut().1,
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let states = self
+                    .aggregate_indexes
                     .iter()
-                    .map(|idx| new_aggregate_accumulator(&projections[*idx]))
-                    .collect::<Result<_>>()?,
-            ),
+                    .map(|idx| new_aggregate_accumulator(&self.projections[*idx]))
+                    .collect::<Result<_>>()?;
+                &mut entry.insert((group_key, states)).1
+            }
         };
-        for (state_idx, projection_idx) in aggregate_projection_indexes.iter().enumerate() {
+        for (state_idx, projection_idx) in self.aggregate_indexes.iter().enumerate() {
             apply_aggregate_projection(
                 &mut states[state_idx],
-                &projections[*projection_idx],
-                &binding,
+                &self.projections[*projection_idx],
+                binding,
             )?;
         }
+        Ok(())
     }
 
-    let mut projected = Vec::with_capacity(groups.len());
-    for (group_key, states) in groups {
-        budget.check("cypher_aggregate_project")?;
-        let mut group_idx = 0;
-        let mut aggregate_idx = 0;
-        let mut values = Vec::with_capacity(projections.len());
-        for projection in projections {
-            if is_aggregate_projection(projection) {
-                values.push(finalize_aggregate(&states[aggregate_idx])?);
-                aggregate_idx += 1;
-            } else {
-                values.push(group_key[group_idx].clone());
-                group_idx += 1;
-            }
+    fn finish(
+        mut self,
+        columns: &[QueryColumn],
+        order_by: &[RowSort],
+        budget: &QueryBudget,
+    ) -> Result<Vec<ProjectedQueryRow>> {
+        // No rows and no grouping still answer once: `count(*)` is 0.
+        if self.groups.is_empty() && self.group_indexes.is_empty() {
+            let states = self.new_states()?;
+            self.groups.insert(Vec::new(), (Vec::new(), states));
         }
-        let row = QueryRow::new(values);
-        let sort_keys = sort_keys_for_projected_only(&row, columns, order_by)?;
-        push_projected_query_row(&mut projected, row, sort_keys, budget)?;
+        let projections = self.projections;
+        let mut projected = Vec::with_capacity(self.groups.len());
+        for (group_key, states) in self.groups.into_values() {
+            budget.check("cypher_aggregate_project")?;
+            let mut group_idx = 0;
+            let mut aggregate_idx = 0;
+            let mut values = Vec::with_capacity(projections.len());
+            for projection in projections {
+                if is_aggregate_projection(projection) {
+                    values.push(finalize_aggregate(&states[aggregate_idx])?);
+                    aggregate_idx += 1;
+                } else {
+                    values.push(group_key[group_idx].clone());
+                    group_idx += 1;
+                }
+            }
+            let row = QueryRow::new(values);
+            let sort_keys = sort_keys_for_projected_only(&row, projections, columns, order_by)?;
+            push_projected_query_row(&mut projected, row, sort_keys, budget)?;
+        }
+        Ok(projected)
     }
-    Ok(projected)
 }
 
 #[cfg(feature = "opencypher")]
@@ -8605,9 +25736,60 @@ fn new_aggregate_accumulator(projection: &RowProjection) -> Result<AggregateAccu
         RowProjection::CountAll => AggregateAccumulator::CountAll(0),
         RowProjection::Aggregate { function, .. } => match function {
             RowAggregateFunction::Count => AggregateAccumulator::CountExpression(0),
-            RowAggregateFunction::Sum => AggregateAccumulator::Sum(0),
-            RowAggregateFunction::Avg => AggregateAccumulator::Avg { sum: 0, count: 0 },
+            RowAggregateFunction::CountDistinct => {
+                AggregateAccumulator::CountDistinct(BTreeSet::new())
+            }
+            RowAggregateFunction::Sum => AggregateAccumulator::Sum(NumericSum::default()),
+            RowAggregateFunction::Avg => AggregateAccumulator::Avg {
+                sum: NumericSum::default(),
+                count: 0,
+            },
+            RowAggregateFunction::SumDistinct
+            | RowAggregateFunction::AvgDistinct
+            | RowAggregateFunction::StDevDistinct
+            | RowAggregateFunction::StDevPDistinct => {
+                let plain = match function {
+                    RowAggregateFunction::SumDistinct => RowAggregateFunction::Sum,
+                    RowAggregateFunction::AvgDistinct => RowAggregateFunction::Avg,
+                    RowAggregateFunction::StDevDistinct => RowAggregateFunction::StDev,
+                    _ => RowAggregateFunction::StDevP,
+                };
+                AggregateAccumulator::Distinct {
+                    seen: BTreeSet::new(),
+                    inner: Box::new(new_aggregate_accumulator(&RowProjection::Aggregate {
+                        function: plain,
+                        expression: RowExpression::Literal(VertexPropertyValue::Bool(false)),
+                    })?),
+                }
+            }
+            RowAggregateFunction::Min => AggregateAccumulator::Min(None),
+            RowAggregateFunction::Max => AggregateAccumulator::Max(None),
             RowAggregateFunction::Collect => AggregateAccumulator::Collect(Vec::new()),
+            RowAggregateFunction::CollectDistinct => AggregateAccumulator::CollectDistinct {
+                seen: BTreeSet::new(),
+                values: Vec::new(),
+            },
+            RowAggregateFunction::StDev | RowAggregateFunction::StDevP => {
+                AggregateAccumulator::StDev {
+                    count: 0,
+                    mean: QueryFloat(0.0),
+                    squares: QueryFloat(0.0),
+                    population: *function == RowAggregateFunction::StDevP,
+                }
+            }
+            RowAggregateFunction::PercentileDisc
+            | RowAggregateFunction::PercentileCont
+            | RowAggregateFunction::PercentileDiscDistinct
+            | RowAggregateFunction::PercentileContDistinct => AggregateAccumulator::Percentile {
+                values: Vec::new(),
+                seen: function.is_distinct_percentile().then(BTreeSet::new),
+                percentile: None,
+                continuous: matches!(
+                    function,
+                    RowAggregateFunction::PercentileCont
+                        | RowAggregateFunction::PercentileContDistinct
+                ),
+            },
         },
         _ => {
             return Err(GraphError::UnsupportedQuery {
@@ -8616,6 +25798,66 @@ fn new_aggregate_accumulator(projection: &RowProjection) -> Result<AggregateAccu
             });
         }
     })
+}
+
+/// The value `count` and `count(DISTINCT)` see. A bare node variable counts by
+/// identity — Cypher's node equality — so the node needs no metadata, and the
+/// lowering does not hydrate it (`mark_node_hydration`): `count(x)` over 2,000
+/// neighbours decoded every neighbour's properties to throw them away.
+#[cfg(feature = "opencypher")]
+fn count_argument(row: &BindingRow, expression: &RowExpression) -> Result<Option<QueryValue>> {
+    if let RowExpression::Variable { binding } = expression {
+        let is_node = !row.scalars.contains_key(binding)
+            && !row.relationships.contains_key(binding)
+            && !row.null_relationships.contains(binding);
+        if is_node {
+            return Ok(row.get_optional(binding)?.map(QueryValue::VertexId));
+        }
+    }
+    expression_query_value(row, expression)
+}
+
+/// One non-null value into a `sum`, `avg`, `stDev` or `stDevP` accumulator.
+#[cfg(feature = "opencypher")]
+fn add_numeric_aggregate_value(
+    state: &mut AggregateAccumulator,
+    value: &VertexPropertyValue,
+) -> Result<()> {
+    match state {
+        AggregateAccumulator::Sum(sum) => sum.add(value, "sum"),
+        AggregateAccumulator::Avg { sum, count } => {
+            sum.add(value, "avg")?;
+            *count = count.saturating_add(1);
+            Ok(())
+        }
+        AggregateAccumulator::StDev {
+            count,
+            mean,
+            squares,
+            ..
+        } => {
+            let value = match value {
+                VertexPropertyValue::Integer(value) => *value as f64,
+                VertexPropertyValue::SignedInteger(value) => *value as f64,
+                VertexPropertyValue::Float(value) => value.0,
+                _ => {
+                    return Err(GraphError::UnsupportedQuery {
+                        dialect: "OpenCypher",
+                        feature: "stDev() and stDevP() take numbers (TypeError)".to_string(),
+                    })
+                }
+            };
+            *count += 1;
+            let delta = value - mean.0;
+            mean.0 += delta / *count as f64;
+            squares.0 += delta * (value - mean.0);
+            Ok(())
+        }
+        _ => Err(GraphError::UnsupportedQuery {
+            dialect: "OpenCypher",
+            feature: "aggregate state does not take a number".to_string(),
+        }),
+    }
 }
 
 #[cfg(feature = "opencypher")]
@@ -8635,41 +25877,83 @@ fn apply_aggregate_projection(
                 expression,
             },
         ) => {
-            if expression_query_value(row, expression)?.is_some() {
+            if count_argument(row, expression)?.is_some() {
                 *count = count.saturating_add(1);
             }
         }
         (
-            AggregateAccumulator::Sum(sum),
+            AggregateAccumulator::CountDistinct(seen),
             RowProjection::Aggregate {
-                function: RowAggregateFunction::Sum,
+                function: RowAggregateFunction::CountDistinct,
                 expression,
             },
         ) => {
-            if let Some(value) = aggregate_integer_value(row, expression, "sum")? {
-                *sum = sum.checked_add(u128::from(value)).ok_or_else(|| {
-                    GraphError::UnsupportedQuery {
-                        dialect: "OpenCypher",
-                        feature: "sum aggregate overflowed".to_string(),
-                    }
-                })?;
+            if let Some(value) = count_argument(row, expression)? {
+                seen.insert(equivalence_value(&value));
             }
         }
         (
-            AggregateAccumulator::Avg { sum, count },
+            state @ (AggregateAccumulator::Sum(_)
+            | AggregateAccumulator::Avg { .. }
+            | AggregateAccumulator::StDev { .. }),
             RowProjection::Aggregate {
-                function: RowAggregateFunction::Avg,
+                function:
+                    RowAggregateFunction::Sum
+                    | RowAggregateFunction::Avg
+                    | RowAggregateFunction::StDev
+                    | RowAggregateFunction::StDevP,
                 expression,
             },
         ) => {
-            if let Some(value) = aggregate_integer_value(row, expression, "avg")? {
-                *sum = sum.checked_add(u128::from(value)).ok_or_else(|| {
-                    GraphError::UnsupportedQuery {
-                        dialect: "OpenCypher",
-                        feature: "avg aggregate overflowed".to_string(),
-                    }
-                })?;
-                *count = count.saturating_add(1);
+            if let RowScalarValue::Value(value) = eval_row_expression(row, expression)? {
+                add_numeric_aggregate_value(state, &value)?;
+            }
+        }
+        (
+            AggregateAccumulator::Distinct { seen, inner },
+            RowProjection::Aggregate {
+                function:
+                    RowAggregateFunction::SumDistinct
+                    | RowAggregateFunction::AvgDistinct
+                    | RowAggregateFunction::StDevDistinct
+                    | RowAggregateFunction::StDevPDistinct,
+                expression,
+            },
+        ) => {
+            if let RowScalarValue::Value(value) = eval_row_expression(row, expression)? {
+                if seen.insert(equivalence_value(&QueryValue::Property(value.clone()))) {
+                    add_numeric_aggregate_value(inner, &value)?;
+                }
+            }
+        }
+        (
+            AggregateAccumulator::Min(best),
+            RowProjection::Aggregate {
+                function: RowAggregateFunction::Min,
+                expression,
+            },
+        ) => {
+            if let Some(value) = expression_query_value(row, expression)? {
+                if best.as_ref().is_none_or(|best| {
+                    compare_query_values(&value, best) == std::cmp::Ordering::Less
+                }) {
+                    *best = Some(value);
+                }
+            }
+        }
+        (
+            AggregateAccumulator::Max(best),
+            RowProjection::Aggregate {
+                function: RowAggregateFunction::Max,
+                expression,
+            },
+        ) => {
+            if let Some(value) = expression_query_value(row, expression)? {
+                if best.as_ref().is_none_or(|best| {
+                    compare_query_values(&value, best) == std::cmp::Ordering::Greater
+                }) {
+                    *best = Some(value);
+                }
             }
         }
         (
@@ -8683,6 +25967,69 @@ fn apply_aggregate_projection(
                 values.push(value);
             }
         }
+        (
+            AggregateAccumulator::Percentile {
+                values,
+                seen,
+                percentile,
+                ..
+            },
+            RowProjection::Aggregate {
+                function:
+                    RowAggregateFunction::PercentileDisc
+                    | RowAggregateFunction::PercentileCont
+                    | RowAggregateFunction::PercentileDiscDistinct
+                    | RowAggregateFunction::PercentileContDistinct,
+                expression: RowExpression::List(arguments),
+            },
+        ) if arguments.len() == 2 => {
+            if let RowScalarValue::Value(value) = eval_row_expression(row, &arguments[0])? {
+                if !matches!(
+                    value,
+                    VertexPropertyValue::Integer(_)
+                        | VertexPropertyValue::SignedInteger(_)
+                        | VertexPropertyValue::Float(_)
+                ) {
+                    return Err(GraphError::UnsupportedQuery {
+                        dialect: "OpenCypher",
+                        feature: "percentileDisc() and percentileCont() take numbers (TypeError)"
+                            .to_string(),
+                    });
+                }
+                if percentile.is_none() {
+                    let p = match eval_row_expression(row, &arguments[1])? {
+                        RowScalarValue::Value(p) => Some(p),
+                        _ => None,
+                    };
+                    *percentile = Some(QueryFloat(crate::query::opencypher::percentile_in_range(
+                        p.as_ref(),
+                        "ArgumentError",
+                    )?));
+                }
+                let fresh = match seen {
+                    Some(seen) => {
+                        seen.insert(equivalence_value(&QueryValue::Property(value.clone())))
+                    }
+                    None => true,
+                };
+                if fresh {
+                    values.push(value);
+                }
+            }
+        }
+        (
+            AggregateAccumulator::CollectDistinct { seen, values },
+            RowProjection::Aggregate {
+                function: RowAggregateFunction::CollectDistinct,
+                expression,
+            },
+        ) => {
+            if let Some(value) = expression_query_value(row, expression)? {
+                if seen.insert(equivalence_value(&value)) {
+                    values.push(value);
+                }
+            }
+        }
         _ => {
             return Err(GraphError::UnsupportedQuery {
                 dialect: "OpenCypher",
@@ -8694,41 +26041,133 @@ fn apply_aggregate_projection(
 }
 
 #[cfg(feature = "opencypher")]
-fn aggregate_integer_value(
-    row: &BindingRow,
-    expression: &RowExpression,
-    function: &str,
-) -> Result<Option<u64>> {
-    match eval_row_expression(row, expression)? {
-        RowScalarValue::Missing => Ok(None),
-        RowScalarValue::Value(VertexPropertyValue::Integer(value)) => Ok(Some(value)),
-        RowScalarValue::Value(_) => Err(GraphError::UnsupportedQuery {
-            dialect: "OpenCypher",
-            feature: format!("{function} aggregate requires integer values"),
-        }),
-    }
-}
-
-#[cfg(feature = "opencypher")]
 fn finalize_aggregate(state: &AggregateAccumulator) -> Result<QueryValue> {
     Ok(match state {
         AggregateAccumulator::CountAll(count) | AggregateAccumulator::CountExpression(count) => {
             QueryValue::Count(*count)
         }
-        AggregateAccumulator::Sum(sum) => {
-            QueryValue::Property(VertexPropertyValue::Integer((*sum).try_into().map_err(
-                |_| GraphError::UnsupportedQuery {
-                    dialect: "OpenCypher",
-                    feature: "sum aggregate exceeds u64 result range".to_string(),
+        AggregateAccumulator::CountDistinct(seen) => QueryValue::Count(seen.len() as u64),
+        // Past the 64-bit range an integer sum becomes a float, as in Neo4j;
+        // as an integer it could reach 2^64 (no client reads that) or fail.
+        AggregateAccumulator::Sum(NumericSum {
+            duration: Some(duration),
+            ..
+        }) => QueryValue::Property(VertexPropertyValue::Duration(*duration)),
+        AggregateAccumulator::Sum(sum) => match (sum.float, i64::try_from(sum.integer)) {
+            (Some(_), _) => QueryValue::Float(QueryFloat(sum.total())),
+            (None, Ok(value)) if value >= 0 => {
+                QueryValue::Property(VertexPropertyValue::Integer(value as u64))
+            }
+            (None, Ok(value)) => QueryValue::Property(VertexPropertyValue::SignedInteger(value)),
+            (None, Err(_)) => QueryValue::Float(QueryFloat(sum.integer as f64)),
+        },
+        AggregateAccumulator::Distinct { inner, .. } => finalize_aggregate(inner)?,
+        AggregateAccumulator::Avg { count: 0, .. } => QueryValue::Null,
+        // `DurationValue.div`: each unit divided, fractions spilt downwards.
+        AggregateAccumulator::Avg {
+            sum:
+                NumericSum {
+                    duration: Some(duration),
+                    ..
                 },
-            )?))
-        }
-        AggregateAccumulator::Avg { sum: _, count: 0 } => QueryValue::Null,
+            count,
+        } => QueryValue::Property(VertexPropertyValue::Duration(
+            duration
+                .divide(*count as f64)
+                .ok_or_else(|| GraphError::UnsupportedQuery {
+                    dialect: "OpenCypher",
+                    feature: "avg aggregate overflowed a duration (ArithmeticError)".to_string(),
+                })?,
+        )),
         AggregateAccumulator::Avg { sum, count } => {
-            QueryValue::Float(QueryFloat(*sum as f64 / *count as f64))
+            QueryValue::Float(QueryFloat(sum.total() / *count as f64))
         }
-        AggregateAccumulator::Collect(values) => QueryValue::List(values.clone()),
+        AggregateAccumulator::Min(best) | AggregateAccumulator::Max(best) => {
+            best.clone().unwrap_or(QueryValue::Null)
+        }
+        AggregateAccumulator::Collect(values)
+        | AggregateAccumulator::CollectDistinct { values, .. } => QueryValue::List(values.clone()),
+        // Neo4j: null over no values, 0.0 for fewer than the divisor needs.
+        AggregateAccumulator::StDev { count: 0, .. } => QueryValue::Null,
+        AggregateAccumulator::StDev {
+            count,
+            squares,
+            population,
+            ..
+        } => {
+            let divisor = if *population {
+                *count
+            } else {
+                count.saturating_sub(1)
+            };
+            QueryValue::Float(QueryFloat(if divisor == 0 {
+                0.0
+            } else {
+                (squares.0 / divisor as f64).sqrt()
+            }))
+        }
+        AggregateAccumulator::Percentile {
+            values,
+            percentile,
+            continuous,
+            ..
+        } => match percentile {
+            None => QueryValue::Null,
+            Some(p) => percentile_of(values, p.0, *continuous),
+        },
     })
+}
+
+/// Neo4j's percentiles over the numbers seen, sorted as Neo4j sorts them:
+/// stably by their double value (`Double.compare`), so 2^63 - 1 and
+/// 2^63 - 2, one double, keep the order they came in. `percentileDisc` the value at
+/// `p * n` (one lower on a whole index past 0), `percentileCont` the value
+/// at `p * (n - 1)` or, between two, their interpolation as a float. A value
+/// read off whole keeps its type.
+#[cfg(feature = "opencypher")]
+fn percentile_of(values: &[VertexPropertyValue], p: f64, continuous: bool) -> QueryValue {
+    let as_f64 = |value: &VertexPropertyValue| match value {
+        VertexPropertyValue::Integer(value) => *value as f64,
+        VertexPropertyValue::SignedInteger(value) => *value as f64,
+        VertexPropertyValue::Float(value) => value.0,
+        _ => f64::NAN,
+    };
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|left, right| as_f64(left).total_cmp(&as_f64(right)));
+    let count = sorted.len();
+    if count == 0 {
+        return QueryValue::Null;
+    }
+    if !continuous {
+        let float_index = p * count as f64;
+        let index = float_index as usize;
+        let index = if float_index == index as f64 && index != 0 {
+            index - 1
+        } else {
+            index
+        };
+        return QueryValue::from_property(sorted[index.min(count - 1)].clone());
+    }
+    if count == 1 {
+        return QueryValue::from_property(sorted[0].clone());
+    }
+    let float_index = p * (count - 1) as f64;
+    let floor = float_index as usize;
+    let ceil = float_index.ceil() as usize;
+    if ceil == floor || floor == count - 1 {
+        return QueryValue::from_property(sorted[floor].clone());
+    }
+    QueryValue::Float(QueryFloat(
+        as_f64(&sorted[floor]) * (ceil as f64 - float_index)
+            + as_f64(&sorted[ceil]) * (float_index - floor as f64),
+    ))
+}
+
+/// A node's `id` property: its identity, unless a general CREATE assigned
+/// that identity (the node was created without an `id`, so it has none).
+#[cfg(feature = "opencypher")]
+fn id_property(vertex_id: VertexId) -> Option<VertexId> {
+    (vertex_id < crate::query::opencypher::AUTO_VERTEX_ID_BASE).then_some(vertex_id)
 }
 
 #[cfg(feature = "opencypher")]
@@ -8737,16 +26176,15 @@ fn project_single_binding_value(
     projection: &RowProjection,
 ) -> Result<QueryValue> {
     match projection {
-        RowProjection::NodeId { binding } => Ok(match row.get_optional(binding)? {
-            Some(value) => QueryValue::VertexId(value),
-            None => QueryValue::Null,
-        }),
+        RowProjection::NodeId { binding } => node_id_value(row, binding),
         RowProjection::Property { binding, property } => {
             Ok(match binding_property(row, binding, property)? {
-                Some(value) => QueryValue::Property(value),
+                Some(value) => QueryValue::from_property(value),
                 None => QueryValue::Null,
             })
         }
+        RowProjection::Variable { binding } => row.variable_value(binding),
+        RowProjection::Expression { expression } => eval_query_value(row, expression),
         RowProjection::CountAll | RowProjection::Aggregate { .. } => {
             Err(GraphError::UnsupportedQuery {
                 dialect: "OpenCypher",
@@ -8761,13 +26199,236 @@ fn expression_query_value(
     row: &BindingRow,
     expression: &RowExpression,
 ) -> Result<Option<QueryValue>> {
-    Ok(match expression {
-        RowExpression::NodeId { binding } => row.get_optional(binding)?.map(QueryValue::VertexId),
-        RowExpression::Property { binding, property } => {
-            binding_property(row, binding, property)?.map(QueryValue::Property)
-        }
-        RowExpression::Literal(value) => Some(QueryValue::Property(value.clone())),
+    Ok(match eval_query_value(row, expression)? {
+        QueryValue::Null => None,
+        value => Some(value),
     })
+}
+
+/// An expression's value in a row; null when what it reads is missing.
+#[cfg(feature = "opencypher")]
+fn eval_query_value(row: &BindingRow, expression: &RowExpression) -> Result<QueryValue> {
+    Ok(match expression {
+        RowExpression::NodeId { binding } if row.scalars.contains_key(binding) => {
+            RowFunction::Field.apply(&[
+                row.scalars
+                    .get(binding)
+                    .cloned()
+                    .unwrap_or(QueryValue::Null),
+                QueryValue::Property(VertexPropertyValue::String("id".to_string())),
+            ])?
+        }
+        RowExpression::NodeId { binding } => node_id_value(row, binding)?,
+        // A map's entry may be a node or a list, not only a property value;
+        // `m.id` of a map is its entry, not a node id.
+        RowExpression::Property { binding, property } if row.scalars.contains_key(binding) => {
+            RowFunction::Field.apply(&[
+                row.scalars
+                    .get(binding)
+                    .cloned()
+                    .unwrap_or(QueryValue::Null),
+                QueryValue::Property(VertexPropertyValue::String(property.clone())),
+            ])?
+        }
+        RowExpression::Property { binding, property } => binding_property(row, binding, property)?
+            .map_or(QueryValue::Null, QueryValue::from_property),
+        RowExpression::Literal(value) => QueryValue::Property(value.clone()),
+        RowExpression::Variable { binding } => row.variable_value(binding)?,
+        RowExpression::Function {
+            function: function @ (RowFunction::StartNode | RowFunction::EndNode),
+            arguments,
+        } => {
+            let [argument] = arguments.as_slice() else {
+                return Err(GraphError::UnsupportedQuery {
+                    dialect: "OpenCypher",
+                    feature: "startNode()/endNode() take one relationship".to_string(),
+                });
+            };
+            match eval_query_value(row, argument)? {
+                QueryValue::Null => QueryValue::Null,
+                QueryValue::Relationship(relationship) => {
+                    let id = if matches!(function, RowFunction::StartNode) {
+                        relationship.src
+                    } else {
+                        relationship.dst
+                    };
+                    // The row binds the node (the relationship's pattern end).
+                    // Every binding of it holds a record of the same vertex at
+                    // one snapshot, a partial (projected) one a subset of the
+                    // whole: the one with the most properties is the whole.
+                    let binding = row
+                        .values
+                        .iter()
+                        .filter(|(binding, vertex)| {
+                            *vertex == id && row.metadata.contains_key(binding)
+                        })
+                        .max_by_key(|(binding, _)| {
+                            row.metadata
+                                .get(binding)
+                                .map_or(0, |metadata| metadata.properties.len())
+                        })
+                        .map(|(binding, _)| binding.clone())
+                        .ok_or_else(|| GraphError::UnsupportedQuery {
+                            dialect: "OpenCypher",
+                            feature: "startNode()/endNode() of a relationship whose node \
+                                      the pattern does not bind"
+                                .to_string(),
+                        })?;
+                    row.variable_value(&binding)?
+                }
+                _ => {
+                    return Err(GraphError::UnsupportedQuery {
+                        dialect: "OpenCypher",
+                        feature: "startNode()/endNode() need a relationship (TypeError)"
+                            .to_string(),
+                    })
+                }
+            }
+        }
+        RowExpression::Function {
+            function,
+            arguments,
+        } => function.apply(
+            &arguments
+                .iter()
+                .map(|argument| eval_query_value(row, argument))
+                .collect::<Result<Vec<_>>>()?,
+        )?,
+        RowExpression::Arithmetic { op, left, right } => op.apply(
+            &eval_query_value(row, left)?,
+            &eval_query_value(row, right)?,
+        )?,
+        RowExpression::Case { branches, default } => {
+            for (condition, value) in branches {
+                if row_predicate_truth(row, condition)? == Some(true) {
+                    return eval_query_value(row, value);
+                }
+            }
+            match default {
+                Some(default) => eval_query_value(row, default)?,
+                None => QueryValue::Null,
+            }
+        }
+        RowExpression::List(elements) => QueryValue::List(
+            elements
+                .iter()
+                .map(|element| eval_query_value(row, element))
+                .collect::<Result<_>>()?,
+        ),
+        RowExpression::Map(entries) => QueryValue::Map(
+            entries
+                .iter()
+                .map(|(key, value)| Ok((key.clone(), eval_query_value(row, value)?)))
+                .collect::<Result<_>>()?,
+        ),
+        RowExpression::ListComprehension { key, .. } if row.scalars.contains_key(key) => {
+            row.scalars.get(key).cloned().unwrap_or(QueryValue::Null)
+        }
+        RowExpression::ListComprehension {
+            variable,
+            list,
+            predicate,
+            map,
+            ..
+        } => {
+            let elements = match eval_query_value(row, list)? {
+                QueryValue::Null => return Ok(QueryValue::Null),
+                QueryValue::List(elements) => elements,
+                _ => {
+                    return Err(GraphError::UnsupportedQuery {
+                        dialect: "OpenCypher",
+                        feature: "a list comprehension needs a list".to_string(),
+                    })
+                }
+            };
+            let mut kept = Vec::with_capacity(elements.len());
+            for element in elements {
+                let mut scope = row.clone();
+                scope.bind_value(variable.clone(), element.clone());
+                if let Some(predicate) = predicate {
+                    if row_predicate_truth(&scope, predicate)? != Some(true) {
+                        continue;
+                    }
+                }
+                kept.push(match map {
+                    Some(map) => eval_query_value(&scope, map)?,
+                    None => element,
+                });
+            }
+            QueryValue::List(kept)
+        }
+        RowExpression::Reduce {
+            accumulator,
+            init,
+            variable,
+            list,
+            step,
+        } => {
+            let elements = match eval_query_value(row, list)? {
+                QueryValue::Null => return Ok(QueryValue::Null),
+                QueryValue::List(elements) => elements,
+                _ => {
+                    return Err(GraphError::UnsupportedQuery {
+                        dialect: "OpenCypher",
+                        feature: "reduce() needs a list (TypeError)".to_string(),
+                    })
+                }
+            };
+            let mut value = eval_query_value(row, init)?;
+            for element in elements {
+                let mut scope = row.clone();
+                scope.bind_value(accumulator.clone(), value);
+                scope.bind_value(variable.clone(), element);
+                value = eval_query_value(&scope, step)?;
+            }
+            value
+        }
+    })
+}
+
+/// Cypher's `=` on whole values: `None` (null) when either side is null or a
+/// null decides a list or map; nodes by identity; numbers across wrappers.
+#[cfg(feature = "opencypher")]
+fn cypher_values_equal(left: &QueryValue, right: &QueryValue) -> Option<bool> {
+    let all = |pairs: &mut dyn Iterator<Item = Option<bool>>| {
+        let mut unknown = false;
+        for equal in pairs {
+            match equal {
+                Some(false) => return Some(false),
+                None => unknown = true,
+                Some(true) => {}
+            }
+        }
+        (!unknown).then_some(true)
+    };
+    match (left, right) {
+        (QueryValue::Null, _) | (_, QueryValue::Null) => None,
+        (QueryValue::Node(left), QueryValue::Node(right)) => Some(left.id == right.id),
+        (QueryValue::Relationship(left), QueryValue::Relationship(right)) => Some(left == right),
+        (QueryValue::Path(left), QueryValue::Path(right)) => Some(left == right),
+        (QueryValue::List(left), QueryValue::List(right)) => {
+            if left.len() != right.len() {
+                return Some(false);
+            }
+            all(&mut left
+                .iter()
+                .zip(right)
+                .map(|(left, right)| cypher_values_equal(left, right)))
+        }
+        (QueryValue::Map(left), QueryValue::Map(right)) => {
+            if !left.keys().eq(right.keys()) {
+                return Some(false);
+            }
+            all(&mut left
+                .values()
+                .zip(right.values())
+                .map(|(left, right)| cypher_values_equal(left, right)))
+        }
+        _ => match (scalar_property(left), scalar_property(right)) {
+            (Some(left), Some(right)) => Some(vertex_property_values_equal(&left, &right)),
+            _ => Some(false),
+        },
+    }
 }
 
 #[cfg(feature = "opencypher")]
@@ -8778,19 +26439,38 @@ fn sort_keys_for_row(
     order_by: &[RowSort],
 ) -> Result<Vec<QueryValue>> {
     let mut keys = Vec::with_capacity(order_by.len());
+    // An expression may name RETURN's aliases as well as the variables
+    // (`ORDER BY toInteger(personId)`): it reads a copy of the row that binds
+    // each projected column, aliases winning as in Cypher.
+    let mut with_columns = None;
     for sort in order_by {
         keys.push(match &sort.expression {
-            RowSortExpression::NodeId { binding } => match binding_row.get_optional(binding)? {
-                Some(value) => QueryValue::VertexId(value),
-                None => QueryValue::Null,
-            },
+            RowSortExpression::Expression { expression } if !columns.is_empty() => {
+                let scope = with_columns.get_or_insert_with(|| {
+                    let mut scope = binding_row.clone();
+                    for (column, value) in columns.iter().zip(&row.values) {
+                        scope.bind_value(column.name.clone(), value.clone());
+                    }
+                    scope
+                });
+                eval_query_value(scope, expression)?
+            }
+            RowSortExpression::NodeId { binding } => node_id_value(binding_row, binding)?,
             RowSortExpression::Property { binding, property } => {
                 match binding_property(binding_row, binding, property)? {
                     Some(value) => QueryValue::Property(value),
                     None => QueryValue::Null,
                 }
             }
+            RowSortExpression::Column { name }
+                if !columns.iter().any(|column| column.name == *name) =>
+            {
+                binding_row.variable_value(name)?
+            }
             RowSortExpression::Column { name } => projected_column_value(row, columns, name)?,
+            RowSortExpression::Expression { expression } => {
+                eval_query_value(binding_row, expression)?
+            }
             RowSortExpression::CountAll => {
                 return Err(GraphError::UnsupportedQuery {
                     dialect: "OpenCypher",
@@ -8805,6 +26485,7 @@ fn sort_keys_for_row(
 #[cfg(feature = "opencypher")]
 fn sort_keys_for_projected_only(
     row: &QueryRow,
+    projections: &[RowProjection],
     columns: &[QueryColumn],
     order_by: &[RowSort],
 ) -> Result<Vec<QueryValue>> {
@@ -8825,21 +26506,78 @@ fn sort_keys_for_projected_only(
                 };
                 value.clone()
             }
-            RowSortExpression::NodeId { .. } => {
-                return Err(GraphError::UnsupportedQuery {
-                    dialect: "OpenCypher",
-                    feature: "aggregate ORDER BY cannot reference row variables".to_string(),
-                });
+            RowSortExpression::NodeId { binding } => {
+                projected_sort_key(row, projections, columns, &sort.expression, binding, "id")?
             }
-            RowSortExpression::Property { .. } => {
-                return Err(GraphError::UnsupportedQuery {
-                    dialect: "OpenCypher",
-                    feature: "aggregate ORDER BY cannot reference row properties".to_string(),
-                });
+            RowSortExpression::Property { binding, property } => projected_sort_key(
+                row,
+                projections,
+                columns,
+                &sort.expression,
+                binding,
+                property,
+            )?,
+            expression @ RowSortExpression::Expression { .. } => {
+                match projections.iter().position(|projection| {
+                    row_projection_matches_sort_expression(projection, expression)
+                }) {
+                    Some(index) => row.values[index].clone(),
+                    // Over the aggregate row's columns:
+                    // `ORDER BY toInteger(personId)` after `… AS personId`.
+                    None => {
+                        let RowSortExpression::Expression { expression } = expression else {
+                            unreachable!("matched as an expression sort")
+                        };
+                        eval_query_value(
+                            &BindingRow::from_with_columns(columns, row.values.clone()),
+                            expression,
+                        )?
+                    }
+                }
             }
         });
     }
     Ok(keys)
+}
+
+/// An aggregate row's `ORDER BY m.name`: the projected `m.name`, or the
+/// property of an `m` the row projects whole.
+#[cfg(feature = "opencypher")]
+fn projected_sort_key(
+    row: &QueryRow,
+    projections: &[RowProjection],
+    columns: &[QueryColumn],
+    expression: &RowSortExpression,
+    binding: &str,
+    property: &str,
+) -> Result<QueryValue> {
+    if let Some(index) = projections
+        .iter()
+        .position(|projection| row_projection_matches_sort_expression(projection, expression))
+    {
+        return Ok(row.values[index].clone());
+    }
+    let properties = match columns
+        .iter()
+        .position(|column| column.name == *binding)
+        .map(|index| &row.values[index])
+    {
+        Some(QueryValue::Node(node)) => &node.properties,
+        Some(QueryValue::Relationship(relationship)) => &relationship.properties,
+        Some(QueryValue::Null) => return Ok(QueryValue::Null),
+        _ => {
+            return Err(GraphError::UnsupportedQuery {
+                dialect: "OpenCypher",
+                feature: format!(
+                    "aggregate ORDER BY {binding}.{property} needs {binding} or {binding}.{property} projected"
+                ),
+            })
+        }
+    };
+    Ok(properties
+        .get(property)
+        .cloned()
+        .map_or(QueryValue::Null, QueryValue::from_property))
 }
 
 #[cfg(feature = "opencypher")]
@@ -8869,8 +26607,18 @@ fn compare_projected_rows(
     right: &ProjectedQueryRow,
     order_by: &[RowSort],
 ) -> std::cmp::Ordering {
+    compare_sort_keys(&left.sort_keys, &right.sort_keys, order_by)
+}
+
+/// `compare_projected_rows` on the sort keys alone.
+#[cfg(feature = "opencypher")]
+fn compare_sort_keys(
+    left: &[QueryValue],
+    right: &[QueryValue],
+    order_by: &[RowSort],
+) -> std::cmp::Ordering {
     for (idx, sort) in order_by.iter().enumerate() {
-        let ordering = compare_query_values(&left.sort_keys[idx], &right.sort_keys[idx]);
+        let ordering = compare_query_values(&left[idx], &right[idx]);
         let ordering = if sort.ascending {
             ordering
         } else {
@@ -8896,15 +26644,6 @@ struct EncodedPropertyIndexScan<'a> {
 #[cfg(feature = "opencypher")]
 fn compare_query_values(left: &QueryValue, right: &QueryValue) -> std::cmp::Ordering {
     match (left, right) {
-        (QueryValue::Null, QueryValue::Null) => std::cmp::Ordering::Equal,
-        (QueryValue::VertexId(left), QueryValue::VertexId(right))
-        | (QueryValue::VertexId(left), QueryValue::Count(right))
-        | (QueryValue::Count(left), QueryValue::VertexId(right))
-        | (QueryValue::Count(left), QueryValue::Count(right)) => left.cmp(right),
-        (QueryValue::Float(left), QueryValue::Float(right)) => left.cmp(right),
-        (QueryValue::Property(left), QueryValue::Property(right)) => {
-            compare_vertex_property_order(left, right)
-        }
         (QueryValue::List(left), QueryValue::List(right)) => {
             for (left, right) in left.iter().zip(right.iter()) {
                 let ordering = compare_query_values(left, right);
@@ -8915,9 +26654,97 @@ fn compare_query_values(left: &QueryValue, right: &QueryValue) -> std::cmp::Orde
             left.len().cmp(&right.len())
         }
         (QueryValue::Path(left), QueryValue::Path(right)) => left.cmp(right),
-        (QueryValue::Bool(left), QueryValue::Bool(right)) => left.cmp(right),
-        _ => query_value_rank(left).cmp(&query_value_rank(right)),
+        (QueryValue::Node(left), QueryValue::Node(right)) => left.id.cmp(&right.id),
+        (QueryValue::Relationship(left), QueryValue::Relationship(right)) => left.cmp(right),
+        (QueryValue::Map(left), QueryValue::Map(right)) => {
+            for ((left_key, left), (right_key, right)) in left.iter().zip(right.iter()) {
+                let ordering = left_key
+                    .cmp(right_key)
+                    .then_with(|| compare_query_values(left, right));
+                if ordering != std::cmp::Ordering::Equal {
+                    return ordering;
+                }
+            }
+            left.len().cmp(&right.len())
+        }
+        _ => match (scalar_property(left), scalar_property(right)) {
+            (Some(left), Some(right)) => compare_vertex_property_order(&left, &right),
+            _ => query_value_rank(left).cmp(&query_value_rank(right)),
+        },
     }
+}
+
+/// A scalar as the property value it orders and compares like, so an id, a
+/// count and a numeric property meet as numbers, not as different wrappers.
+#[cfg(feature = "opencypher")]
+fn scalar_property(value: &QueryValue) -> Option<std::borrow::Cow<'_, VertexPropertyValue>> {
+    use std::borrow::Cow;
+    match value {
+        QueryValue::VertexId(value) | QueryValue::Count(value) => {
+            Some(Cow::Owned(VertexPropertyValue::Integer(*value)))
+        }
+        QueryValue::Float(value) => Some(Cow::Owned(VertexPropertyValue::Float(*value))),
+        QueryValue::Bool(value) => Some(Cow::Owned(VertexPropertyValue::Bool(*value))),
+        QueryValue::Property(value) => Some(Cow::Borrowed(value)),
+        QueryValue::Null
+        | QueryValue::List(_)
+        | QueryValue::Path(_)
+        | QueryValue::Node(_)
+        | QueryValue::Relationship(_)
+        | QueryValue::Map(_) => None,
+    }
+}
+
+/// Cypher equivalence, for DISTINCT, UNION, grouping and equi-joins: equal
+/// numbers are one value whichever wrapper holds them (`1`, `1.0`, an id of
+/// 1). A NaN equals nothing, itself included, as in Neo4j (each is its own
+/// DISTINCT value and group, and joins nothing): every one becomes a NaN no
+/// other key carries.
+#[cfg(feature = "opencypher")]
+fn equivalence_key(values: &[QueryValue]) -> Vec<QueryValue> {
+    values.iter().map(equivalence_value).collect()
+}
+
+#[cfg(feature = "opencypher")]
+fn equivalence_value(value: &QueryValue) -> QueryValue {
+    let Some(property) = scalar_property(value) else {
+        return match value {
+            QueryValue::List(values) => {
+                QueryValue::List(values.iter().map(equivalence_value).collect())
+            }
+            QueryValue::Map(values) => QueryValue::Map(
+                values
+                    .iter()
+                    .map(|(key, value)| (key.clone(), equivalence_value(value)))
+                    .collect(),
+            ),
+            _ => value.clone(),
+        };
+    };
+    QueryValue::Property(match property.into_owned() {
+        VertexPropertyValue::SignedInteger(value) => VertexPropertyValue::from_i64(value),
+        VertexPropertyValue::Float(value) if value.0.is_nan() => {
+            VertexPropertyValue::Float(QueryFloat(unique_nan()))
+        }
+        VertexPropertyValue::Float(value) => match VertexPropertyValue::exact_u64_from_f64(value.0)
+        {
+            Some(integer) => VertexPropertyValue::Integer(integer),
+            None => VertexPropertyValue::exact_i64_from_f64(value.0).map_or(
+                VertexPropertyValue::Float(value),
+                VertexPropertyValue::from_i64,
+            ),
+        },
+        other => other,
+    })
+}
+
+/// A NaN whose payload no earlier call gave (51 bits: unique for 2^51
+/// calls), for `equivalence_value`, which never keeps a NaN it was given.
+#[cfg(feature = "opencypher")]
+fn unique_nan() -> f64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let payload = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & ((1 << 51) - 1);
+    f64::from_bits(0x7ff8_0000_0000_0000 | payload)
 }
 
 #[cfg(feature = "opencypher")]
@@ -8925,42 +26752,61 @@ fn compare_vertex_property_order(
     left: &VertexPropertyValue,
     right: &VertexPropertyValue,
 ) -> std::cmp::Ordering {
+    // A stored list orders as the list of values it is.
+    if let (VertexPropertyValue::List(_), VertexPropertyValue::List(_)) = (left, right) {
+        return compare_query_values(
+            &QueryValue::from_property(left.clone()),
+            &QueryValue::from_property(right.clone()),
+        );
+    }
     if let Some(ordering) = numeric_property_order(left, right) {
-        return ordering;
+        // Among equal numbers Neo4j sorts -0.0 first, before 0 and 0.0;
+        // the rest tie (1 and 1.0 keep their order, or the next key decides).
+        // Only ordering: `-0.0 = 0.0` still holds.
+        let negative_zero = |value: &VertexPropertyValue| matches!(value, VertexPropertyValue::Float(f) if f.0 == 0.0 && f.0.is_sign_negative());
+        return ordering.then_with(|| negative_zero(right).cmp(&negative_zero(left)));
     }
     match (left, right) {
         (VertexPropertyValue::Bool(left), VertexPropertyValue::Bool(right)) => left.cmp(right),
         (VertexPropertyValue::String(left), VertexPropertyValue::String(right)) => left.cmp(right),
-        _ => vertex_property_rank(left).cmp(&vertex_property_rank(right)),
+        (VertexPropertyValue::Duration(left), VertexPropertyValue::Duration(right)) => {
+            left.cmp(right)
+        }
+        _ => crate::core::temporal::compare(left, right)
+            .unwrap_or_else(|| vertex_property_rank(left).cmp(&vertex_property_rank(right))),
     }
 }
 
+/// Cypher's ascending orderability across types: MAP < NODE < RELATIONSHIP <
+/// LIST < PATH < DATETIME < LOCAL DATETIME < DATE < TIME < LOCAL TIME <
+/// DURATION < STRING < BOOLEAN < NUMBER, nulls last.
 #[cfg(feature = "opencypher")]
 fn query_value_rank(value: &QueryValue) -> u8 {
     match value {
-        QueryValue::Bool(_) => 1,
-        QueryValue::VertexId(_) | QueryValue::Count(_) => 2,
-        QueryValue::Float(_) => 3,
-        QueryValue::Property(value) => 4 + vertex_property_rank(value),
-        QueryValue::List(_) => 8,
-        QueryValue::Path(_) => 9,
+        QueryValue::Map(_) => 0,
+        QueryValue::Node(_) => 1,
+        QueryValue::Relationship(_) => 2,
+        QueryValue::List(_) => 3,
+        QueryValue::Path(_) => 4,
         QueryValue::Null => u8::MAX,
+        scalar => 5 + scalar_property(scalar).map_or(0, |value| vertex_property_rank(&value)),
     }
 }
 
 #[cfg(feature = "opencypher")]
 fn vertex_property_rank(value: &VertexPropertyValue) -> u8 {
     match value {
-        VertexPropertyValue::Bool(_) => 0,
+        VertexPropertyValue::String(_) => 6,
+        VertexPropertyValue::Bool(_) => 7,
         VertexPropertyValue::Integer(_)
         | VertexPropertyValue::SignedInteger(_)
-        | VertexPropertyValue::Float(_) => 1,
-        VertexPropertyValue::String(_) => 2,
+        | VertexPropertyValue::Float(_) => 8,
+        temporal => crate::core::temporal::rank(temporal).unwrap_or(0),
     }
 }
 
 #[cfg(feature = "opencypher")]
-fn equivalent_property_index_keys(value: &VertexPropertyValue) -> Vec<String> {
+pub(crate) fn equivalent_property_index_keys(value: &VertexPropertyValue) -> Vec<String> {
     let mut keys = BTreeSet::new();
     keys.insert(encode_vertex_property_value_key(value));
     match value {
@@ -8992,9 +26838,154 @@ fn equivalent_property_index_keys(value: &VertexPropertyValue) -> Vec<String> {
                 ));
             }
         }
-        VertexPropertyValue::Bool(_) | VertexPropertyValue::String(_) => {}
+        _ => {}
     }
     keys.into_iter().collect()
+}
+
+/// The unsigned integers that can satisfy `bound`, as an inclusive interval
+/// widened by one at float bounds (the WHERE re-checks), or `None`.
+#[cfg(feature = "opencypher")]
+fn unsigned_interval(bound: &RowRangeBound) -> Option<(u64, u64)> {
+    let (lo, hi) = match (&bound.value, bound.lower, bound.inclusive) {
+        (VertexPropertyValue::Integer(v), true, true) => (*v, u64::MAX),
+        (VertexPropertyValue::Integer(v), true, false) => (v.checked_add(1)?, u64::MAX),
+        (VertexPropertyValue::Integer(v), false, true) => (0, *v),
+        (VertexPropertyValue::Integer(v), false, false) => (0, v.checked_sub(1)?),
+        (VertexPropertyValue::SignedInteger(_), true, _) => (0, u64::MAX),
+        (VertexPropertyValue::SignedInteger(_), false, _) => return None,
+        (VertexPropertyValue::Float(f), true, _) => {
+            let f = f.0;
+            if f.is_nan() || f >= u64::MAX as f64 {
+                return None;
+            }
+            ((f.floor().max(0.0) as u64).saturating_sub(1), u64::MAX)
+        }
+        (VertexPropertyValue::Float(f), false, _) => {
+            let f = f.0;
+            if f.is_nan() || f < 0.0 {
+                return None;
+            }
+            (0, (f.ceil() as u64).saturating_add(1))
+        }
+        _ => return None,
+    };
+    (lo <= hi).then_some((lo, hi))
+}
+
+/// The negative signed integers that can satisfy `bound`, inclusive and
+/// widened as `unsigned_interval` is. Non-negative values are stored as
+/// unsigned, so this tag holds only negatives.
+#[cfg(feature = "opencypher")]
+fn negative_interval(bound: &RowRangeBound) -> Option<(i64, i64)> {
+    let (lo, hi) = match (&bound.value, bound.lower, bound.inclusive) {
+        (VertexPropertyValue::Integer(_), true, _) => return None,
+        (VertexPropertyValue::Integer(_), false, _) => (i64::MIN, -1),
+        (VertexPropertyValue::SignedInteger(v), true, true) => (*v, -1),
+        (VertexPropertyValue::SignedInteger(v), true, false) => (v.checked_add(1)?, -1),
+        (VertexPropertyValue::SignedInteger(v), false, true) => (i64::MIN, (*v).min(-1)),
+        (VertexPropertyValue::SignedInteger(v), false, false) => {
+            (i64::MIN, v.checked_sub(1)?.min(-1))
+        }
+        (VertexPropertyValue::Float(f), true, _) => {
+            let f = f.0;
+            if f.is_nan() || f >= 0.0 {
+                return None;
+            }
+            ((f.floor() as i64).saturating_sub(1), -1)
+        }
+        (VertexPropertyValue::Float(f), false, _) => {
+            let f = f.0;
+            if f.is_nan() {
+                return None;
+            }
+            (
+                i64::MIN,
+                ((f.ceil().min(0.0)) as i64).saturating_add(1).min(-1),
+            )
+        }
+        _ => return None,
+    };
+    (lo <= hi).then_some((lo, hi))
+}
+
+/// For a numeric `bound`, the encoded property-index key interval `[lo, hi]`
+/// in each numeric type tag that can hold a matching value: unsigned, then
+/// negative, then float. Strings and booleans never satisfy a numeric
+/// comparison; NaN satisfies none, and sorts outside every float interval.
+#[cfg(feature = "opencypher")]
+fn numeric_index_ranges(bound: &RowRangeBound) -> Vec<(String, String)> {
+    let key = |value: VertexPropertyValue| encode_vertex_property_value_key(&value);
+    // A temporal bound covers its own type's keys from the bound to that
+    // type's end; dates and datetimes never compare with each other.
+    let temporal = match &bound.value {
+        VertexPropertyValue::Date(_) => Some((
+            VertexPropertyValue::Date(i64::MIN),
+            VertexPropertyValue::Date(i64::MAX),
+        )),
+        VertexPropertyValue::DateTime(_) => {
+            let end = |seconds, nanos, offset_seconds| {
+                VertexPropertyValue::DateTime(crate::CypherDateTime {
+                    seconds,
+                    nanos,
+                    offset_seconds,
+                    zone: None,
+                })
+            };
+            Some((
+                end(i64::MIN, 0, i32::MIN),
+                end(i64::MAX, u32::MAX, i32::MAX),
+            ))
+        }
+        _ => None,
+    };
+    if let Some((first, last)) = temporal {
+        let at = key(bound.value.clone());
+        return vec![if bound.lower {
+            (at, key(last))
+        } else {
+            (key(first), at)
+        }];
+    }
+    let mut ranges = Vec::new();
+    if let Some((lo, hi)) = unsigned_interval(bound) {
+        ranges.push((
+            key(VertexPropertyValue::Integer(lo)),
+            key(VertexPropertyValue::Integer(hi)),
+        ));
+    }
+    if let Some((lo, hi)) = negative_interval(bound) {
+        ranges.push((
+            key(VertexPropertyValue::SignedInteger(lo)),
+            key(VertexPropertyValue::SignedInteger(hi)),
+        ));
+    }
+    let as_float = match &bound.value {
+        VertexPropertyValue::Integer(v) => Some(*v as f64),
+        VertexPropertyValue::SignedInteger(v) => Some(*v as f64),
+        VertexPropertyValue::Float(f) if !f.0.is_nan() => Some(f.0),
+        _ => None,
+    };
+    if let Some(edge) = as_float {
+        // One unit outward covers rounding in the integer-to-float
+        // conversion; the WHERE drops anything extra.
+        let (lo, hi) = if bound.lower {
+            (
+                edge - edge.abs().max(1.0) * f64::EPSILON - 1.0,
+                f64::INFINITY,
+            )
+        } else {
+            (
+                f64::NEG_INFINITY,
+                edge + edge.abs().max(1.0) * f64::EPSILON + 1.0,
+            )
+        };
+        ranges.push((
+            key(VertexPropertyValue::Float(QueryFloat(lo))),
+            key(VertexPropertyValue::Float(QueryFloat(hi))),
+        ));
+    }
+    ranges
 }
 
 #[cfg(feature = "opencypher")]
@@ -9098,5 +27089,110 @@ fn compare_u64_f64(left: u64, right: f64) -> std::cmp::Ordering {
         std::cmp::Ordering::Equal if floor == right => std::cmp::Ordering::Equal,
         std::cmp::Ordering::Equal => std::cmp::Ordering::Less,
         ordering => ordering,
+    }
+}
+
+#[cfg(all(test, feature = "opencypher"))]
+mod vec_map_tests {
+    use super::{VecMap, VecSet};
+
+    #[test]
+    fn behaves_like_the_btree_collections_it_replaces() {
+        let mut map = VecMap::default();
+        assert_eq!(map.insert("b".to_string(), 2), None);
+        assert_eq!(map.insert("a".to_string(), 1), None);
+        assert_eq!(map.insert("c".to_string(), 3), None);
+        assert_eq!(map.insert("b".to_string(), 20), Some(2));
+        assert_eq!(map.get("b"), Some(&20));
+        assert!(map.contains_key("c") && !map.contains_key("d"));
+        let keys: Vec<_> = map.keys().cloned().collect();
+        assert_eq!(keys, ["a", "b", "c"], "sorted, like a BTreeMap");
+        let pairs: Vec<_> = (&map)
+            .into_iter()
+            .map(|(key, value)| (key.clone(), *value))
+            .collect();
+        assert_eq!(pairs.len(), 3);
+
+        let mut set = VecSet::default();
+        assert!(set.insert(3) && set.insert(1) && !set.insert(3));
+        assert!(set.contains(&1) && !set.contains(&2));
+        assert_eq!((&set).into_iter().copied().collect::<Vec<_>>(), [1, 3]);
+        set.clear();
+        assert!(!set.contains(&1));
+    }
+}
+
+#[cfg(test)]
+mod query_budget_tests {
+    use super::*;
+
+    /// A nonzero limit fails `check` once it has passed — never before — on
+    /// the coarse clock, with or without a Tokio runtime.
+    #[test]
+    fn a_runtime_limit_fails_check_once_it_has_passed() {
+        // Taken before the budget's own start, so `seen` never reads short.
+        let started = std::time::Instant::now();
+        let budget = QueryBudget::new(Some(25), None);
+        assert!(budget.deadline.is_some());
+        let error = loop {
+            match budget.check("budget_test") {
+                Ok(()) => assert!(started.elapsed() < std::time::Duration::from_secs(5)),
+                Err(error) => break error,
+            }
+        };
+        let seen = started.elapsed();
+        assert!(
+            seen >= std::time::Duration::from_millis(25),
+            "early: {seen:?}"
+        );
+        assert!(
+            seen < std::time::Duration::from_millis(250),
+            "late: {seen:?}"
+        );
+        assert!(matches!(
+            error,
+            GraphError::QueryTimeout {
+                operation: "budget_test",
+                limit_ms: 25,
+                ..
+            }
+        ));
+        // A clone shares the deadline; no limit never fails.
+        assert!(budget.clone().check("budget_test").is_err());
+        assert!(QueryBudget::new(None, None).check("budget_test").is_ok());
+    }
+
+    /// Only a write whose tail reads nothing beyond its own rows takes the
+    /// store's lock for its whole run (`tail_reads_only_its_rows`).
+    #[cfg(feature = "opencypher")]
+    #[test]
+    fn only_tails_that_read_their_own_rows_hold_the_store_lock() {
+        let tail = |query: &str| {
+            let parsed = crate::query::opencypher::parse_opencypher_mutation_query_with_parameters(
+                query,
+                &BTreeMap::new(),
+            )
+            .unwrap()
+            .unwrap();
+            match parsed.actions.as_slice() {
+                [RowMutationAction::WritePipeline(pipeline)] => pipeline.tail.clone(),
+                _ => parsed.tail.clone(),
+            }
+            .expect(query)
+        };
+        for own in [
+            "CREATE (n:W {i: 1}) RETURN n.i",
+            "UNWIND [1, 2] AS i CREATE (n:W {i: i}) RETURN n.i * 2 AS d ORDER BY d",
+            "CREATE (n:W {i: 1}) WITH n, n.i AS i WHERE i > 0 RETURN i",
+        ] {
+            assert!(super::tail_reads_only_its_rows(&tail(own)), "{own}");
+        }
+        for reads in [
+            "CREATE (n:W {i: 1}) WITH count(n) AS k MATCH (m:Seed) RETURN count(m)",
+            "CREATE (n:W {i: 1}) RETURN exists((n)-->()) AS e",
+            "CREATE (n:W {i: 1}) RETURN COUNT { MATCH (m) } AS c",
+        ] {
+            assert!(!super::tail_reads_only_its_rows(&tail(reads)), "{reads}");
+        }
     }
 }

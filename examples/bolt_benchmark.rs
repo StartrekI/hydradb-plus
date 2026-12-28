@@ -474,6 +474,21 @@ async fn open_environment(
         )
         .await?,
     );
+    // The cluster is promotable: a routed write promotes this node to the
+    // cell's writer. The edge is the layered graph's first, which the bulk
+    // load below writes again (edges are a set).
+    cluster
+        .write_edge_mutations_batch(
+            CELL_ID,
+            [slatedb_graph_kernel::EdgeMutation {
+                cell_id: CELL_ID.to_string(),
+                edge_type: EDGE_TYPE.to_string(),
+                src: 1,
+                dst: 1_000_001,
+                idempotency_key: format!("bolt-benchmark-promote-{fanout}"),
+            }],
+        )
+        .await?;
     let shard = cluster.shard(CELL_ID)?;
     let build_started = Instant::now();
     shard

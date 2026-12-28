@@ -10,6 +10,9 @@ mod otel_metrics;
 #[allow(dead_code)]
 #[path = "graph_node/readiness.rs"]
 mod readiness;
+
+#[path = "graph_node/runtime.rs"]
+mod runtime;
 #[allow(dead_code)]
 #[path = "graph_node/tls.rs"]
 mod tls;
@@ -20,6 +23,9 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 
 use config::RuntimeConfig;
+use hydradb_placement::heartbeat::{delete_heartbeat, put_heartbeat, validate_node_id, Heartbeat};
+use hydradb_placement::liveness::HeartbeatAction;
+use hydradb_telemetry::{ServiceIdentity, TelemetryConfig};
 use readiness::NodeReadiness;
 use slatedb::object_store::{path::Path, ObjectStore};
 use slatedb_graph_kernel::{
@@ -29,9 +35,6 @@ use slatedb_graph_kernel::{
     ObjectStoreNodeDirectory, PlacementConfig, PlacementView, QueryTransportAction,
     QueryTransportScopeGrant, ScopedRoutedGraphCluster, StaticQueryTransportScopeAuthorizer,
 };
-use hydradb_placement::heartbeat::{delete_heartbeat, put_heartbeat, validate_node_id, Heartbeat};
-use hydradb_placement::liveness::HeartbeatAction;
-use hydradb_telemetry::{ServiceIdentity, TelemetryConfig};
 
 type RuntimeResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -74,8 +77,11 @@ fn install_trace_context_bridge() {
 #[cfg(not(feature = "otlp"))]
 fn install_trace_context_bridge() {}
 
-#[tokio::main]
-async fn main() -> RuntimeResult<()> {
+fn main() -> RuntimeResult<()> {
+    runtime::build()?.block_on(run())
+}
+
+async fn run() -> RuntimeResult<()> {
     // First statement in the process: everything after it, including a config
     // error, is logged rather than lost. `init` is total — with no
     // `OTEL_EXPORTER_OTLP_ENDPOINT` set it installs the fmt layer alone, so a
@@ -134,6 +140,10 @@ async fn run_node(
     std::fs::create_dir_all(&config.data_cache_dir)?;
     let object_store = object_store_from_env(None)?;
     let open_options = config.graph_open_options();
+    if config.general_path_only {
+        tracing::warn!("GRAPH_GENERAL_PATH_ONLY: every fast path is off (differential testing)");
+        slatedb_graph_kernel::set_general_path_only(true);
+    }
     let memory_config = config.graph_memory_config();
     let directory = ObjectStoreNodeDirectory::new(
         config.cells.iter().cloned(),
@@ -171,8 +181,11 @@ async fn run_node(
         config.max_open_scopes,
         config.writer_lease_duration,
     )?);
-    let (writer_reconcile_stop, writer_reconcile_task) =
-        start_writer_ownership_reconciler(Arc::clone(&node), config.heartbeat_interval);
+    let (writer_reconcile_stop, writer_reconcile_task) = start_writer_ownership_reconciler(
+        Arc::clone(&node),
+        config.heartbeat_interval,
+        config.scope_idle_timeout,
+    );
     let (writer_lease_stop, writer_lease_task) = start_writer_lease_reconciler(
         Arc::clone(&node),
         (config.writer_lease_duration / 3).max(Duration::from_secs(1)),
@@ -238,6 +251,11 @@ async fn run_node(
         .with_max_connections(config.max_bolt_connections)
         .with_authentication_timeout(config.bolt_authentication_timeout)
         .with_idle_timeout(config.bolt_idle_timeout)
+        .with_transaction_timeouts(
+            config.bolt_transaction_timeout,
+            config.bolt_max_transaction_timeout,
+            config.bolt_idle_in_transaction_timeout,
+        )
         .with_max_connection_age(config.bolt_max_connection_age)
         .with_graceful_shutdown_timeout(config.graceful_shutdown_timeout);
     // No `/readyz` fan-out any more (decision 4): readiness rides the heartbeat
@@ -330,6 +348,11 @@ async fn run_node(
             "timed out withdrawing the heartbeat; peers will age this node out"
         ),
     }
+    // Hand the cells over before the listeners drain, not after: until the
+    // leases are released no peer can promote, and pooled connections keep
+    // sending writes here. From now on writes get `NotALeader` naming the new
+    // owner and the routing table advertises that owner.
+    node.hand_over_writers().await;
     // Nothing left to route or promote, so the view need not be refreshed while
     // the listeners drain.
     placement_refresh.abort();
@@ -561,6 +584,7 @@ fn start_index_discovery(
 fn start_writer_ownership_reconciler(
     node: Arc<ScopedRoutedGraphCluster>,
     interval: Duration,
+    scope_idle_timeout: Duration,
 ) -> (
     tokio::sync::watch::Sender<bool>,
     tokio::task::JoinHandle<RuntimeResult<()>>,
@@ -569,6 +593,12 @@ fn start_writer_ownership_reconciler(
     let task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(100)));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Until every cell this node owns has its vertex records backfilled
+        // (once, after an upgrade), check on each tick.
+        let mut backfill_pending = true;
+        // Trimming walks the disk cache, so it runs at most this often.
+        const CACHE_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
+        let mut caches_maintained_at: Option<std::time::Instant> = None;
         loop {
             tokio::select! {
                 changed = stop_rx.changed() => {
@@ -577,6 +607,15 @@ fn start_writer_ownership_reconciler(
                     }
                 }
                 _ = ticker.tick() => {
+                    if backfill_pending {
+                        match node.backfill_owned_cells().await {
+                            Ok(pending) => backfill_pending = pending,
+                            Err(error) => tracing::warn!(
+                                error = %error,
+                                "failed to check the vertex record backfill"
+                            ),
+                        }
+                    }
                     match node.retire_unowned_writers().await {
                         Ok(0) => {}
                         Ok(retired) => tracing::info!(
@@ -587,6 +626,32 @@ fn start_writer_ownership_reconciler(
                             error = %error,
                             "failed to retire writers after placement ownership changed"
                         ),
+                    }
+                    if caches_maintained_at
+                        .is_none_or(|at| at.elapsed() >= CACHE_MAINTENANCE_INTERVAL)
+                    {
+                        caches_maintained_at = Some(std::time::Instant::now());
+                        match node.maintain_caches().await {
+                            Ok(0) => {}
+                            Ok(disk_bytes_deleted) => tracing::info!(
+                                disk_bytes_deleted,
+                                "trimmed the disk cache under its budget"
+                            ),
+                            Err(error) => {
+                                tracing::warn!(error = %error, "failed to maintain the caches")
+                            }
+                        }
+                    }
+                    if !scope_idle_timeout.is_zero() {
+                        match node.retire_idle_scopes(scope_idle_timeout).await {
+                            Ok(0) => {}
+                            Ok(retired) => {
+                                tracing::info!(retired_scopes = retired, "closed idle scopes")
+                            }
+                            Err(error) => {
+                                tracing::warn!(error = %error, "failed to close idle scopes")
+                            }
+                        }
                     }
                 }
             }

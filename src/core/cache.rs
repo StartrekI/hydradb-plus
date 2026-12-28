@@ -73,6 +73,10 @@ pub(crate) struct SourceRelationshipRowsCacheKey {
     pub(crate) src: VertexId,
     pub(crate) hop_range: Option<(u8, u8)>,
     pub(crate) read_epoch: StorageSequence,
+    /// A reachable set stored for a trail-semantics query, only after the
+    /// kernel proved every endpoint has exactly one trail; see
+    /// `kernel_reach_counts_trails`.
+    pub(crate) trails: bool,
 }
 
 #[cfg(feature = "opencypher")]
@@ -89,6 +93,7 @@ impl SourceRelationshipRowsCacheKey {
             src,
             hop_range: None,
             read_epoch,
+            trails: false,
         }
     }
 
@@ -98,6 +103,7 @@ impl SourceRelationshipRowsCacheKey {
         src: VertexId,
         hop_range: (u8, u8),
         read_epoch: StorageSequence,
+        trails: bool,
     ) -> Self {
         Self {
             cell_id: cell_id.to_string(),
@@ -105,6 +111,7 @@ impl SourceRelationshipRowsCacheKey {
             src,
             hop_range: Some(hop_range),
             read_epoch,
+            trails,
         }
     }
 
@@ -215,10 +222,26 @@ fn edge_metadata_heap_bytes(metadata: &EdgeMetadata) -> usize {
     metadata.properties.iter().fold(0, |bytes, (name, value)| {
         let value_heap_bytes = match value {
             VertexPropertyValue::String(value) => value.capacity(),
+            VertexPropertyValue::List(values) => {
+                values.capacity() * std::mem::size_of::<VertexPropertyValue>()
+                    + values
+                        .iter()
+                        .map(|value| match value {
+                            VertexPropertyValue::String(value) => value.capacity(),
+                            _ => 0,
+                        })
+                        .sum::<usize>()
+            }
             VertexPropertyValue::Integer(_)
             | VertexPropertyValue::SignedInteger(_)
             | VertexPropertyValue::Bool(_)
-            | VertexPropertyValue::Float(_) => 0,
+            | VertexPropertyValue::Float(_)
+            | VertexPropertyValue::Date(_)
+            | VertexPropertyValue::DateTime(_)
+            | VertexPropertyValue::LocalTime(_)
+            | VertexPropertyValue::Time(_)
+            | VertexPropertyValue::LocalDateTime(_)
+            | VertexPropertyValue::Duration(_) => 0,
         };
         bytes
             .saturating_add(std::mem::size_of::<String>())
@@ -244,6 +267,9 @@ pub(crate) struct BoundedGraphCache<K, V> {
     max_entries_per_tenant: Option<usize>,
     clock: u64,
     entries: BTreeMap<K, CacheEntry<V>>,
+    /// Every entry by its `last_access` (unique: the clock advances on each
+    /// access), so eviction walks from the oldest instead of scanning all.
+    by_access: BTreeMap<u64, K>,
     tenant_entries: BTreeMap<String, usize>,
 }
 
@@ -252,6 +278,21 @@ where
     K: Clone + Ord,
     V: Clone,
 {
+    /// Whether an entry of `resident_bytes` for `tenant` fits without evicting
+    /// anything: for an entry that may only take spare room, never displace
+    /// another (a topology compiled on read must not push out a published one).
+    pub(crate) fn has_room_for(&self, tenant: &str, resident_bytes: usize) -> bool {
+        self.entries.len() < self.max_entries
+            && self.resident_bytes.saturating_add(resident_bytes) <= self.max_resident_bytes
+            && self
+                .max_entries_per_tenant
+                .is_none_or(|quota| self.tenant_entries.get(tenant).copied().unwrap_or(0) < quota)
+    }
+
+    pub(crate) fn max_resident_bytes(&self) -> usize {
+        self.max_resident_bytes
+    }
+
     pub(crate) fn new(max_entries: usize, max_entries_per_tenant: Option<usize>) -> Self {
         Self::new_with_byte_limit(max_entries, max_entries_per_tenant, usize::MAX)
     }
@@ -268,6 +309,7 @@ where
             max_entries_per_tenant,
             clock: 0,
             entries: BTreeMap::new(),
+            by_access: BTreeMap::new(),
             tenant_entries: BTreeMap::new(),
         }
     }
@@ -283,7 +325,9 @@ where
     pub(crate) fn get(&mut self, key: &K) -> Option<V> {
         self.clock = self.clock.saturating_add(1);
         let entry = self.entries.get_mut(key)?;
+        self.by_access.remove(&entry.last_access);
         entry.last_access = self.clock;
+        self.by_access.insert(self.clock, key.clone());
         Some(entry.value.clone())
     }
 
@@ -341,9 +385,11 @@ where
             },
         );
         if let Some(previous) = previous {
+            self.by_access.remove(&previous.last_access);
             self.resident_bytes = self.resident_bytes.saturating_sub(previous.resident_bytes);
             self.decrement_tenant(&previous.tenant);
         }
+        self.by_access.insert(self.clock, key.clone());
         self.resident_bytes = self.resident_bytes.saturating_add(resident_bytes);
         *self.tenant_entries.entry(tenant.clone()).or_default() += 1;
         metrics.insertions.fetch_add(1, Ordering::Relaxed);
@@ -400,17 +446,18 @@ where
         allow_pinned: bool,
         metrics: &GraphCacheMetrics,
     ) -> Option<()> {
+        // The least recently used entry that may go: the first eligible one
+        // from the oldest end, which is almost always the first.
         let key = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| {
-                (match tenant {
-                    Some(tenant) => tenant == entry.tenant,
-                    None => true,
-                }) && (allow_pinned || !entry.pinned)
-            })
-            .min_by_key(|(_, entry)| entry.last_access)
-            .map(|(key, _)| key.clone())?;
+            .by_access
+            .values()
+            .find(|key| {
+                self.entries.get(*key).is_some_and(|entry| {
+                    tenant.is_none_or(|tenant| tenant == entry.tenant)
+                        && (allow_pinned || !entry.pinned)
+                })
+            })?
+            .clone();
         self.remove(&key);
         metrics.evictions.fetch_add(1, Ordering::Relaxed);
         Some(())
@@ -418,6 +465,7 @@ where
 
     pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
         let entry = self.entries.remove(key)?;
+        self.by_access.remove(&entry.last_access);
         self.resident_bytes = self.resident_bytes.saturating_sub(entry.resident_bytes);
         self.decrement_tenant(&entry.tenant);
         Some(entry.value)
@@ -453,6 +501,36 @@ mod tests {
         assert_eq!(cache.resident_bytes(), 60);
         assert_eq!(cache.get(&1), None);
         assert_eq!(cache.get(&2), Some("second"));
+    }
+
+    #[test]
+    fn evicts_least_recently_used_but_never_pinned_first() {
+        let metrics = GraphCacheMetrics::default();
+        let mut cache = BoundedGraphCache::new(3, None);
+        cache.insert(1, "a", "t", true, &metrics); // pinned and oldest
+        cache.insert(2, "b", "t", false, &metrics);
+        cache.insert(3, "c", "t", false, &metrics);
+        assert_eq!(cache.get(&2), Some("b")); // 3 is now the oldest unpinned
+        cache.insert(4, "d", "t", false, &metrics);
+        assert_eq!(cache.get(&3), None);
+        assert_eq!(cache.get(&1), Some("a"));
+        cache.insert(5, "e", "t", false, &metrics); // 2 is the oldest unpinned now
+        assert_eq!(cache.get(&2), None);
+        assert_eq!(cache.get(&4), Some("d"));
+        assert_eq!(cache.by_access.len(), cache.entries.len());
+    }
+
+    #[test]
+    fn tenant_quota_evicts_that_tenants_oldest() {
+        let metrics = GraphCacheMetrics::default();
+        let mut cache = BoundedGraphCache::new(10, Some(1));
+        cache.insert(2, "other", "t2", false, &metrics); // oldest overall
+        cache.insert(1, "first", "t1", false, &metrics);
+        cache.insert(3, "second", "t1", false, &metrics); // t1 over quota
+        assert_eq!(cache.get(&1), None);
+        assert_eq!(cache.get(&2), Some("other"));
+        assert_eq!(cache.get(&3), Some("second"));
+        assert_eq!(cache.by_access.len(), cache.entries.len());
     }
 
     #[test]

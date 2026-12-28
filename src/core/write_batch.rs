@@ -49,6 +49,18 @@ impl GraphWriteBatch {
         ));
     }
 
+    /// An idempotency record, expiring after `codec::IDEMPOTENCY_WINDOW`.
+    pub(crate) fn put_idempotency<K, V>(&mut self, key: K, value: V)
+    where
+        K: AsRef<[u8]>,
+        V: AsRef<[u8]>,
+    {
+        self.ops.push(GraphWriteOp::PutIdempotency(
+            Bytes::copy_from_slice(key.as_ref()),
+            Bytes::copy_from_slice(value.as_ref()),
+        ));
+    }
+
     pub(crate) fn delete<K>(&mut self, key: K)
     where
         K: AsRef<[u8]>,

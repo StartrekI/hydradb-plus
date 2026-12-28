@@ -2,7 +2,8 @@ use super::*;
 
 #[cfg(feature = "opencypher")]
 use super::query::{
-    ordered_string_vertex_index_spec, row_predicate_relationship_property_constraint,
+    ordered_string_vertex_index_spec, resolved_edge_alternatives,
+    row_predicate_relationship_property_constraint,
 };
 
 #[cfg(feature = "opencypher")]
@@ -165,6 +166,8 @@ impl GraphShard {
                 patterns: patterns.to_vec(),
                 predicate: None,
                 optional: false,
+                shortest_paths: Vec::new(),
+                named_paths: Vec::new(),
             };
             return self
                 .optimize_row_match_group_plans_with_stats(cell_id, &[group], read_epoch)
@@ -185,7 +188,9 @@ impl GraphShard {
         let mut available_bindings = BTreeSet::new();
 
         for (idx, group) in groups.iter().cloned().enumerate() {
-            if !group.optional && group.predicate.is_none() {
+            // A shortest path needs its clause's ends bound first: like an
+            // OPTIONAL or filtered clause, it keeps its place.
+            if !group.optional && group.predicate.is_none() && !group.binds_paths() {
                 required_segment.push((idx, group));
                 continue;
             }
@@ -225,6 +230,8 @@ impl GraphShard {
                         .collect(),
                     predicate: group.predicate,
                     optional: group.optional,
+                    shortest_paths: group.shortest_paths,
+                    named_paths: group.named_paths,
                 },
                 plan,
             });
@@ -279,6 +286,8 @@ impl GraphShard {
                             .collect(),
                         predicate: group.predicate.clone(),
                         optional: group.optional,
+                        shortest_paths: group.shortest_paths.clone(),
+                        named_paths: group.named_paths.clone(),
                     },
                     plan,
                 };
@@ -418,7 +427,14 @@ impl GraphShard {
                 }
                 let choice = RowPatternChoice {
                     disconnected: !output.is_empty() && !connected,
-                    access_priority: access_priority(&optimized.plan.access),
+                    access_priority: if variable_length_is_unanchored(
+                        &remaining_pattern.pattern,
+                        &bound,
+                    ) {
+                        u8::MAX
+                    } else {
+                        access_priority(&optimized.plan.access)
+                    },
                     estimated_cardinality: optimized.plan.estimated_cardinality,
                     original_index: remaining_pattern.original_index,
                     position,
@@ -465,6 +481,40 @@ impl GraphShard {
                     bound,
                 )
                 .await?
+            }
+            // The union of its concrete edges: their estimates add up, and the
+            // first one's access stands for the rest in a plan.
+            RowPattern::EdgeAlternatives(alternatives) => {
+                let mut plan: Option<RowQueryPlanPattern> = None;
+                for edge in resolved_edge_alternatives(alternatives)? {
+                    let next = self
+                        .plan_row_edge_with_stats(
+                            cell_id,
+                            reverse_index_available,
+                            latest_snapshot,
+                            &edge,
+                            original_index,
+                            bound,
+                        )
+                        .await?;
+                    match &mut plan {
+                        Some(plan) => {
+                            plan.estimated_cardinality = plan
+                                .estimated_cardinality
+                                .saturating_add(next.estimated_cardinality);
+                        }
+                        None => plan = Some(next),
+                    }
+                }
+                plan.unwrap_or_else(|| RowQueryPlanPattern {
+                    original_index,
+                    estimated_cardinality: 0,
+                    bindings: row_edge_bindings(&alternatives.edge).into_iter().collect(),
+                    optimizer_passes: Vec::new(),
+                    access: RowQueryAccess::FullEdgeScan {
+                        edge_type: String::new(),
+                    },
+                })
             }
         };
         Ok(OptimizedRowPattern {
@@ -529,6 +579,18 @@ impl GraphShard {
             .access)
     }
 
+    /// The estimated number of vertices `node`'s best access binds.
+    pub(crate) async fn row_node_cardinality_with_stats(
+        &self,
+        cell_id: &str,
+        node: &RowNodePattern,
+    ) -> Result<u64> {
+        Ok(self
+            .best_row_node_access(cell_id, node, &BTreeSet::new())
+            .await?
+            .estimated_cardinality)
+    }
+
     pub(crate) async fn best_row_edge_access_with_stats(
         &self,
         cell_id: &str,
@@ -551,7 +613,36 @@ impl GraphShard {
             .access)
     }
 
+    /// `best_row_node_access_uncached`, once per query for each pattern: the
+    /// plan chooses a node's access, and the match that runs the plan asks
+    /// again (`proven_candidate_vertex_ids`) — each choice reads statistics.
+    /// The second ask was a sixth of an index point read (in-process A/B).
     async fn best_row_node_access(
+        &self,
+        cell_id: &str,
+        node: &RowNodePattern,
+        bound: &BTreeSet<String>,
+    ) -> Result<AccessEstimate> {
+        // An id seek is chosen without reading anything: no key to build.
+        if node.id.is_some()
+            || matches!(node.binding.as_ref(), Some(binding) if bound.contains(binding))
+        {
+            return self
+                .best_row_node_access_uncached(cell_id, node, bound)
+                .await;
+        }
+        let key = format!("{cell_id}\0{node:?}\0{bound:?}");
+        if let Ok(Some(hit)) = NODE_ACCESS.try_with(|cache| cache.borrow().get(&key).cloned()) {
+            return Ok(hit);
+        }
+        let access = self
+            .best_row_node_access_uncached(cell_id, node, bound)
+            .await?;
+        let _ = NODE_ACCESS.try_with(|cache| cache.borrow_mut().insert(key, access.clone()));
+        Ok(access)
+    }
+
+    async fn best_row_node_access_uncached(
         &self,
         cell_id: &str,
         node: &RowNodePattern,
@@ -567,7 +658,9 @@ impl GraphShard {
         for (property, value) in node
             .properties
             .iter()
-            .filter(|(property, _)| property.as_str() != "id")
+            // An `id` the identity pins is answered by the seek above; any other
+            // (a text id) is an indexed property like the rest.
+            .filter(|(property, _)| property.as_str() != "id" || node.id.is_none())
         {
             let encoded = encode_vertex_property_value_key(value);
             let estimate = self
@@ -592,6 +685,10 @@ impl GraphShard {
                 .with_pass(RowQueryOptimizerPass::UtilizeVertexIndex),
             );
         }
+        // Each label's vertex count (or the scan fallback), read once: the
+        // label scans below and the seeks' base cardinality both use it.
+        let mut label_estimates = Vec::with_capacity(node.labels.len());
+        let mut label_sizes_known = true;
         for label in &node.labels {
             let estimate = self
                 .query_stats_estimate(
@@ -600,8 +697,74 @@ impl GraphShard {
                     None,
                     64,
                 )
-                .await?
-                .unwrap_or(64);
+                .await?;
+            label_sizes_known &= estimate.is_some();
+            label_estimates.push((label, estimate.unwrap_or(64)));
+        }
+        // `IN` lists and numeric ranges from the WHERE, costed as selectivity
+        // times one base cardinality N (the smallest label count, else the
+        // all-vertex scan) so that they compare on one scale: equality 1/200,
+        // a one-sided range 1/3, a two-sided range 1/200 (Selinger et al.
+        // 1979; PostgreSQL `selfuncs.h`). A fixed 8 per `IN` value against a
+        // flat 32 per range anchored `e.id IN $five AND c.t <= $t` on the
+        // range, every chunk: 607 ms instead of 4 ms on FinanceBench. An index
+        // seek still beats a label scan even when it matches many vertices,
+        // since the scan reads every vertex's metadata to apply the same
+        // predicate. A vertex-id range reads vertex records, which only
+        // labelled vertices have.
+        let base = label_estimates
+            .iter()
+            .map(|(_, estimate)| *estimate)
+            .min()
+            .unwrap_or(1_000_000);
+        let equality = (base / 200).max(1);
+        for seek in &node.seeks {
+            let estimate = match seek {
+                // An integer `id` names its vertex: one lookup per value.
+                RowPropertySeek::In { property, values } if property == "id" => values.len() as u64,
+                RowPropertySeek::In { values, .. } => {
+                    (values.len() as u64).saturating_mul(equality).min(base)
+                }
+                RowPropertySeek::Range { property, .. }
+                    if property == "id" && node.labels.is_empty() =>
+                {
+                    continue;
+                }
+                RowPropertySeek::Range { property, bound } => {
+                    let two_sided = node.seeks.iter().any(|other| {
+                        matches!(other, RowPropertySeek::Range { property: p, bound: b }
+                            if p == property && b.lower != bound.lower)
+                    });
+                    if two_sided {
+                        equality
+                    } else {
+                        (base / 3).max(1)
+                    }
+                }
+            };
+            choose_best_access(
+                &mut best,
+                AccessEstimate::new(
+                    RowQueryAccess::VertexPropertyIndex {
+                        property: seek.property().to_string(),
+                    },
+                    estimate,
+                )
+                .with_pass(RowQueryOptimizerPass::UtilizeVertexIndex),
+            );
+        }
+        // A label without statistics (production writes none) is costed at a
+        // guessed 64, so 65 integer ids lost to a scan of every member: 3 ms
+        // became 2 s on a 512k-vertex label. The id seek's cost is exact and
+        // bounded by the query's own list; an unknown-size scan is neither.
+        let exact_id_seek = node
+            .seeks
+            .iter()
+            .any(|seek| matches!(seek, RowPropertySeek::In { property, .. } if property == "id"));
+        for (label, estimate) in label_estimates {
+            if exact_id_seek && !label_sizes_known {
+                continue;
+            }
             choose_best_access(
                 &mut best,
                 AccessEstimate::new(
@@ -628,14 +791,42 @@ impl GraphShard {
         bound: &BTreeSet<String>,
     ) -> Result<AccessEstimate> {
         if let Some((min_hops, max_hops)) = edge.hop_range {
-            let anchored = row_node_is_bound_or_seekable(&edge.src, bound);
+            // On the bound expands' scale (start + 4) for its first hop, then
+            // the fan-out per further hop: a walk from one person costs less
+            // than expanding every city, and it ranks as the bound expand it
+            // is (`access_priority`). The walk runs from whichever end is
+            // bound: an undirected pattern's reversed alternative is anchored
+            // at its destination.
+            let anchor = [&edge.src, &edge.dst]
+                .into_iter()
+                .find(|node| row_node_is_bound_or_seekable(node, bound));
+            let estimate = match anchor {
+                Some(anchor) => {
+                    let anchor = self.best_row_node_access(cell_id, anchor, bound).await?;
+                    (1..min_hops.max(1))
+                        .fold(anchor.estimated_cardinality, |rows, _| {
+                            rows.saturating_mul(ASSUMED_EDGE_FANOUT)
+                        })
+                        .saturating_add(4)
+                }
+                // An end with a label or property seeds the walk itself.
+                None if [&edge.src, &edge.dst]
+                    .into_iter()
+                    .any(row_node_seeds_itself) =>
+                {
+                    2_000_000
+                }
+                // Nothing narrows it: it starts at every vertex, so it ranks
+                // after any pattern that could bind one of its ends.
+                None => u64::MAX,
+            };
             return Ok(AccessEstimate::new(
                 RowQueryAccess::VariableLengthExpand {
                     edge_type: edge.edge_type.clone(),
                     min_hops,
                     max_hops,
                 },
-                if anchored { 10_000 } else { 2_000_000 },
+                estimate,
             )
             .with_pass(RowQueryOptimizerPass::GraphKernel));
         }
@@ -822,6 +1013,30 @@ struct RemainingRowPattern {
 }
 
 #[cfg(feature = "opencypher")]
+tokio::task_local! {
+    /// One query's node access choices (`best_row_node_access`).
+    static NODE_ACCESS: std::cell::RefCell<std::collections::HashMap<String, AccessEstimate>>;
+    /// One query's reads of marker keys (`GraphShard::marker_present_in_query`).
+    pub(crate) static QUERY_MARKERS: std::cell::RefCell<std::collections::HashMap<String, bool>>;
+}
+
+/// Runs one query with its own node access cache (`best_row_node_access`).
+/// The choice only picks how a node is found, never what is found, so a
+/// statement's own writes cannot make a cached choice wrong.
+#[cfg(feature = "opencypher")]
+pub(crate) async fn with_node_access_cache<F: std::future::Future>(query: F) -> F::Output {
+    NODE_ACCESS
+        .scope(
+            std::cell::RefCell::new(std::collections::HashMap::new()),
+            QUERY_MARKERS.scope(
+                std::cell::RefCell::new(std::collections::HashMap::new()),
+                query,
+            ),
+        )
+        .await
+}
+
+#[cfg(feature = "opencypher")]
 #[derive(Clone, Debug)]
 struct AccessEstimate {
     access: RowQueryAccess,
@@ -879,15 +1094,26 @@ fn choose_best_access(best: &mut Option<AccessEstimate>, candidate: AccessEstima
     }
 }
 
+/// Rows each hop past a variable-length walk's first is assumed to multiply
+/// by. Bound expands keep their `start + 4` estimate: scaling them all
+/// changed group ordering and slowed LSQB q7–q9 by 15–25%.
+// ponytail: one fan-out for every type; per-type degrees from the edge-type
+// and label statistics are the upgrade (they cost reads at every plan).
+#[cfg(feature = "opencypher")]
+const ASSUMED_EDGE_FANOUT: u64 = 10;
+
 #[cfg(feature = "opencypher")]
 fn access_priority(access: &RowQueryAccess) -> u8 {
     match access {
         RowQueryAccess::ExpandInto { .. } => 0,
         RowQueryAccess::VertexIdSeek => 1,
-        RowQueryAccess::BoundOutExpand { .. } | RowQueryAccess::BoundInExpand { .. } => 2,
+        // An executable variable-length walk starts from a bound or seeked
+        // vertex: it is a bound expand, ranked by its estimate among them.
+        RowQueryAccess::BoundOutExpand { .. }
+        | RowQueryAccess::BoundInExpand { .. }
+        | RowQueryAccess::VariableLengthExpand { .. } => 2,
         RowQueryAccess::VertexPropertyIndex { .. } | RowQueryAccess::EdgePropertyIndex { .. } => 3,
         RowQueryAccess::VertexLabelScan { .. } => 4,
-        RowQueryAccess::VariableLengthExpand { .. } => 5,
         RowQueryAccess::FullEdgeScan { .. } | RowQueryAccess::AllVertexScan => 9,
     }
 }
@@ -900,6 +1126,34 @@ fn endpoint_access_is_indexed(access: &RowQueryAccess) -> bool {
             | RowQueryAccess::VertexPropertyIndex { .. }
             | RowQueryAccess::VertexLabelScan { .. }
     )
+}
+
+/// A node pattern that names its own candidates: an id, a label or a
+/// property (`candidate_vertex_ids` seeks or scans for it).
+#[cfg(feature = "opencypher")]
+fn row_node_seeds_itself(node: &RowNodePattern) -> bool {
+    node.id.is_some()
+        || !node.labels.is_empty()
+        || !node.properties.is_empty()
+        || !node.seeks.is_empty()
+}
+
+/// A variable-length pattern neither of whose ends is bound or seeds itself:
+/// it walks from every vertex, so any other pattern that could bind an end
+/// goes first. Ranked as a bound expand, it ran first beside an empty
+/// `-[]->` (no types in the cell) and was refused.
+#[cfg(feature = "opencypher")]
+fn variable_length_is_unanchored(pattern: &RowPattern, bound: &BTreeSet<String>) -> bool {
+    let edge = match pattern {
+        RowPattern::Edge(edge) | RowPattern::EdgeAlternatives(RowEdgeAlternatives { edge, .. }) => {
+            edge
+        }
+        RowPattern::Node(_) => return false,
+    };
+    edge.hop_range.is_some()
+        && [&edge.src, &edge.dst]
+            .into_iter()
+            .all(|node| !row_node_is_bound_or_seekable(node, bound) && !row_node_seeds_itself(node))
 }
 
 #[cfg(feature = "opencypher")]
@@ -917,10 +1171,12 @@ fn row_match_group_bindings(group: &RowMatchGroup) -> BTreeSet<String> {
 }
 
 #[cfg(feature = "opencypher")]
-fn row_pattern_bindings(pattern: &RowPattern) -> BTreeSet<String> {
+pub(super) fn row_pattern_bindings(pattern: &RowPattern) -> BTreeSet<String> {
     match pattern {
         RowPattern::Node(node) => row_node_bindings(node),
-        RowPattern::Edge(edge) => row_edge_bindings(edge),
+        RowPattern::Edge(edge) | RowPattern::EdgeAlternatives(RowEdgeAlternatives { edge, .. }) => {
+            row_edge_bindings(edge)
+        }
     }
 }
 
@@ -1086,6 +1342,9 @@ impl RowQueryPlanSummary {
         if !slow && !self.full_scan {
             return;
         }
+        if !plan_warning_due(cell_id, &access_paths, self.full_scan) {
+            return;
+        }
         tracing::warn!(
             hydradb.cell_id = %cell_id,
             hydradb.query.access_path = %access_paths,
@@ -1160,6 +1419,44 @@ fn optimizer_pass_label(pass: &RowQueryOptimizerPass) -> &'static str {
 /// The innermost span that produced the error is the one that carries it: the
 /// same failure surfacing at `client.query` says a query failed, while here it
 /// says planning failed, which is a different bug.
+/// One "query plan warrants attention" line per cell, plan shape and reason
+/// per [`PLAN_WARNING_INTERVAL`].
+///
+/// A streamed query plans each 4,096-candidate chunk, so an unfiltered
+/// `ORDER BY … LIMIT` over 50k nodes logged the same full-scan warning 13
+/// times per query, synchronously to stdout: ~40% of its time was the
+/// `write` syscall. The span fields above still mark every plan for tail
+/// sampling; only the repeated log line is dropped.
+#[cfg(feature = "opencypher")]
+fn plan_warning_due(cell_id: &str, access_paths: &str, full_scan: bool) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    static LAST: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let key = format!("{cell_id}|{access_paths}|{full_scan}");
+    let mut last = LAST
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    if last
+        .get(&key)
+        .is_some_and(|at| now.duration_since(*at) < PLAN_WARNING_INTERVAL)
+    {
+        return false;
+    }
+    // ponytail: cleared wholesale at a bound instead of an LRU; a burst of
+    // new shapes past it re-warns each once, which is the point anyway.
+    if last.len() >= 4_096 {
+        last.clear();
+    }
+    last.insert(key, now);
+    true
+}
+
+#[cfg(feature = "opencypher")]
+const PLAN_WARNING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[cfg(feature = "opencypher")]
 fn record_plan_error(span: &tracing::Span, err: &GraphError) {
     span.record("error.class", err.class());
@@ -1325,6 +1622,34 @@ mod tests {
             "the head-sampling key was recorded after the span started, where \
              it can never be read: {recorded:?}"
         );
+    }
+
+    #[test]
+    fn only_a_variable_length_pattern_with_nothing_to_start_from_is_unanchored() {
+        let patterns = |q: &str| {
+            let parsed = crate::query::opencypher::parse_opencypher_row_query(q).unwrap();
+            let mut patterns = parsed.patterns;
+            for group in parsed.pattern_groups {
+                patterns.extend(group.patterns);
+            }
+            patterns
+        };
+        let unanchored = |q: &str, bound: &[&str]| {
+            let bound = bound.iter().map(|b| b.to_string()).collect();
+            patterns(q)
+                .iter()
+                .any(|pattern| variable_length_is_unanchored(pattern, &bound))
+        };
+        assert!(unanchored("MATCH (a)-[:T*1..2]->(b) RETURN a", &[]));
+        assert!(unanchored("MATCH (a)-[*1..2]-(b) RETURN a", &[]));
+        assert!(!unanchored("MATCH (a)-[:T*1..2]->(b) RETURN a", &["b"]));
+        assert!(!unanchored("MATCH (a:L)-[:T*1..2]->(b) RETURN a", &[]));
+        assert!(!unanchored("MATCH (a)-[:T*1..2]->(b {v: 1}) RETURN a", &[]));
+        assert!(!unanchored(
+            "MATCH (a {id: 1})-[:T*1..2]->(b) RETURN a",
+            &[]
+        ));
+        assert!(!unanchored("MATCH (a)-[:T]->(b) RETURN a", &[]));
     }
 
     #[test]

@@ -68,12 +68,16 @@ pub(crate) struct NativePathProcedure {
     pub(crate) path_count: u64,
     pub(crate) result_limit: Option<u64>,
     pub(crate) projections: Vec<NativePathProjection>,
+    /// `RETURN count(path)` / `count(*)`: one row holding the number of rows
+    /// the call yields, in a column of this name.
+    pub(crate) count_column: Option<String>,
 }
 
 struct ParsedNativePathCall {
     kind: NativePathProcedureKind,
     config: BTreeMap<String, ConfigValue>,
     projections: Vec<NativePathProjection>,
+    count_column: Option<String>,
 }
 
 pub(crate) fn is_native_path_procedure(query: &str) -> bool {
@@ -99,6 +103,7 @@ pub(crate) fn parse_native_path_procedure(
         kind,
         config,
         projections,
+        count_column,
     } = parsed;
 
     let (source, target, source_selector, target_selector, pairwise) = match kind {
@@ -244,6 +249,7 @@ pub(crate) fn parse_native_path_procedure(
         path_count,
         result_limit,
         projections,
+        count_column,
     }))
 }
 
@@ -262,6 +268,7 @@ fn parse_native_path_call(query: &str) -> Result<Option<ParsedNativePathCall>> {
     if !is_native_path_procedure(query) {
         return Ok(None);
     }
+    super::opencypher::ensure_cypher_nesting_within_limit(query)?;
     let mut parser = Parser::new(query)?;
     parser.keyword("CALL")?;
     parser.identifier_eq("algo")?;
@@ -282,7 +289,12 @@ fn parse_native_path_call(query: &str) -> Result<Option<ParsedNativePathCall>> {
     parser.keyword("YIELD")?;
     let yielded = parser.projections()?;
     parser.keyword("RETURN")?;
-    let projections = parser.projections()?;
+    let count_column = parser.return_count(&yielded)?;
+    let projections = if count_column.is_some() {
+        Vec::new()
+    } else {
+        parser.projections()?
+    };
     parser.optional(Token::Semicolon);
     parser.end()?;
     for projection in &projections {
@@ -294,6 +306,7 @@ fn parse_native_path_call(query: &str) -> Result<Option<ParsedNativePathCall>> {
         kind,
         config,
         projections,
+        count_column,
     }))
 }
 
@@ -558,6 +571,7 @@ enum Token {
     Comma,
     Dot,
     Semicolon,
+    Star,
 }
 
 struct Parser {
@@ -635,6 +649,43 @@ impl Parser {
                 return Ok(projections);
             }
         }
+    }
+
+    /// `count(*)` or `count(<yielded column>)`, optionally `AS <name>`, as
+    /// the whole `RETURN`: the column name, or `None` when the `RETURN` is
+    /// something else (nothing consumed).
+    fn return_count(&mut self, yielded: &[NativePathProjection]) -> Result<Option<String>> {
+        let is_count = matches!(self.tokens.get(self.offset),
+            Some(Token::Identifier(name)) if name.eq_ignore_ascii_case("count"))
+            && self.tokens.get(self.offset + 1) == Some(&Token::LeftParen);
+        if !is_count {
+            return Ok(None);
+        }
+        self.offset += 2;
+        let argument = if self.optional(Token::Star) {
+            "*".to_string()
+        } else {
+            let name = self.identifier()?;
+            let projection = match name.to_ascii_lowercase().as_str() {
+                "path" => NativePathProjection::Path,
+                "pathweight" => NativePathProjection::Weight,
+                "pathcost" => NativePathProjection::Cost,
+                other => return path_parse_error(format!("unknown path projection {other}")),
+            };
+            if !yielded.contains(&projection) {
+                return path_parse_error("RETURN may only reference yielded path columns");
+            }
+            name
+        };
+        self.token(Token::RightParen)?;
+        let alias = match self.tokens.get(self.offset) {
+            Some(Token::Identifier(word)) if word.eq_ignore_ascii_case("AS") => {
+                self.offset += 1;
+                Some(self.identifier()?)
+            }
+            _ => None,
+        };
+        Ok(Some(alias.unwrap_or_else(|| format!("count({argument})"))))
     }
 
     fn keyword(&mut self, expected: &str) -> Result<()> {
@@ -718,6 +769,7 @@ fn lex(query: &str) -> Result<Vec<Token>> {
             ',' => Some(Token::Comma),
             '.' => Some(Token::Dot),
             ';' => Some(Token::Semicolon),
+            '*' => Some(Token::Star),
             _ => None,
         };
         if let Some(token) = punctuation {
@@ -822,6 +874,235 @@ fn consume_identifier(
     Ok(end)
 }
 
+/// A whole-graph algorithm (`crate::graph_algorithms`), one row per vertex
+/// except `triangleCount`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GraphAlgorithm {
+    BreadthFirstSearch,
+    PageRank,
+    WeaklyConnectedComponents,
+    LabelPropagation,
+    LocalClusteringCoefficient,
+    ShortestPathDistances,
+    TriangleCount,
+}
+
+impl GraphAlgorithm {
+    fn from_name(name: &str) -> Option<Self> {
+        [
+            ("bfs", Self::BreadthFirstSearch),
+            ("pageRank", Self::PageRank),
+            ("WCC", Self::WeaklyConnectedComponents),
+            ("labelPropagation", Self::LabelPropagation),
+            (
+                "localClusteringCoefficient",
+                Self::LocalClusteringCoefficient,
+            ),
+            ("SSSP", Self::ShortestPathDistances),
+            ("triangleCount", Self::TriangleCount),
+        ]
+        .into_iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(name))
+        .map(|(_, algorithm)| algorithm)
+    }
+
+    pub(crate) const fn procedure_name(self) -> &'static str {
+        match self {
+            Self::BreadthFirstSearch => "algo.bfs",
+            Self::PageRank => "algo.pageRank",
+            Self::WeaklyConnectedComponents => "algo.WCC",
+            Self::LabelPropagation => "algo.labelPropagation",
+            Self::LocalClusteringCoefficient => "algo.localClusteringCoefficient",
+            Self::ShortestPathDistances => "algo.SSSP",
+            Self::TriangleCount => "algo.triangleCount",
+        }
+    }
+
+    /// The columns it yields, in order.
+    pub(crate) const fn columns(self) -> &'static [&'static str] {
+        match self {
+            Self::BreadthFirstSearch => &["nodeId", "depth"],
+            Self::PageRank => &["nodeId", "score"],
+            Self::WeaklyConnectedComponents => &["nodeId", "componentId"],
+            Self::LabelPropagation => &["nodeId", "communityId"],
+            Self::LocalClusteringCoefficient => &["nodeId", "coefficient"],
+            Self::ShortestPathDistances => &["nodeId", "distance"],
+            Self::TriangleCount => &["triangles"],
+        }
+    }
+
+    const fn options(self) -> &'static [&'static str] {
+        match self {
+            Self::BreadthFirstSearch => &["sourceNode"],
+            Self::PageRank => &["dampingFactor", "iterations"],
+            Self::LabelPropagation => &["iterations"],
+            Self::ShortestPathDistances => &["sourceNode", "weightProp"],
+            Self::WeaklyConnectedComponents
+            | Self::LocalClusteringCoefficient
+            | Self::TriangleCount => &[],
+        }
+    }
+}
+
+/// `CALL algo.<name>({config}) YIELD … RETURN …` for a `GraphAlgorithm`.
+/// Every one takes `relTypes` (default: every type), `nodeLabels` (the
+/// subgraph their members induce; default: every vertex) and `directed`
+/// (default true).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GraphAlgorithmCall {
+    pub(crate) algorithm: GraphAlgorithm,
+    pub(crate) rel_types: Option<Vec<String>>,
+    pub(crate) node_labels: Vec<String>,
+    pub(crate) directed: bool,
+    pub(crate) source: Option<VertexId>,
+    pub(crate) damping_factor: f64,
+    pub(crate) iterations: u64,
+    pub(crate) weight_property: Option<String>,
+    /// Indexes into `algorithm.columns()`, in `RETURN` order.
+    pub(crate) projections: Vec<usize>,
+}
+
+/// Iterations above this are refused: each one is a pass over every edge.
+const MAX_ALGORITHM_ITERATIONS: u64 = 1_000;
+
+pub(crate) fn parse_graph_algorithm(
+    query: &str,
+    parameters: &BTreeMap<String, VertexPropertyValue>,
+) -> Result<Option<GraphAlgorithmCall>> {
+    let Some((algorithm, config, projections)) = parse_graph_algorithm_call(query)? else {
+        return Ok(None);
+    };
+    let known = ["relTypes", "nodeLabels", "directed"];
+    if let Some(unknown) = config
+        .keys()
+        .find(|key| !known.contains(&key.as_str()) && !algorithm.options().contains(&key.as_str()))
+    {
+        return path_parse_error(format!(
+            "unknown option {unknown} for {}",
+            algorithm.procedure_name()
+        ));
+    }
+    let rel_types = config_string_list(&config, "relTypes")?;
+    for edge_type in rel_types.iter().flatten() {
+        crate::validate_component("edge_type", edge_type)?;
+    }
+    let node_labels = config_string_list(&config, "nodeLabels")?.unwrap_or_default();
+    for label in &node_labels {
+        crate::validate_component("label", label)?;
+    }
+    let source = optional_vertex(&config, "sourceNode", parameters)?;
+    if algorithm.options().contains(&"sourceNode") && source.is_none() {
+        return Err(GraphError::MissingQueryParameter {
+            dialect: "OpenCypher",
+            name: "sourceNode".to_string(),
+        });
+    }
+    let damping_factor = config_number(&config, "dampingFactor", parameters)?.unwrap_or(0.85);
+    if damping_factor > 1.0 {
+        return path_parse_error("dampingFactor must be between 0 and 1");
+    }
+    let iterations = config_u64(&config, "iterations", parameters)?.unwrap_or(match algorithm {
+        GraphAlgorithm::PageRank => 20,
+        _ => 10,
+    });
+    if iterations > MAX_ALGORITHM_ITERATIONS {
+        return Err(GraphError::AdmissionRejected {
+            operation: "graph_algorithm_iterations",
+            actual: iterations,
+            limit: MAX_ALGORITHM_ITERATIONS,
+        });
+    }
+    let weight_property = config_string(&config, "weightProp", parameters)?;
+    if let Some(property) = &weight_property {
+        crate::validate_component("property", property)?;
+    }
+    Ok(Some(GraphAlgorithmCall {
+        algorithm,
+        rel_types,
+        node_labels,
+        directed: config_bool(&config, "directed")?.unwrap_or(true),
+        source,
+        damping_factor,
+        iterations,
+        weight_property,
+        projections,
+    }))
+}
+
+#[cfg(feature = "client-api")]
+pub(crate) fn parse_graph_algorithm_columns(query: &str) -> Result<Option<Vec<QueryColumn>>> {
+    Ok(
+        parse_graph_algorithm_call(query)?.map(|(algorithm, _, projections)| {
+            projections
+                .into_iter()
+                .map(|index| QueryColumn::new(algorithm.columns()[index]))
+                .collect()
+        }),
+    )
+}
+
+type GraphAlgorithmParts = (GraphAlgorithm, BTreeMap<String, ConfigValue>, Vec<usize>);
+
+fn parse_graph_algorithm_call(query: &str) -> Result<Option<GraphAlgorithmParts>> {
+    if !is_native_path_procedure(query) {
+        return Ok(None);
+    }
+    super::opencypher::ensure_cypher_nesting_within_limit(query)?;
+    let mut parser = Parser::new(query)?;
+    parser.keyword("CALL")?;
+    parser.identifier_eq("algo")?;
+    parser.token(Token::Dot)?;
+    let Some(algorithm) = GraphAlgorithm::from_name(&parser.identifier()?) else {
+        return Ok(None);
+    };
+    parser.token(Token::LeftParen)?;
+    let config = if parser.optional(Token::RightParen) {
+        BTreeMap::new()
+    } else {
+        let config = parser.config()?;
+        parser.token(Token::RightParen)?;
+        config
+    };
+    let columns = algorithm.columns();
+    let column = |parser: &mut Parser| -> Result<usize> {
+        let name = parser.identifier()?;
+        columns
+            .iter()
+            .position(|column| column.eq_ignore_ascii_case(&name))
+            .map_or_else(
+                || {
+                    path_parse_error(format!(
+                        "{} yields {}, not {name}",
+                        algorithm.procedure_name(),
+                        columns.join(", ")
+                    ))
+                },
+                Ok,
+            )
+    };
+    let list = |parser: &mut Parser| -> Result<Vec<usize>> {
+        let mut list = vec![column(parser)?];
+        while parser.optional(Token::Comma) {
+            let next = column(parser)?;
+            if list.contains(&next) {
+                return path_parse_error("duplicate algorithm column");
+            }
+            list.push(next);
+        }
+        Ok(list)
+    };
+    parser.keyword("YIELD")?;
+    let yielded = list(&mut parser)?;
+    parser.keyword("RETURN")?;
+    let projections = list(&mut parser)?;
+    parser.optional(Token::Semicolon);
+    parser.end()?;
+    if projections.iter().any(|index| !yielded.contains(index)) {
+        return path_parse_error("RETURN may only reference yielded algorithm columns");
+    }
+    Ok(Some((algorithm, config, projections)))
+}
+
 fn path_parse_error<T>(reason: impl Into<String>) -> Result<T> {
     Err(GraphError::QueryParse {
         dialect: "OpenCypher",
@@ -891,6 +1172,70 @@ mod tests {
     }
 
     #[test]
+    fn parses_graph_algorithm_calls() {
+        let parameters = BTreeMap::from([("s".to_string(), VertexPropertyValue::Integer(3))]);
+        let parsed = parse_graph_algorithm(
+            "CALL algo.pageRank({relTypes: ['KNOWS'], nodeLabels: ['Person'], dampingFactor: 0.9, iterations: 5}) YIELD nodeId, score RETURN score, nodeId",
+            &parameters,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.algorithm, GraphAlgorithm::PageRank);
+        assert_eq!(parsed.rel_types, Some(vec!["KNOWS".to_string()]));
+        assert_eq!(parsed.node_labels, vec!["Person"]);
+        assert_eq!((parsed.damping_factor, parsed.iterations), (0.9, 5));
+        assert_eq!(parsed.projections, vec![1, 0]);
+        assert!(parsed.directed);
+
+        let parsed = parse_graph_algorithm(
+            "CALL algo.SSSP({sourceNode: $s, weightProp: 'w', directed: false}) YIELD nodeId, distance RETURN nodeId, distance",
+            &parameters,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!((parsed.source, parsed.directed), (Some(3), false));
+        assert_eq!(parsed.weight_property.as_deref(), Some("w"));
+        let parsed = parse_graph_algorithm(
+            "CALL algo.triangleCount() YIELD triangles RETURN triangles",
+            &parameters,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.rel_types, None);
+
+        for (query, reason) in [
+            ("CALL algo.bfs({}) YIELD nodeId RETURN nodeId", "sourceNode"),
+            (
+                "CALL algo.WCC({}) YIELD nodeId, score RETURN nodeId",
+                "yields",
+            ),
+            (
+                "CALL algo.WCC({}) YIELD nodeId RETURN componentId",
+                "yielded",
+            ),
+            (
+                "CALL algo.WCC({iterations: 3}) YIELD nodeId RETURN nodeId",
+                "unknown option",
+            ),
+            (
+                "CALL algo.pageRank({dampingFactor: 1.5}) YIELD score RETURN score",
+                "between",
+            ),
+        ] {
+            let error = parse_graph_algorithm(query, &parameters)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(reason), "{query}: {error}");
+        }
+        assert!(parse_graph_algorithm(
+            "CALL algo.SPpaths({sourceNode: 1, targetNode: 2, relTypes: ['R']}) YIELD path RETURN path",
+            &parameters
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
     fn rejects_multi_source_options_on_scalar_procedures() {
         let error = parse_native_path_procedure(
             "CALL algo.SSpaths({sourceNode: 7, sourceValues: ['alpha'], relTypes: ['RELATES']}) YIELD path RETURN path",
@@ -921,5 +1266,20 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, GraphError::AdmissionRejected { .. }));
+    }
+
+    /// `Parser::value` recurses once per list level, so without the shared
+    /// nesting bound a deep enough config list overflows the stack and aborts
+    /// the process instead of failing the one request.
+    #[test]
+    fn deeply_nested_config_is_rejected_before_parsing() {
+        let depth = 200_000;
+        let query = format!(
+            "CALL algo.SSpaths({{sourceNode: 7, relTypes: {}'RELATES'{}}}) YIELD path RETURN path",
+            "[".repeat(depth),
+            "]".repeat(depth),
+        );
+        let error = parse_native_path_procedure(&query, &BTreeMap::new(), 10).unwrap_err();
+        assert!(matches!(error, GraphError::QueryParse { .. }), "{error}");
     }
 }

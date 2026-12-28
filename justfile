@@ -243,7 +243,15 @@ native-check:
 # would pay for the same compile twice, once through rustc and once through
 # clippy-driver, for no extra coverage.
 # Run the local CI-equivalent check set.
-ci: native-check fmt-check clippy clippy-chaos clippy-opencypher clippy-native clippy-client-protocols clippy-runtime test-placement test-telemetry check-all-features check-client-api check-bolt-server test test-opencypher test-native test-client-protocols test-chaos test-server-runtime test-indexer test-node-otlp
+ci: native-check fmt-check clippy clippy-chaos clippy-opencypher clippy-native clippy-client-protocols clippy-runtime test-placement test-telemetry check-all-features check-client-api check-bolt-server test test-opencypher test-native test-client-protocols test-chaos test-server-runtime test-indexer test-node-otlp test-release-stack
+
+# The only recipe that runs the release profile, which is what ships. The stack
+# is the binaries' worker floor (`src/bin/graph_node/runtime.rs`), and
+# `#[tokio::test]` holds each whole future on it where production heap-allocates
+# spawned tasks, so passing here bounds what the runtime needs.
+# Run the OpenCypher tests in release on the binaries' minimum worker stack.
+test-release-stack:
+    RUST_MIN_STACK=8388608 cargo test --locked --release --features opencypher --lib
 
 # Run the local object-store smoke test.
 smoke:
@@ -254,9 +262,9 @@ smoke:
     CLOUD_PROVIDER=local LOCAL_PATH="$store_root" \
       cargo run --locked --example object_store_smoke
 
-# SuiteSparse is the default kernel now that the cargo feature is gone, so this
-# differs from `smoke` only by pinning it — which is the point, since `smoke`
-# inherits whatever GRAPH_MATRIX_KERNEL the caller's shell already exports.
+# The compact CSC kernel is the library default (src/sparse_kernel/mod.rs); this
+# pins the example to SuiteSparse so that kernel keeps running end to end, and
+# `smoke` inherits whatever GRAPH_MATRIX_KERNEL the caller's shell exports.
 # `example/object_store_smoke.rs` also accepts `compact` and `rust`.
 # Run the local object-store smoke test pinned to the SuiteSparse kernel.
 smoke-graphblas:
@@ -286,6 +294,18 @@ query-bench:
 # Run low-memory query/build/concurrency profiling.
 query-memory-profile:
     bash scripts/query_memory_profile.sh
+
+# Compare answers with Neo4j on one graph and one query set, through the same
+# driver (needs Docker and PYTHON with the `neo4j` package). Fails on any
+# divergence cypher-compat.md does not document.
+differential:
+    bash scripts/differential_neo4j.sh
+
+# Median of ROUNDS alternating runs on identical store copies; needs PYTHON
+# with the `neo4j` package.
+# Compare two graph-node builds' latency and memory on the same loaded graph.
+perf-compare BASE NEW ROUNDS="3":
+    bash scripts/perf/compare.sh {{BASE}} {{NEW}} {{ROUNDS}}
 
 # Run Query engine exact query correctness benchmark.
 query-correctness:

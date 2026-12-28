@@ -179,6 +179,32 @@ struct ConsistencyTestClient {
 
 struct BlockingRefreshClient;
 
+/// Every query runs for a second, so one holds the only permit.
+struct SlowQueryClient;
+
+#[async_trait]
+impl QueryCellClient for SlowQueryClient {
+    async fn execute_cypher_rows(
+        &self,
+        _context: QueryContext,
+        _query: &str,
+    ) -> Result<QueryResultSet> {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        Ok(QueryResultSet::new(Vec::new(), Vec::new()))
+    }
+
+    async fn execute_cypher_rows_page(
+        &self,
+        context: QueryContext,
+        query: &str,
+        _cursor: Option<QueryCursorToken>,
+        _page_size: usize,
+    ) -> Result<QueryResultPage> {
+        let result = self.execute_cypher_rows(context, query).await?;
+        Ok(QueryResultPage::new(result.columns, result.rows, None))
+    }
+}
+
 #[async_trait]
 impl QueryCellClient for BlockingRefreshClient {
     async fn execute_cypher_rows(
@@ -680,6 +706,62 @@ async fn strong_read_timeout_does_not_wait_for_a_blocked_storage_refresh() {
     assert_eq!(service.active_query_count().await, 0);
 }
 
+/// §11: a queued query waits at most CoDel's interval for a permit, and is
+/// refused with a retryable error instead of queueing behind a full gate.
+#[tokio::test]
+async fn a_query_queued_behind_a_full_gate_is_refused_after_the_delay_budget() {
+    let authorizer = StaticQueryTransportScopeAuthorizer::new()
+        .with_bearer_grant(
+            "secret",
+            QueryTransportScopeGrant::read_graph(GraphScope::default()),
+        )
+        .unwrap();
+    let service = ClientQueryService::new(
+        Arc::new(SlowQueryClient),
+        ClientQueryServiceConfig::default()
+            .with_required_bearer_token("secret")
+            .with_scope_authorizer(Arc::new(authorizer))
+            .with_max_concurrent_queries(1),
+    )
+    .unwrap();
+    let session = authenticated_session(&service);
+    let holder = {
+        let service = service.clone();
+        let session = session.clone();
+        tokio::spawn(async move {
+            service
+                .execute_rows(
+                    &session,
+                    ClientQueryRequest::new(target(), "holder", "MATCH (n {id: 1}) RETURN n.id"),
+                )
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let started = std::time::Instant::now();
+    let error = service
+        .execute_rows(
+            &session,
+            ClientQueryRequest::new(target(), "queued", "MATCH (n {id: 1}) RETURN n.id"),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            GraphError::AdmissionRejected {
+                operation: "query_queue_delay",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(error.admission_is_shared(), "Bolt must see it as retryable");
+    assert!(started.elapsed() < Duration::from_millis(500));
+    holder.abort();
+}
+
 #[tokio::test]
 async fn prepared_pages_reauthorize_after_scope_grant_revocation() {
     let allowed = Arc::new(AtomicBool::new(true));
@@ -1027,26 +1109,29 @@ async fn service_enforces_server_runtime_ceiling_and_cleans_timed_out_queries() 
         )
         .unwrap();
 
-    let oversized = service
-        .execute_rows(
-            &session,
-            ClientQueryRequest::new(
-                target(),
-                "query-oversized-timeout",
-                "MATCH (n {id: 1}) RETURN n.id",
+    // A timeout above the server's limit, or zero ("none"), runs to the limit
+    // rather than being refused.
+    for (query_id, timeout_ms) in [("query-oversized-timeout", 6), ("query-zero-timeout", 0)] {
+        let capped = service
+            .execute_rows(
+                &session,
+                ClientQueryRequest::new(target(), query_id, "MATCH (n {id: 1}) RETURN n.id")
+                    .with_timeout_ms(timeout_ms),
             )
-            .with_timeout_ms(6),
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        oversized,
-        GraphError::AdmissionRejected {
-            operation: "client_query_runtime_ms",
-            actual: 6,
-            limit: 5,
-        }
-    ));
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                capped,
+                GraphError::QueryTimeout {
+                    operation: "client_query_runtime",
+                    limit_ms: 5,
+                    ..
+                }
+            ),
+            "{timeout_ms}: {capped:?}"
+        );
+    }
 
     let timed_out = service
         .execute_rows(
@@ -1289,4 +1374,116 @@ fn client_class_counter_rows_sum_to_the_undimensioned_total() {
         rows.iter().map(|(_, _, count)| count).sum::<u64>(),
         snapshot.queries_failed
     );
+}
+
+/// Slots are bounded in total; when they are taken, a released one goes to
+/// the next tenant with a query waiting, not to the busy tenant's backlog.
+#[tokio::test]
+async fn tenant_shares_hand_released_slots_round_robin() {
+    let shares = Arc::new(TenantShares::new(2));
+    let token = QueryCancellationToken::new();
+    let scope = |name: &str| {
+        GraphScope::new(
+            NamespacePath::root(NamespaceId::new("tenants").unwrap()),
+            GraphId::new(name).unwrap(),
+        )
+    };
+    let (busy, quiet) = (scope("busy"), scope("quiet"));
+    // A tenant alone is not bounded.
+    let alone: Vec<_> = futures::future::join_all((0..4).map(|_| shares.acquire(&busy, &token)))
+        .await
+        .into_iter()
+        .collect::<Result<_>>()
+        .unwrap();
+    drop(alone);
+    // The quiet tenant has just run a query: the two now share two slots.
+    drop(shares.acquire(&quiet, &token).await.unwrap());
+    let first = shares.acquire(&busy, &token).await.unwrap();
+    let second = shares.acquire(&busy, &token).await.unwrap();
+    let start = |tenant: GraphScope| {
+        let shares = Arc::clone(&shares);
+        let token = token.clone();
+        tokio::spawn(async move { shares.acquire(&tenant, &token).await })
+    };
+    // The busy tenant queues three more, then the quiet one queues one.
+    let busy_waiters = [
+        start(busy.clone()),
+        start(busy.clone()),
+        start(busy.clone()),
+    ];
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let quiet_waiter = start(quiet.clone());
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(busy_waiters.iter().all(|waiter| !waiter.is_finished()));
+    assert!(!quiet_waiter.is_finished(), "the total bound holds");
+    // One release: the quiet tenant is next, ahead of the busy backlog.
+    drop(first);
+    let quiet_slot = tokio::time::timeout(std::time::Duration::from_millis(200), quiet_waiter)
+        .await
+        .expect("the quiet tenant is granted the released slot")
+        .unwrap()
+        .unwrap();
+    assert!(busy_waiters.iter().all(|waiter| !waiter.is_finished()));
+    drop((second, quiet_slot));
+    for waiter in busy_waiters {
+        drop(waiter.await.unwrap().unwrap());
+    }
+}
+
+/// An overdue read that never yields (parked on storage) is dropped after its
+/// grace; an overdue write is waited out.
+#[tokio::test]
+async fn an_overdue_read_is_dropped_after_its_grace_and_a_write_is_waited_out() {
+    let grace = Duration::from_millis(50);
+    let read = std::pin::pin!(std::future::pending::<()>());
+    let settled = tokio::time::timeout(
+        Duration::from_secs(5),
+        super::settle_cancelled_query(read, QueryTransportAction::Read, grace),
+    )
+    .await;
+    assert!(settled.is_ok(), "a stuck read must not outlive its grace");
+
+    let write = std::pin::pin!(std::future::pending::<()>());
+    let settled = tokio::time::timeout(
+        Duration::from_millis(300),
+        super::settle_cancelled_query(write, QueryTransportAction::Write, grace),
+    )
+    .await;
+    assert!(settled.is_err(), "a write is waited out, never dropped");
+
+    let finished = std::pin::pin!(async {});
+    super::settle_cancelled_query(finished, QueryTransportAction::Read, Duration::ZERO).await;
+}
+
+#[test]
+fn unwind_rows_a_batch_cannot_mean_run_as_statements() {
+    let resolve = |query: &str, ids: &[u64]| {
+        let rows = ids
+            .iter()
+            .map(|id| {
+                QueryParameterValue::Map(BTreeMap::from(["vertex", "p", "updated_at"].map(
+                    |field| {
+                        (
+                            field.to_string(),
+                            QueryParameterValue::Scalar(VertexPropertyValue::Integer(*id)),
+                        )
+                    },
+                )))
+            })
+            .collect();
+        resolve_unwind_batch(
+            parse_opencypher_unwind_batch(query).unwrap().unwrap(),
+            &BTreeMap::from([("rows".to_string(), QueryParameterValue::List(rows))]),
+        )
+    };
+    let plain = "UNWIND $rows AS row MERGE (n {id: row.vertex}) SET n:Source, n.p = row.p";
+    let guarded = "UNWIND $rows AS row MERGE (n {id: row.vertex}) SET n:Source, \
+                   n.updated_at = row.updated_at, n.__hydradb_update_if_newer_by = row.updated_at";
+    assert!(resolve(plain, &[1, 2]).unwrap().is_some());
+    // From 2^62 a number is no vertex; a repeated MERGE key applies in turn.
+    assert!(resolve(plain, &[1 << 62]).unwrap().is_none());
+    assert!(resolve(plain, &[1, 1]).unwrap().is_none());
+    // A guard means nothing to Cypher: refused, and repeats stay its own.
+    assert!(resolve(guarded, &[1 << 62]).is_err());
+    assert!(resolve(guarded, &[1, 1]).unwrap().is_some());
 }

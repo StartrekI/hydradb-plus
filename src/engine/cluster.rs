@@ -2,8 +2,16 @@ use super::*;
 use crate::keys;
 
 use chrono::Utc;
-use tracing::Instrument as _;
 use hydradb_placement::cell_writer::{self, CellWriterRecord};
+use tracing::Instrument as _;
+
+/// How long a request waits for an open-scope slot when every open scope is in
+/// use, before it is refused with `AdmissionRejected { open_graph_scopes }`.
+#[cfg(feature = "query-transport")]
+const SCOPE_SLOT_WAIT: Duration = Duration::from_secs(1);
+/// The first retry step; it doubles up to 16x while waiting.
+#[cfg(feature = "query-transport")]
+const SCOPE_SLOT_WAIT_STEP_MIN: Duration = Duration::from_millis(2);
 
 /// Stamp a failure onto the span that raised it.
 ///
@@ -123,6 +131,9 @@ impl GraphCluster {
                     return Err(err);
                 }
             };
+            if writable {
+                backfill_vertex_records_best_effort(&shard, &cell_id).await;
+            }
             shards.insert(cell_id, shard);
         }
         Ok(Self { scope, shards })
@@ -456,7 +467,9 @@ impl RoutedGraphCluster {
                 shard.close().await?;
                 continue;
             }
-            shards.insert(cell_id, Arc::new(shard));
+            let shard = Arc::new(shard);
+            shard.enable_topology_on_read();
+            shards.insert(cell_id, shard);
         }
         Ok(Self {
             scope,
@@ -497,6 +510,7 @@ impl RoutedGraphCluster {
                 cache: shard.graph_cache_metrics(),
                 cache_entries: shard.graph_cache_entry_counts().await,
                 cache_resident_bytes: shard.graph_cache_resident_bytes().await,
+                storage_sorted_runs: shard.db.sorted_run_count(),
             });
         }
         metrics
@@ -515,6 +529,44 @@ impl RoutedGraphCluster {
     #[cfg(feature = "query-transport")]
     async fn retire_cell_writer(&self, cell_id: &str) -> Result<bool> {
         self.shard(cell_id)?.retire_writer().await
+    }
+
+    /// A read served from this node's writer sees only what that writer
+    /// committed. Once its lease has lapsed a peer may own the cell and have
+    /// written since, so the writer is retired first and the read falls
+    /// through to the durable reader, which refreshes from object storage: a
+    /// leaseholder serves reads only while it holds the lease (Gray &
+    /// Cheriton's leases; Raft's lease reads).
+    #[cfg(feature = "query-transport")]
+    async fn read_only_under_a_valid_lease(&self, cell_id: &str) -> Result<()> {
+        // A write transaction reads through its storage transaction from its
+        // first statement, so even a read in it needs the cell's writer.
+        if crate::core::state::in_write_mode_explicit_transaction() {
+            return self.ensure_local_writer(cell_id).await;
+        }
+        let Some(leases) = &self.writer_leases else {
+            return Ok(());
+        };
+        let shard = self.shard(cell_id)?;
+        if shard.db.writer_epoch().is_some()
+            && !leases.holds_valid_local(&self.scope, cell_id, &self.local_node_id)
+        {
+            tracing::info!(%cell_id, "lease lapsed: retiring the writer before serving a read");
+            match shard.retire_writer().await {
+                Ok(_) => {}
+                // Already closed, typically fenced by the new owner's writer:
+                // reads skip a closed writer for the durable reader anyway.
+                Err(GraphError::Slate(error))
+                    if matches!(error.kind(), slatedb::ErrorKind::Closed(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "query-transport"))]
+    async fn read_only_under_a_valid_lease(&self, _cell_id: &str) -> Result<()> {
+        Ok(())
     }
 
     #[cfg(feature = "query-transport")]
@@ -614,8 +666,18 @@ impl RoutedGraphCluster {
         // Serve any local fencing backoff before acquiring durable ownership so
         // the wait cannot consume the lease window before SlateDB opens.
         self.await_writer_reopen(shard, cell_id).await?;
+        // A holder missing from a *fresh* live set has had its heartbeat
+        // expire or be withdrawn, so its lease is taken over now rather than
+        // waited out (§9(b)). Only a fresh view is evidence: a grace view is a
+        // cache, and this node itself is never "dead" to itself.
+        let view = self.placement.view();
+        let holder_is_live = |holder: &str| {
+            holder == self.local_node_id
+                || view.state() != hydradb_placement::liveness::ViewState::Fresh
+                || view.nodes().iter().any(|node| node.node_id == holder)
+        };
         let lease_generation = writer_leases
-            .acquire_or_renew(&self.scope, cell_id, &self.local_node_id)
+            .acquire_or_take_over(&self.scope, cell_id, &self.local_node_id, &holder_is_live)
             .await
             .inspect_err(record_error_class)?;
         tracing::Span::current().record("hydradb.writer.lease_generation", lease_generation);
@@ -666,8 +728,43 @@ impl RoutedGraphCluster {
         }
         if !already_writing {
             self.record_cell_writer(shard, cell_id).await;
+            backfill_vertex_records_best_effort(shard, cell_id).await;
         }
         Ok(())
+    }
+
+    /// After an upgrade, backfills now the cells this node owns whose store
+    /// predates vertex records (no `keys::vertex_records_backfilled` marker),
+    /// by taking their writer, whose promotion runs it; on the first write
+    /// alone, a read-only workload would keep missing their edge-only
+    /// vertices. True while work may remain (placement not known yet, or a
+    /// cell still unmarked); the caller stops calling once false.
+    #[cfg(feature = "query-transport")]
+    pub(crate) async fn backfill_owned_cells(&self) -> Result<bool> {
+        if !self.promotable || cfg!(not(feature = "opencypher")) {
+            return Ok(false);
+        }
+        let mut pending = false;
+        for (cell_id, shard) in &self.shards {
+            match self.placement.ownership(&self.scope.to_string(), cell_id) {
+                CellOwnership::Local => {}
+                CellOwnership::Unknown => {
+                    pending = true;
+                    continue;
+                }
+                CellOwnership::Remote { .. } | CellOwnership::Unowned => continue,
+            }
+            if vertex_records_backfilled(shard, cell_id).await? {
+                continue;
+            }
+            if shard.db.writer_epoch().is_some() {
+                backfill_vertex_records_best_effort(shard, cell_id).await;
+            } else if let Err(error) = self.ensure_local_writer(cell_id).await {
+                tracing::warn!(%error, %cell_id, "could not take the writer to backfill vertex records");
+            }
+            pending |= !vertex_records_backfilled(shard, cell_id).await?;
+        }
+        Ok(pending)
     }
 
     /// Ask rendezvous who owns the cell, as its own span.
@@ -1137,6 +1234,8 @@ impl RoutedGraphCluster {
         let plan = shard.plan_query_statement(context, statement)?;
         if plan.is_write() {
             self.ensure_local_writer(&plan.cell_id).await?;
+        } else {
+            self.read_only_under_a_valid_lease(&plan.cell_id).await?;
         }
         shard.execute_query_plan(plan).await
     }
@@ -1163,6 +1262,8 @@ impl RoutedGraphCluster {
         );
         if requires_writer {
             self.ensure_local_writer(&context.cell_id).await?;
+        } else {
+            self.read_only_under_a_valid_lease(&context.cell_id).await?;
         }
         shard.execute_cypher(context, query).await
     }
@@ -1174,8 +1275,22 @@ impl RoutedGraphCluster {
         query: &str,
     ) -> Result<crate::QueryResultSet> {
         self.ensure_query_scope(&context.scope)?;
+        self.read_only_under_a_valid_lease(&context.cell_id).await?;
         let shard = self.shard(&context.cell_id)?;
         shard.execute_cypher_rows(context, query).await
+    }
+
+    /// The plan the cell's planner chooses for a read.
+    #[cfg(feature = "opencypher")]
+    pub async fn explain_cypher_rows(
+        &self,
+        context: crate::QueryContext,
+        query: &str,
+    ) -> Result<crate::RowQueryPlan> {
+        self.ensure_query_scope(&context.scope)?;
+        self.read_only_under_a_valid_lease(&context.cell_id).await?;
+        let shard = self.shard(&context.cell_id)?;
+        shard.explain_opencypher_rows(context, query).await
     }
 
     #[cfg(feature = "opencypher")]
@@ -1187,6 +1302,7 @@ impl RoutedGraphCluster {
         page_size: usize,
     ) -> Result<crate::QueryResultPage> {
         self.ensure_query_scope(&context.scope)?;
+        self.read_only_under_a_valid_lease(&context.cell_id).await?;
         let shard = self.shard(&context.cell_id)?;
         shard
             .execute_cypher_rows_page(context, query, cursor, page_size)
@@ -1210,6 +1326,7 @@ impl RoutedGraphCluster {
                 });
             }
             let cell_id = context.cell_id.clone();
+            self.read_only_under_a_valid_lease(&cell_id).await?;
             let shard = self.shard(&cell_id)?;
             let result_set = shard.execute_cypher_rows(context, query).await?;
             result_sets.insert(cell_id, result_set);
@@ -1392,6 +1509,13 @@ impl ScopedRoutedGraphCluster {
     /// Renew every writer lease held by this process and withdraw any writer
     /// whose ownership can no longer be proven.
     pub async fn renew_writer_leases(&self) -> Vec<WriterLeaseRenewalFailure> {
+        if matches!(
+            self.placement.heartbeat_action(),
+            hydradb_placement::liveness::HeartbeatAction::Withdraw
+        ) {
+            self.step_down_writers().await;
+            return Vec::new();
+        }
         let mut failures = self.writer_leases.renew_local(&self.local_node_id).await;
         for failure in failures.iter_mut().filter(|failure| failure.ownership_lost) {
             let cluster = self
@@ -1415,8 +1539,95 @@ impl ScopedRoutedGraphCluster {
         failures
     }
 
+    /// `RoutedGraphCluster::backfill_owned_cells` for the root scope, once it
+    /// is open (looked up without counting as a use, so it still idles out).
+    /// True while work may remain.
+    pub async fn backfill_owned_cells(&self) -> Result<bool> {
+        let root = self.root_scope();
+        let cluster = self
+            .clusters
+            .lock()
+            .await
+            .get(&root)
+            .map(|entry| Arc::clone(&entry.cluster));
+        match cluster {
+            Some(cluster) => cluster.backfill_owned_cells().await,
+            None => Ok(true),
+        }
+    }
+
     pub fn root_scope(&self) -> GraphScope {
         GraphScope::new(self.root_namespace.clone(), self.graph_id.clone())
+    }
+
+    /// Decision 7, finished: retire every local writer and release its lease
+    /// while this node's placement view is shed.
+    ///
+    /// A shed node withdraws its heartbeat so peers stop routing writes to it,
+    /// but withdrawing alone did not hand anything over. Renewal needs only a
+    /// conditional PUT, so in the partial failure decision 7 is about (LIST
+    /// failing, PUT still landing) the shed node kept renewing; peers could
+    /// never acquire, and its own writes hung on the failing LIST: every write
+    /// to the cell stopped for as long as the fault lasted. Releasing writes a
+    /// tombstone, so a ready peer takes the cell on its next write instead of
+    /// never. Inside grace the lease is kept, as before: a brief LIST blip must
+    /// not bounce a healthy writer.
+    /// Graceful shutdown's hand-over: stop owning cells, then release every
+    /// writer lease, so a peer takes each cell on its next write instead of
+    /// after the lease expires.
+    ///
+    /// Before this the leases were held until `close()`, after the listeners
+    /// had drained: for the whole drain no peer could acquire, and pooled
+    /// connections kept writing here until they were aborted (C9: 427 failed
+    /// writes). Call it after the heartbeat is withdrawn and before the
+    /// listeners stop; writes arriving during the drain get `NotALeader` with
+    /// the new owner, and the routing table already names that owner.
+    pub async fn hand_over_writers(&self) {
+        self.placement.begin_drain();
+        self.step_down_writers().await;
+    }
+
+    async fn step_down_writers(&self) {
+        let close_limit = self.placement.config().heartbeat_interval;
+        for (scope, cell_id) in self.writer_leases.local_cells(&self.local_node_id) {
+            // Release first: it is one conditional PUT, which still lands in the
+            // failure this handles. Closing the writer can block on the failing
+            // LIST inside SlateDB's retries, so it comes second and is bounded;
+            // a writer left open has no lease (so no write passes
+            // `ensure_local_writer`) and the peer's promotion fences its WAL.
+            match self
+                .writer_leases
+                .release_cell(&scope, &cell_id, &self.local_node_id)
+                .await
+            {
+                Ok(()) => {
+                    tracing::info!(%scope, %cell_id, "released writer lease: stepping down")
+                }
+                Err(error) => {
+                    tracing::warn!(%scope, %cell_id, %error, "failed to release writer lease while stepping down")
+                }
+            }
+            let cluster = self
+                .clusters
+                .lock()
+                .await
+                .get(&scope)
+                .map(|entry| Arc::clone(&entry.cluster));
+            if let Some(cluster) = cluster {
+                match tokio::time::timeout(close_limit, cluster.retire_cell_writer(&cell_id)).await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(%scope, %cell_id, %error, "failed to retire writer while stepping down")
+                    }
+                    Err(_) => tracing::warn!(
+                        %scope,
+                        %cell_id,
+                        "retiring the writer while stepping down timed out; its lease is released"
+                    ),
+                }
+            }
+        }
     }
 
     fn validate_scope(&self, scope: &GraphScope) -> Result<()> {
@@ -1435,19 +1646,56 @@ impl ScopedRoutedGraphCluster {
 
     fn options_for_scope(&self, scope: &GraphScope) -> GraphOpenOptions {
         let mut options = self.options.clone();
-        if let Some(root) = &options.cache.object_store_cache_dir {
-            let mut scoped_root = root.join("scopes");
-            for segment in scope.namespace.segments() {
-                scoped_root.push(segment.as_str());
-            }
-            scoped_root.push("graphs");
-            scoped_root.push(scope.graph_id.as_str());
-            options.cache.object_store_cache_dir = Some(scoped_root);
-        }
-        if let Some(bytes) = options.cache.object_store_cache_bytes {
-            options.cache.object_store_cache_bytes = Some((bytes / self.max_open_scopes).max(1));
-        }
+        // Each scope may fill the whole disk budget: `maintain_caches` keeps
+        // all of them together under it. A static `budget / max_open_scopes`
+        // gave one open scope a 32nd of the disk (256 MiB of 8 GiB), and a
+        // 1.5 GiB store refetched 4 MiB parts on every block miss: 4.5 ms a
+        // miss against 0.04 ms, cold queries 94 ms against 3 ms.
+        options.cache.object_store_cache_dir = self.scope_cache_dir(scope);
         options
+    }
+
+    /// The disk-cache directory of `scope`, under the node's cache root.
+    fn scope_cache_dir(&self, scope: &GraphScope) -> Option<std::path::PathBuf> {
+        let root = self.options.cache.object_store_cache_dir.as_ref()?;
+        let mut scoped_root = root.join("scopes");
+        for segment in scope.namespace.segments() {
+            scoped_root.push(segment.as_str());
+        }
+        scoped_root.push("graphs");
+        scoped_root.push(scope.graph_id.as_str());
+        Some(scoped_root)
+    }
+
+    /// Keep the disk cache's scope directories, each of which may grow to the
+    /// whole budget, together under it. Returns the bytes deleted.
+    pub async fn maintain_caches(&self) -> Result<u64> {
+        let (Some(root), Some(budget)) = (
+            self.options.cache.object_store_cache_dir.clone(),
+            self.options.cache.object_store_cache_bytes,
+        ) else {
+            return Ok(0);
+        };
+        let open: Vec<std::path::PathBuf> = self
+            .clusters
+            .lock()
+            .await
+            .keys()
+            .filter_map(|scope| self.scope_cache_dir(scope))
+            .collect();
+        let disk_error = |error: std::io::Error| {
+            GraphError::ObjectStore(slatedb::object_store::Error::Generic {
+                store: "disk_cache",
+                source: Box::new(error),
+            })
+        };
+        let deleted = tokio::task::spawn_blocking(move || {
+            trim_disk_cache(&root.join("scopes"), budget as u64, &open)
+        })
+        .await
+        .map_err(|error| disk_error(std::io::Error::other(error)))?
+        .map_err(disk_error)?;
+        Ok(deleted)
     }
 
     pub(crate) async fn cluster_for_scope(
@@ -1455,6 +1703,7 @@ impl ScopedRoutedGraphCluster {
         scope: &GraphScope,
     ) -> Result<Arc<RoutedGraphCluster>> {
         self.validate_scope(scope)?;
+        let mut slot_wait = Duration::ZERO;
         loop {
             let access = self.access_clock.fetch_add(1, Ordering::Relaxed) + 1;
             if let Some(cluster) = self.cached_scope(scope, access).await {
@@ -1491,22 +1740,20 @@ impl ScopedRoutedGraphCluster {
                 let _ = closing.wait_for(|closed| *closed).await;
                 continue;
             }
-            let (evicted, reservation) = {
+            let admitted = 'admit: {
                 let mut clusters = self.clusters.lock().await;
                 let occupied = clusters
                     .len()
                     .saturating_add(self.scope_open_reservations.load(Ordering::Acquire));
                 let evicted = if occupied >= self.max_open_scopes {
-                    let candidate = clusters
+                    let Some(candidate) = clusters
                         .iter()
                         .filter(|(_, entry)| Arc::strong_count(&entry.cluster) == 1)
                         .min_by_key(|(_, entry)| entry.last_used)
                         .map(|(scope, _)| scope.clone())
-                        .ok_or(GraphError::AdmissionRejected {
-                            operation: "open_graph_scopes",
-                            actual: occupied.saturating_add(1) as u64,
-                            limit: self.max_open_scopes as u64,
-                        })?;
+                    else {
+                        break 'admit Err(occupied);
+                    };
                     let entry = clusters
                         .remove(&candidate)
                         .expect("selected scoped cluster must still exist");
@@ -1519,12 +1766,34 @@ impl ScopedRoutedGraphCluster {
                     None
                 };
                 self.scope_open_reservations.fetch_add(1, Ordering::AcqRel);
-                (
+                Ok((
                     evicted,
                     ScopedOpenReservation::new(&self.scope_open_reservations),
-                )
+                ))
             };
             drop(capacity_guard);
+            // Every open scope has a query in flight. Those finish in
+            // milliseconds and free a slot, so wait for one rather than fail:
+            // refusing at once turned 12 busy tenants into a 72% error rate.
+            let (evicted, reservation) = match admitted {
+                Ok(admitted) => admitted,
+                Err(occupied) => {
+                    drop(scope_open_guard);
+                    if slot_wait >= SCOPE_SLOT_WAIT {
+                        return Err(GraphError::AdmissionRejected {
+                            operation: "open_graph_scopes",
+                            actual: occupied.saturating_add(1) as u64,
+                            limit: self.max_open_scopes as u64,
+                        });
+                    }
+                    let step = SCOPE_SLOT_WAIT_STEP_MIN
+                        .saturating_mul(1 << (slot_wait.as_millis() / 8).min(4))
+                        .min(SCOPE_SLOT_WAIT - slot_wait);
+                    tokio::time::sleep(step).await;
+                    slot_wait += step;
+                    continue;
+                }
+            };
             if let Some((candidate, cluster, close)) = evicted {
                 let cluster = Arc::try_unwrap(cluster).map_err(|_| GraphError::CorruptValue {
                     key: format!("scoped-cluster/{candidate}"),
@@ -1571,6 +1840,7 @@ impl ScopedRoutedGraphCluster {
                 ScopedRoutedClusterEntry {
                     cluster: Arc::clone(&cluster),
                     last_used: access,
+                    last_used_at: std::time::Instant::now(),
                 },
             );
             return Ok(cluster);
@@ -1593,6 +1863,7 @@ impl ScopedRoutedGraphCluster {
         let mut clusters = self.clusters.lock().await;
         let entry = clusters.get_mut(scope)?;
         entry.last_used = access;
+        entry.last_used_at = std::time::Instant::now();
         Some(Arc::clone(&entry.cluster))
     }
 
@@ -1615,28 +1886,49 @@ impl ScopedRoutedGraphCluster {
     /// cluster completes the handoff; a later read can reopen the scope, while a
     /// write still has to pass `ensure_local_writer` against the latest view.
     pub async fn retire_unowned_writers(&self) -> Result<usize> {
-        let _capacity_guard = self.scope_capacity_gate.lock().await;
-        let candidates = {
-            let clusters = self.clusters.lock().await;
-            clusters
-                .iter()
-                .filter(|(_, entry)| {
-                    Arc::strong_count(&entry.cluster) == 1 && entry.cluster.holds_unowned_writer()
-                })
-                .map(|(scope, _)| scope.clone())
-                .collect::<Vec<_>>()
-        };
+        self.retire_scopes(
+            |entry| entry.cluster.holds_unowned_writer(),
+            "scoped-clusters/placement-retire",
+        )
+        .await
+    }
 
-        let mut retiring = Vec::with_capacity(candidates.len());
+    /// Close every scope nobody has used for `idle_for` (§6, I9).
+    ///
+    /// An open scope costs S3 requests whether or not it is used: its writer
+    /// polls the manifest and its compactor polls for work. Before this a scope
+    /// left the cache only when the cap forced an eviction, so below the cap an
+    /// idle tenant paid ~200 requests a minute forever, and raising the cap to
+    /// 32 multiplied that. Closing after a quiet period is Neon's
+    /// suspend-on-idle (L24); the next request reopens the scope (I1: ~210 ms
+    /// and ~450 requests cold), so the TTL should exceed the time in which
+    /// polling costs more than that — about 2–3 minutes. The writer lease is
+    /// released with the scope (one PUT), which also stops its renewals; the
+    /// next write reacquires it.
+    pub async fn retire_idle_scopes(&self, idle_for: Duration) -> Result<usize> {
+        self.retire_scopes(
+            |entry| entry.last_used_at.elapsed() >= idle_for,
+            "scoped-clusters/idle-retire",
+        )
+        .await
+    }
+
+    /// Remove and close every unreferenced scope `retire` selects.
+    async fn retire_scopes(
+        &self,
+        retire: impl Fn(&ScopedRoutedClusterEntry) -> bool,
+        failure_key: &str,
+    ) -> Result<usize> {
+        let _capacity_guard = self.scope_capacity_gate.lock().await;
+        let mut retiring = Vec::new();
         {
             let mut clusters = self.clusters.lock().await;
+            let candidates = clusters
+                .iter()
+                .filter(|(_, entry)| Arc::strong_count(&entry.cluster) == 1 && retire(entry))
+                .map(|(scope, _)| scope.clone())
+                .collect::<Vec<_>>();
             for scope in candidates {
-                let Some(entry) = clusters.get(&scope) else {
-                    continue;
-                };
-                if Arc::strong_count(&entry.cluster) != 1 || !entry.cluster.holds_unowned_writer() {
-                    continue;
-                }
                 let Some(entry) = clusters.remove(&scope) else {
                     continue;
                 };
@@ -1651,6 +1943,7 @@ impl ScopedRoutedGraphCluster {
                             ScopedRoutedClusterEntry {
                                 cluster,
                                 last_used: entry.last_used,
+                                last_used_at: entry.last_used_at,
                             },
                         );
                     }
@@ -1674,7 +1967,7 @@ impl ScopedRoutedGraphCluster {
             Ok(retired)
         } else {
             Err(GraphError::CorruptValue {
-                key: "scoped-clusters/placement-retire".to_string(),
+                key: failure_key.to_string(),
                 reason: failures.join("; "),
             })
         }
@@ -1730,7 +2023,7 @@ impl ScopedRoutedGraphCluster {
     /// It does not eliminate it — the scope currently being read is still
     /// un-evictable. Eliminating it needs an explicit in-use count separate
     /// from the `Arc` count, which is more machinery than the residual risk
-    /// justifies at `max_open_scopes = 8` and a 60s export interval.
+    /// justifies at the default `max_open_scopes` (32) and a 60s export interval.
     ///
     /// A `Weak` that fails to upgrade means the scope was evicted between the
     /// snapshot and its turn. That is a skip, not an error: the metrics are
@@ -1883,16 +2176,64 @@ async fn close_routed_shards_best_effort(shards: BTreeMap<String, Arc<GraphShard
 
 #[cfg(all(test, feature = "query-transport"))]
 mod scoped_cluster_tests {
+    use hydradb_placement::heartbeat::{self, Heartbeat};
     use slatedb::object_store::memory::InMemory;
     use slatedb::object_store::path::Path;
     use slatedb::object_store::prefix::PrefixStore;
-    use hydradb_placement::heartbeat::{self, Heartbeat};
 
     use super::*;
     use crate::NamespaceId;
 
+    /// Scopes get their own cache directories, and each may use the whole disk
+    /// budget: `maintain_caches` keeps them together under it
+    /// (`trim_disk_cache_*` below). A 32nd each starved one open large store.
+    fn part(dir: &std::path::Path, name: &str, len: usize) -> std::path::PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, vec![0_u8; len]).unwrap();
+        // Distinct modification times, oldest first in creation order.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        path
+    }
+
     #[test]
-    fn scoped_clusters_partition_the_local_slate_cache_budget() {
+    fn trim_disk_cache_keeps_scopes_under_one_budget_closed_scopes_first() {
+        let root = tempfile::tempdir().unwrap();
+        let scopes = root.path().join("scopes");
+        let open_scope = scopes.join("a/graphs/g");
+        let closed_scope = scopes.join("b/graphs/g");
+        let open_old = part(&open_scope.join("x.sst"), "_part4mb-000000000", 1_000);
+        let closed = part(&closed_scope.join("y.sst"), "_part4mb-000000000", 1_000);
+        let open_new = part(&open_scope.join("x.sst"), "_part4mb-000000001", 1_000);
+        let head = part(&open_scope.join("x.sst"), "_head", 10);
+        let writing = part(
+            &open_scope.join("x.sst"),
+            "_part4mb-000000002._tmpab12",
+            1_000,
+        );
+        let open = vec![open_scope.clone()];
+
+        // Under budget: nothing is touched.
+        assert_eq!(trim_disk_cache(&scopes, 10_000, &open).unwrap(), 0);
+        // 4,010 bytes against 3,000: down to 2,700 needs two parts; the
+        // closed scope's goes first although it is newer than `open_old`.
+        assert_eq!(trim_disk_cache(&scopes, 3_000, &open).unwrap(), 2_000);
+        assert!(!closed.exists(), "a closed scope's part went first");
+        assert!(!open_old.exists(), "then the oldest open part");
+        assert!(open_new.exists() && head.exists());
+        assert!(
+            writing.exists(),
+            "a part still being written is never deleted"
+        );
+        // A missing root is an empty cache, not an error.
+        assert_eq!(
+            trim_disk_cache(&root.path().join("missing"), 1, &open).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn scoped_clusters_share_the_local_slate_cache_budget() {
         let root = NamespacePath::root(NamespaceId::new("production").unwrap());
         let graph_id = GraphId::new("hydradb").unwrap();
         let runtime = ScopedRoutedGraphCluster::new(
@@ -1926,8 +2267,8 @@ mod scoped_cluster_tests {
 
         let first_options = runtime.options_for_scope(&first);
         let second_options = runtime.options_for_scope(&second);
-        assert_eq!(first_options.cache.object_store_cache_bytes, Some(100));
-        assert_eq!(second_options.cache.object_store_cache_bytes, Some(100));
+        assert_eq!(first_options.cache.object_store_cache_bytes, Some(800));
+        assert_eq!(second_options.cache.object_store_cache_bytes, Some(800));
         assert_ne!(
             first_options.cache.object_store_cache_dir,
             second_options.cache.object_store_cache_dir
@@ -1967,6 +2308,33 @@ mod scoped_cluster_tests {
                 .unwrap(),
             runtime.root_scope().graph_id,
         )
+    }
+
+    /// §6/I9: a scope unused for the idle timeout is closed even below the
+    /// cap; a recently used one and one still referenced stay open.
+    #[tokio::test]
+    async fn idle_scopes_are_closed_below_the_cap() {
+        let runtime = runtime_at_capacity("graph/idle-retire", 8);
+        let idle = tenant_scope(&runtime, "tenant-idle");
+        let busy = tenant_scope(&runtime, "tenant-busy");
+        let held = tenant_scope(&runtime, "tenant-held");
+        drop(runtime.cluster_for_scope(&idle).await.unwrap());
+        let held_cluster = runtime.cluster_for_scope(&held).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        drop(runtime.cluster_for_scope(&busy).await.unwrap());
+
+        assert_eq!(
+            runtime
+                .retire_idle_scopes(Duration::from_millis(50))
+                .await
+                .unwrap(),
+            1
+        );
+        let loaded = runtime.loaded_scopes().await;
+        assert!(!loaded.contains(&idle), "the idle scope stays open");
+        assert!(loaded.contains(&busy) && loaded.contains(&held));
+        drop(held_cluster);
+        runtime.close().await.unwrap();
     }
 
     /// Fill the map to `max_open_scopes`, returning the scopes in map order.
@@ -2922,6 +3290,120 @@ mod scoped_cluster_tests {
 }
 
 /// Touch point (b): the promotion gate, in all the states this layer can reach.
+/// Whether `cell_id`'s store has its vertex records backfilled (always, in a
+/// build without the backfill).
+#[cfg(feature = "query-transport")]
+async fn vertex_records_backfilled(shard: &GraphShard, cell_id: &str) -> Result<bool> {
+    #[cfg(feature = "opencypher")]
+    return Ok(shard
+        .read_remote(&keys::vertex_records_backfilled(cell_id))
+        .await?
+        .is_some());
+    #[cfg(not(feature = "opencypher"))]
+    {
+        let _ = (shard, cell_id);
+        Ok(true)
+    }
+}
+
+/// `GraphShard::backfill_vertex_records`, then `backfill_parallel_relationship_counts`, when a node
+/// starts writing a cell:
+/// a no-op once done; a failure is logged and retried at the next start.
+async fn backfill_vertex_records_best_effort(shard: &GraphShard, cell_id: &str) {
+    #[cfg(feature = "opencypher")]
+    match shard.backfill_vertex_records(cell_id).await {
+        Ok(0) => {}
+        Ok(written) => {
+            tracing::info!(%cell_id, written, "backfilled vertex records for edge endpoints")
+        }
+        Err(error) => tracing::warn!(%error, %cell_id, "vertex record backfill failed"),
+    }
+    #[cfg(feature = "opencypher")]
+    match shard.backfill_parallel_relationship_counts(cell_id).await {
+        Ok(pairs) => tracing::debug!(%cell_id, pairs, "parallel relationship counts marked exact"),
+        Err(error) => {
+            tracing::warn!(%error, %cell_id, "parallel relationship count backfill failed")
+        }
+    }
+    #[cfg(not(feature = "opencypher"))]
+    let _ = (shard, cell_id);
+}
+
+/// Delete cached parts under `root` until the directory holds at most 90% of
+/// `budget` bytes, when it holds more than `budget`: parts outside the `open`
+/// scope directories first, then the least recently written. Only finished
+/// parts (`_part…`; SlateDB writes `…._tmp…` and renames) are deleted. A
+/// missing part is a cache miss SlateDB refetches (`read_part` returns
+/// `Ok(None)`), and an open handle to a deleted file still reads, so trimming
+/// costs refetches, never errors or wrong answers. Returns the bytes deleted.
+// ponytail: oldest-written, not least-recently-read (atime is unreliable);
+// SlateDB's per-scope evictors still keep each scope's hot parts by access.
+#[cfg(feature = "query-transport")]
+pub(crate) fn trim_disk_cache(
+    root: &std::path::Path,
+    budget: u64,
+    open: &[std::path::PathBuf],
+) -> std::io::Result<u64> {
+    type Part = (bool, std::time::SystemTime, u64, std::path::PathBuf);
+    fn walk(
+        dir: &std::path::Path,
+        total: &mut u64,
+        parts: &mut Vec<Part>,
+        open: &[std::path::PathBuf],
+    ) -> std::io::Result<()> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if metadata.is_dir() {
+                walk(&path, total, parts, open)?;
+                continue;
+            }
+            *total = total.saturating_add(metadata.len());
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("_part") && !name.contains("_tmp") {
+                let in_open_scope = open.iter().any(|scope| path.starts_with(scope));
+                let written = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
+                parts.push((in_open_scope, written, metadata.len(), path));
+            }
+        }
+        Ok(())
+    }
+    let mut total = 0_u64;
+    let mut parts = Vec::new();
+    walk(root, &mut total, &mut parts, open)?;
+    if total <= budget {
+        return Ok(0);
+    }
+    let target = budget / 10 * 9;
+    // Closed scopes' parts first (`false` sorts first), then the oldest.
+    parts.sort_by_key(|part| (part.0, part.1));
+    let mut deleted = 0_u64;
+    for (_, _, len, path) in parts {
+        if total <= target {
+            break;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        total = total.saturating_sub(len);
+        deleted = deleted.saturating_add(len);
+    }
+    Ok(deleted)
+}
+
 #[cfg(test)]
 mod placement_gate_tests {
     use super::*;
@@ -3093,6 +3575,322 @@ mod placement_gate_tests {
         cluster.close().await.unwrap();
     }
 
+    /// C12: LIST failing on the lease owner while PUT still works. Before the
+    /// step-down the shed owner kept renewing its lease with conditional PUTs,
+    /// so no peer could ever acquire the cell and every write stopped. Now one
+    /// reconciler tick past grace closes the writer and releases the lease, and
+    /// a peer acquires at once — with a 30 s lease, only a release allows that.
+    #[cfg(feature = "query-transport")]
+    #[tokio::test]
+    async fn a_shed_node_releases_its_writer_lease_so_a_peer_can_take_over() {
+        let base_path = "graph/shed-release";
+        let store = ListFailingStore::new();
+        let config = PlacementConfig {
+            heartbeat_interval: Duration::from_millis(100),
+            heartbeat_timeout: Duration::from_secs(1),
+        };
+        let placement = PlacementView::new("node-a", ["node-a"], config).unwrap();
+        let runtime = crate::ScopedRoutedGraphCluster::new_with_writer_lease_duration(
+            base_path,
+            crate::NamespacePath::root(crate::NamespaceId::new("production").unwrap()),
+            crate::GraphId::new("hydradb").unwrap(),
+            "node-a",
+            ObjectStoreNodeDirectory::new(["cell-0"], ["node-a"]).unwrap(),
+            placement.clone(),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            GraphOpenOptions::default(),
+            GraphMemoryConfig::default(),
+            4,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let root = runtime.root_scope();
+        let scope = GraphScope::new(
+            root.namespace
+                .child(crate::NamespaceId::new("tenant-a").unwrap())
+                .unwrap(),
+            root.graph_id,
+        );
+        placement
+            .refresh(store.as_ref(), &Path::from(base_path))
+            .await;
+        let cluster = runtime
+            .cluster_for_scope_write(&scope, "cell-0")
+            .await
+            .unwrap();
+        let writer = cluster.shard("cell-0").unwrap().db.writer().unwrap();
+        drop(cluster);
+
+        store.break_list();
+        tokio::time::sleep(config.heartbeat_timeout * 2).await;
+        let view = placement
+            .refresh(store.as_ref(), &Path::from(base_path))
+            .await;
+        assert_eq!(view.candidates(), None, "the view must have shed");
+
+        assert!(runtime.renew_writer_leases().await.is_empty());
+        assert_eq!(
+            writer.status().close_reason,
+            Some(slatedb::CloseReason::Clean),
+            "a shed node closes its writer"
+        );
+        let peer = ObjectStoreWriterLeaseDirectory::with_duration_and_holder(
+            base_path,
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            Duration::from_secs(30),
+            "peer-process",
+        );
+        peer.acquire_or_renew(&scope, "cell-0", "node-b")
+            .await
+            .expect("a released lease moves to a peer without waiting for expiry");
+        runtime.close().await.unwrap();
+    }
+
+    /// A node whose lease lapsed, and whose cell a peer took over and wrote
+    /// to, does not answer reads from its old writer: it retires the writer
+    /// and reads durable data, the peer's write included.
+    #[cfg(all(feature = "query-transport", feature = "opencypher"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_whose_lease_lapsed_reads_the_new_owners_writes() {
+        let base_path = "graph/lapsed-lease-reads";
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let lease = Duration::from_millis(800);
+        let runtime = |node: &'static str| {
+            let config = PlacementConfig {
+                heartbeat_interval: Duration::from_millis(100),
+                heartbeat_timeout: Duration::from_secs(1),
+            };
+            let placement = PlacementView::new(node, [node], config).unwrap();
+            let runtime = crate::ScopedRoutedGraphCluster::new_with_writer_lease_duration(
+                base_path,
+                crate::NamespacePath::root(crate::NamespaceId::new("production").unwrap()),
+                crate::GraphId::new("hydradb").unwrap(),
+                node,
+                ObjectStoreNodeDirectory::new(["cell-0"], [node]).unwrap(),
+                placement.clone(),
+                Arc::clone(&store),
+                GraphOpenOptions::default(),
+                GraphMemoryConfig::default(),
+                4,
+                lease,
+            )
+            .unwrap();
+            (runtime, placement)
+        };
+        let (a, a_view) = runtime("node-a");
+        a_view.refresh(store.as_ref(), &Path::from(base_path)).await;
+        let scope = a.root_scope();
+        let count = "MATCH (o:Order) RETURN count(o)";
+        let a_cluster = a.cluster_for_scope_write(&scope, "cell-0").await.unwrap();
+        a_cluster
+            .execute_cypher(
+                {
+                    let mut context = crate::QueryContext::new("cell-0", "a-write");
+                    context.scope = scope.clone();
+                    context
+                },
+                "CREATE (:Order {by: 'a'})",
+            )
+            .await
+            .unwrap();
+        drop(a_cluster);
+        // A stops renewing; its lease lapses and B takes the cell over.
+        tokio::time::sleep(lease * 2).await;
+        let (b, b_view) = runtime("node-b");
+        b_view.refresh(store.as_ref(), &Path::from(base_path)).await;
+        let b_cluster = b.cluster_for_scope_write(&scope, "cell-0").await.unwrap();
+        b_cluster
+            .execute_cypher(
+                {
+                    let mut context = crate::QueryContext::new("cell-0", "b-write");
+                    context.scope = scope.clone();
+                    context
+                },
+                "CREATE (:Order {by: 'b'})",
+            )
+            .await
+            .unwrap();
+        drop(b_cluster);
+        // A's next read sees B's write, not its old writer's view.
+        let a_cluster = a.cluster_for_scope(&scope).await.unwrap();
+        let rows = a_cluster
+            .execute_cypher_rows(
+                {
+                    let mut context = crate::QueryContext::new("cell-0", "a-read");
+                    context.scope = scope.clone();
+                    context
+                },
+                count,
+            )
+            .await
+            .unwrap()
+            .rows;
+        assert_eq!(rows[0].values, vec![crate::QueryValue::Count(2)]);
+        assert!(
+            a_cluster
+                .shard("cell-0")
+                .unwrap()
+                .db
+                .writer_epoch()
+                .is_none(),
+            "the lapsed writer was retired"
+        );
+        drop(a_cluster);
+        b.close().await.unwrap();
+        a.close().await.unwrap();
+    }
+
+    /// §9(a): a draining node releases its leases at once, refuses writes
+    /// with the peer as the hint, and stops naming itself as the owner.
+    #[cfg(feature = "query-transport")]
+    #[tokio::test]
+    async fn a_draining_node_hands_its_cells_to_a_peer() {
+        let base_path = "graph/drain-handover";
+        let store = ListFailingStore::new();
+        let config = PlacementConfig {
+            heartbeat_interval: Duration::from_millis(100),
+            heartbeat_timeout: Duration::from_secs(1),
+        };
+        // Only node-a is configured, so it owns the cell until it drains; a
+        // peer outside the fleet keeps the hand-over target deterministic.
+        let placement = PlacementView::new("node-a", ["node-a"], config).unwrap();
+        let runtime = crate::ScopedRoutedGraphCluster::new_with_writer_lease_duration(
+            base_path,
+            crate::NamespacePath::root(crate::NamespaceId::new("production").unwrap()),
+            crate::GraphId::new("hydradb").unwrap(),
+            "node-a",
+            ObjectStoreNodeDirectory::new(["cell-0"], ["node-a"]).unwrap(),
+            placement.clone(),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            GraphOpenOptions::default(),
+            GraphMemoryConfig::default(),
+            4,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let root = runtime.root_scope();
+        let scope = GraphScope::new(
+            root.namespace
+                .child(crate::NamespaceId::new("tenant-a").unwrap())
+                .unwrap(),
+            root.graph_id,
+        );
+        placement
+            .refresh(store.as_ref(), &Path::from(base_path))
+            .await;
+        drop(
+            runtime
+                .cluster_for_scope_write(&scope, "cell-0")
+                .await
+                .unwrap(),
+        );
+
+        runtime.hand_over_writers().await;
+
+        let scope_name = scope.to_string();
+        assert_eq!(placement.owner(&scope_name, "cell-0"), None);
+        let error = runtime
+            .cluster_for_scope_write(&scope, "cell-0")
+            .await
+            .err()
+            .expect("a draining node refuses writes");
+        assert!(
+            matches!(error, GraphError::NotCellWriter { owner: None, .. }),
+            "{error:?}"
+        );
+        let peer = ObjectStoreWriterLeaseDirectory::with_duration_and_holder(
+            base_path,
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            Duration::from_secs(30),
+            "peer-process",
+        );
+        peer.acquire_or_renew(&scope, "cell-0", "node-b")
+            .await
+            .expect("the lease moves to a peer without waiting for expiry");
+        runtime.close().await.unwrap();
+    }
+
+    /// §9(b): a lease whose holder is absent from a fresh live set is taken
+    /// over at once instead of after it expires (C8: 31 s after kill -9).
+    #[cfg(feature = "query-transport")]
+    #[tokio::test]
+    async fn a_lease_held_by_a_dead_node_is_taken_over_without_waiting() {
+        let base_path = "graph/dead-holder-takeover";
+        let store = ListFailingStore::new();
+        let config = PlacementConfig {
+            heartbeat_interval: Duration::from_millis(10),
+            heartbeat_timeout: Duration::from_millis(30),
+        };
+        let placement = PlacementView::new("node-a", ["node-a", "node-b"], config).unwrap();
+        let runtime = crate::ScopedRoutedGraphCluster::new_with_writer_lease_duration(
+            base_path,
+            crate::NamespacePath::root(crate::NamespaceId::new("production").unwrap()),
+            crate::GraphId::new("hydradb").unwrap(),
+            "node-a",
+            ObjectStoreNodeDirectory::new(["cell-0"], ["node-a", "node-b"]).unwrap(),
+            placement.clone(),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            GraphOpenOptions::default(),
+            GraphMemoryConfig::default(),
+            4,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let root = runtime.root_scope();
+        let scope = GraphScope::new(
+            root.namespace
+                .child(crate::NamespaceId::new("tenant-a").unwrap())
+                .unwrap(),
+            root.graph_id,
+        );
+        ObjectStoreWriterLeaseDirectory::with_duration_and_holder(
+            base_path,
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            Duration::from_secs(30),
+            "crashed-process",
+        )
+        .acquire_or_renew(&scope, "cell-0", "node-b")
+        .await
+        .unwrap();
+
+        // Inside grace the view is a cache, not evidence: the lease stands.
+        assert!(matches!(
+            runtime.cluster_for_scope_write(&scope, "cell-0").await,
+            Err(GraphError::NotCellWriter { .. })
+        ));
+
+        // Past the startup window node-b has no heartbeat, so it is dead.
+        tokio::time::sleep(config.heartbeat_timeout * 2).await;
+        placement
+            .refresh(store.as_ref(), &Path::from(base_path))
+            .await;
+        runtime
+            .cluster_for_scope_write(&scope, "cell-0")
+            .await
+            .expect("a dead holder's lease is taken over");
+        runtime.close().await.unwrap();
+    }
+
+    /// The draining node leaves the candidate set, so a two-node fleet's
+    /// owner becomes the peer for every cell.
+    #[test]
+    fn a_draining_node_names_its_peer_as_owner() {
+        let placement =
+            PlacementView::new("node-a", ["node-a", "node-b"], PlacementConfig::default()).unwrap();
+        let owned_by_a = (0..64)
+            .map(|i| format!("cell-{i}"))
+            .find(|cell| placement.owner("s", cell).as_deref() == Some("node-a"))
+            .unwrap();
+        placement.begin_drain();
+        assert_eq!(placement.owner("s", &owned_by_a).as_deref(), Some("node-b"));
+        assert_eq!(
+            placement.ownership("s", &owned_by_a),
+            CellOwnership::Remote {
+                node_id: "node-b".to_string()
+            }
+        );
+    }
+
     /// The fourth state, and the one this layer cannot reach on its own:
     /// `LiveNodeSet` always counts the local node live, so a *successful* view
     /// never has an empty candidate list. The seam's own tests build one by
@@ -3256,13 +4054,13 @@ mod cell_writer_record_tests {
 
     use async_trait::async_trait;
     use futures::stream::BoxStream;
+    use hydradb_placement::cell_writer::{read_cell_writer, CellWriterRecord, CELL_WRITER_PREFIX};
     use slatedb::object_store::memory::InMemory;
     use slatedb::object_store::path::Path;
     use slatedb::object_store::{
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
         PutMultipartOptions, PutOptions, PutPayload, PutResult,
     };
-    use hydradb_placement::cell_writer::{read_cell_writer, CellWriterRecord, CELL_WRITER_PREFIX};
 
     const CELL: &str = "cell-a";
     const FLEET: &[&str] = &["node-a", "node-b", "node-c"];

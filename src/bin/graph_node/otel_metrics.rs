@@ -803,6 +803,16 @@ pub const OTEL_COUNTERS: &[OtelCounter] = &[
     },
     OtelCounter {
         source: CounterSource::Shard,
+        field: "query_kernel_trail_refusals",
+        export: OtelCounterExport::PerCell("hydradb.shard.query.kernel_trail_refusals"),
+    },
+    OtelCounter {
+        source: CounterSource::Shard,
+        field: "query_batched_expansions",
+        export: OtelCounterExport::PerCell("hydradb.shard.query.batched_expansions"),
+    },
+    OtelCounter {
+        source: CounterSource::Shard,
         field: "graph_compute_tasks",
         export: OtelCounterExport::PerCell("hydradb.shard.compute.tasks"),
     },
@@ -880,9 +890,7 @@ pub const OTEL_COUNTERS: &[OtelCounter] = &[
     OtelCounter {
         source: CounterSource::ShardCache,
         field: "relationship_property_rows_misses",
-        export: OtelCounterExport::PerCell(
-            "hydradb.shard.cache.relationship_property_rows.misses",
-        ),
+        export: OtelCounterExport::PerCell("hydradb.shard.cache.relationship_property_rows.misses"),
     },
     OtelCounter {
         source: CounterSource::ShardCache,
@@ -1707,8 +1715,8 @@ mod tests {
         let enumerated = enumerated_counter_fields();
         assert_eq!(
             enumerated.len(),
-            67,
-            "35 operational + 19 cache + 11 client counters, plus the two \
+            69,
+            "37 operational + 19 cache + 11 client counters, plus the two \
              error-class breakdowns: {enumerated:#?}"
         );
 
@@ -1852,7 +1860,7 @@ mod tests {
         let exported = enumerated_counter_fields();
         assert_eq!(
             exported.len() + TRANSPORT_ONLY_COUNTERS.len(),
-            67 + 23,
+            69 + 23,
             "every counter the kernel declares is either exported or pinned here"
         );
 
@@ -2189,8 +2197,9 @@ mod tests {
                 .any(|label| label.key() == "db.namespace"),
             "db.namespace became a metric label"
         );
-        assert!(hydradb_telemetry::semconv::SPAN_ONLY_KEYS
-            .contains(&hydradb_telemetry::semconv::SCOPE));
+        assert!(
+            hydradb_telemetry::semconv::SPAN_ONLY_KEYS.contains(&hydradb_telemetry::semconv::SCOPE)
+        );
     }
 
     /// `le` is the join between the two exports. The seconds rendering is the
@@ -2250,6 +2259,7 @@ mod tests {
                     cache: GraphCacheMetricsSnapshot::default(),
                     cache_entries: Default::default(),
                     cache_resident_bytes: Default::default(),
+                    storage_sorted_runs: None,
                 },
             },
         )
@@ -2280,7 +2290,7 @@ mod tests {
             .collect();
         assert_eq!(
             enumerated.len(),
-            35,
+            37,
             "the operational snapshot's scalar counters changed: {enumerated:#?}"
         );
 

@@ -404,6 +404,16 @@ pub const PROMETHEUS_COUNTERS: &[PrometheusCounter] = &[
     },
     PrometheusCounter {
         source: CounterSource::Shard,
+        field: "query_kernel_trail_refusals",
+        export: PrometheusCounterExport::PerCell("graph_query_kernel_trail_refusals"),
+    },
+    PrometheusCounter {
+        source: CounterSource::Shard,
+        field: "query_batched_expansions",
+        export: PrometheusCounterExport::PerCell("graph_query_batched_expansions"),
+    },
+    PrometheusCounter {
+        source: CounterSource::Shard,
         field: "graph_compute_tasks",
         export: PrometheusCounterExport::PerCell("graph_compute_tasks"),
     },
@@ -681,6 +691,7 @@ async fn metrics(State(state): State<AdminState>) -> Response {
         &mut output,
         &state.routed_node.local_shard_runtime_metrics().await,
     );
+    append_storage_metrics(&mut output);
     (
         [
             ("content-type", "text/plain; version=0.0.4; charset=utf-8"),
@@ -718,7 +729,8 @@ fn append_node_metrics(output: &mut String, shard_metrics: &[ScopedGraphShardRun
     );
     output.push_str(concat!(
         "# TYPE graph_cache_entries gauge\n",
-        "# TYPE graph_cache_resident_bytes gauge\n"
+        "# TYPE graph_cache_resident_bytes gauge\n",
+        "# TYPE graph_storage_max_sorted_runs gauge\n"
     ));
     // From the same enumeration the series below come from, so a family whose
     // shards are all absent still declares itself.
@@ -809,6 +821,22 @@ fn append_node_metrics(output: &mut String, shard_metrics: &[ScopedGraphShardRun
         );
     }
     append_per_cell_counters(output, shard_metrics);
+    // Sorted runs per cell, the most any open scope's writer holds: a count
+    // that keeps growing is fragmentation, which reads pay for in seeks. By
+    // `cell_id` alone, as a scope label is unbounded.
+    let mut sorted_runs = BTreeMap::<&str, u64>::new();
+    for metrics in shard_metrics {
+        if let Some(runs) = metrics.shard.storage_sorted_runs {
+            let most = sorted_runs.entry(&metrics.shard.cell_id).or_default();
+            *most = (*most).max(runs);
+        }
+    }
+    for (cell_id, runs) in sorted_runs {
+        output.push_str(&format!(
+            "graph_storage_max_sorted_runs{} {runs}\n",
+            render_labels(&[("cell_id", cell_id)], None)
+        ));
+    }
 }
 
 /// Per-cell counter totals, summed over every scope open on this node.
@@ -1141,6 +1169,27 @@ const LE_INFINITY: &str = "+Inf";
 ///
 /// Prometheus accepts `metric{}` but no existing series here writes it, and a
 /// bare name is what a diff of the unlabelled families should show.
+/// SlateDB's own metrics over this process's writers (L0 count, stalls,
+/// backpressure, memtable bytes): counters summed, gauges as the sum and the
+/// largest over the writers open now.
+fn append_storage_metrics(output: &mut String) {
+    for metric in slatedb_graph_kernel::storage_metrics() {
+        match metric {
+            slatedb_graph_kernel::StorageMetric::Counter { name, value } => {
+                output.push_str(&format!("{name} {value}\n"));
+            }
+            slatedb_graph_kernel::StorageMetric::Gauge { name, sum, max } => {
+                let (base, labels) = match name.split_once('{') {
+                    Some((base, rest)) => (base, format!(",{}", rest.trim_end_matches('}'))),
+                    None => (name.as_str(), String::new()),
+                };
+                output.push_str(&format!("{base}{{agg=\"sum\"{labels}}} {sum}\n"));
+                output.push_str(&format!("{base}{{agg=\"max\"{labels}}} {max}\n"));
+            }
+        }
+    }
+}
+
 fn render_labels(labels: &[(&str, &str)], extra: Option<(&str, &str)>) -> String {
     let mut rendered = String::new();
     for (key, value) in labels.iter().copied().chain(extra) {
@@ -1204,6 +1253,7 @@ mod tests {
                     cache: GraphCacheMetricsSnapshot::default(),
                     cache_entries: Default::default(),
                     cache_resident_bytes: Default::default(),
+                    storage_sorted_runs: (cell_id == "cell-a").then_some(7),
                 },
             })
             .collect()
@@ -1324,9 +1374,13 @@ mod tests {
             "graph_query_rust_sparse_fallbacks{scope=\"default/graphs/default\",cell_id=\"cell-b\"} 66\n",
             "graph_cache_entries{scope=\"default/graphs/default\",cell_id=\"cell-a\",cache=\"graphblas_matrices\"} 0\n",
             "graph_cache_resident_bytes{scope=\"default/graphs/default\",cell_id=\"cell-b\",cache=\"relationship_rows\"} 0\n",
+            "# TYPE graph_storage_max_sorted_runs gauge\n",
+            "graph_storage_max_sorted_runs{cell_id=\"cell-a\"} 7\n",
         ] {
             assert!(document.contains(line), "{line:?} no longer appears");
         }
+        // A shard without a writer has no manifest to count.
+        assert!(!document.contains("graph_storage_max_sorted_runs{cell_id=\"cell-b\"}"));
     }
 
     /// `_count` is derived by summing the buckets, so it and `le="+Inf"` are
@@ -1432,6 +1486,7 @@ mod tests {
                     },
                     cache_entries: Default::default(),
                     cache_resident_bytes: Default::default(),
+                    storage_sorted_runs: None,
                 },
             })
             .collect();

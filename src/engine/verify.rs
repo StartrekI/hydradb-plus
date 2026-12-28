@@ -221,7 +221,10 @@ impl GraphShard {
         edge_type: &str,
     ) -> Result<BTreeMap<(VertexId, VertexId), u64>> {
         let mut iter = self
-            .scan_remote_prefix(&format!("cell/{cell_id}/rel_count/{edge_type}/"))
+            .scan_remote_prefix(&format!(
+                "cell/{cell_id}/rel_count/{}/",
+                crate::codec::name_component(edge_type)
+            ))
             .await?;
         let mut counters = BTreeMap::new();
         while let Some(kv) = iter.next().await? {
@@ -241,7 +244,10 @@ impl GraphShard {
         edge_type: &str,
     ) -> Result<BTreeSet<RelationshipPropertyIndexEntry>> {
         let mut iter = self
-            .scan_remote_prefix(&format!("cell/{cell_id}/rprop_idx/{edge_type}/"))
+            .scan_remote_prefix(&format!(
+                "cell/{cell_id}/rprop_idx/{}/",
+                crate::codec::name_component(edge_type)
+            ))
             .await?;
         let mut entries = BTreeSet::new();
         while let Some(kv) = iter.next().await? {

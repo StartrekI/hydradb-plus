@@ -293,6 +293,12 @@ pub struct GraphOperationalMetricsSnapshot {
     pub query_graphblas_artifact_snapshots: u64,
     pub query_graphblas_rebuilt_snapshots: u64,
     pub query_rust_sparse_fallbacks: u64,
+    /// Trail-semantics patterns the graph kernel reached but could not prove
+    /// one row per endpoint for, answered by the trail enumerator instead.
+    pub query_kernel_trail_refusals: u64,
+    /// Edge expansions read through batched cursors (many bound vertices, or
+    /// one with many edges) instead of a point read per row.
+    pub query_batched_expansions: u64,
     pub graph_compute_tasks: u64,
     pub graph_compute_queue_us: u64,
     pub graph_compute_duration_us: u64,
@@ -332,6 +338,8 @@ snapshot_fields!(GraphOperationalMetricsSnapshot {
         query_graphblas_artifact_snapshots,
         query_graphblas_rebuilt_snapshots,
         query_rust_sparse_fallbacks,
+        query_kernel_trail_refusals,
+        query_batched_expansions,
         graph_compute_tasks,
         graph_compute_queue_us,
         graph_compute_duration_us,
@@ -382,6 +390,8 @@ pub(crate) struct GraphOperationalMetrics {
     pub(crate) query_graphblas_artifact_snapshots: AtomicU64,
     pub(crate) query_graphblas_rebuilt_snapshots: AtomicU64,
     pub(crate) query_rust_sparse_fallbacks: AtomicU64,
+    pub(crate) query_kernel_trail_refusals: AtomicU64,
+    pub(crate) query_batched_expansions: AtomicU64,
     pub(crate) graph_compute_tasks: AtomicU64,
     pub(crate) graph_compute_queue_us: AtomicU64,
     pub(crate) graph_compute_duration_us: AtomicU64,
@@ -441,6 +451,8 @@ impl GraphOperationalMetrics {
                 .query_graphblas_rebuilt_snapshots
                 .load(Ordering::Relaxed),
             query_rust_sparse_fallbacks: self.query_rust_sparse_fallbacks.load(Ordering::Relaxed),
+            query_kernel_trail_refusals: self.query_kernel_trail_refusals.load(Ordering::Relaxed),
+            query_batched_expansions: self.query_batched_expansions.load(Ordering::Relaxed),
             graph_compute_tasks: self.graph_compute_tasks.load(Ordering::Relaxed),
             graph_compute_queue_us: self.graph_compute_queue_us.load(Ordering::Relaxed),
             graph_compute_duration_us: self.graph_compute_duration_us.load(Ordering::Relaxed),

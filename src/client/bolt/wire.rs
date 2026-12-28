@@ -27,28 +27,33 @@ where
     }
     let mut proposals = [0_u8; 16];
     stream.read_exact(&mut proposals).await?;
-    for proposal in proposals.chunks_exact(4) {
-        if proposal == BOLT_MANIFEST_V1 {
-            stream.write_all(&BOLT_MANIFEST_V1).await?;
-            write_varint(stream, 1).await?;
-            stream.write_all(&[0, 3, 4, 5]).await?;
-            write_varint(stream, 0).await?;
-            stream.flush().await?;
-            let mut selected = [0_u8; 4];
-            stream.read_exact(&mut selected).await?;
-            let capabilities = read_varint(stream).await?;
-            let version = exact_bolt_version(selected).filter(|_| capabilities == 0);
-            return version.ok_or_else(|| {
-                BoltError::Protocol(
-                    "client selected an unsupported manifest version or capability".to_string(),
-                )
-            });
-        }
-        if let Some(version) = matching_bolt_version(proposal) {
-            stream.write_all(&[0, 0, version.1, version.0]).await?;
-            stream.flush().await?;
-            return Ok(version);
-        }
+    let proposals = proposals.as_chunks::<4>().0;
+    // A concrete version the client offers is answered at once, even when it
+    // also offers the manifest (drivers list it first). The manifest costs the
+    // client one more small write, its version choice, which the server never
+    // answers: a client without TCP_NODELAY (Neo4j's async Python driver) then
+    // holds HELLO behind it until the delayed ACK, 40 ms on Linux, on every
+    // new connection. We offer no capabilities, so the manifest adds nothing.
+    if let Some(version) = proposals.iter().find_map(|p| matching_bolt_version(p)) {
+        stream.write_all(&[0, 0, version.1, version.0]).await?;
+        stream.flush().await?;
+        return Ok(version);
+    }
+    if proposals.contains(&BOLT_MANIFEST_V1) {
+        stream.write_all(&BOLT_MANIFEST_V1).await?;
+        write_varint(stream, 1).await?;
+        stream.write_all(&[0, 3, 4, 5]).await?;
+        write_varint(stream, 0).await?;
+        stream.flush().await?;
+        let mut selected = [0_u8; 4];
+        stream.read_exact(&mut selected).await?;
+        let capabilities = read_varint(stream).await?;
+        let version = exact_bolt_version(selected).filter(|_| capabilities == 0);
+        return version.ok_or_else(|| {
+            BoltError::Protocol(
+                "client selected an unsupported manifest version or capability".to_string(),
+            )
+        });
     }
     stream.write_all(&BOLT_NO_VERSION).await?;
     stream.flush().await?;

@@ -185,7 +185,27 @@ impl ObjectStoreWriterLeaseDirectory {
         cell_id: &str,
         node_id: &str,
     ) -> Result<u64> {
-        self.acquire_or_renew_inner(scope, cell_id, node_id, false)
+        self.acquire_or_renew_inner(scope, cell_id, node_id, false, &|_| true)
+            .await
+    }
+
+    /// [`Self::acquire_or_renew`], but a lease whose holder `holder_is_live`
+    /// rejects is taken over without waiting for it to expire.
+    ///
+    /// Safe because the lease is not what protects the data: the new writer's
+    /// promotion bumps SlateDB's writer epoch and a zombie's next WAL PUT
+    /// fails `Fenced` (Kleppmann's fencing tokens; Gray & Cheriton's leases
+    /// only bound how long a dead holder blocks). Without this a kill -9 cost
+    /// a full lease (C8: 31 s) although peers had seen the heartbeat expire
+    /// half-way through.
+    pub(crate) async fn acquire_or_take_over(
+        &self,
+        scope: &GraphScope,
+        cell_id: &str,
+        node_id: &str,
+        holder_is_live: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Result<u64> {
+        self.acquire_or_renew_inner(scope, cell_id, node_id, false, holder_is_live)
             .await
     }
 
@@ -195,6 +215,7 @@ impl ObjectStoreWriterLeaseDirectory {
         cell_id: &str,
         node_id: &str,
         force_renew: bool,
+        holder_is_live: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<u64> {
         validate_component("cell_id", cell_id)?;
         validate_component("node_id", node_id)?;
@@ -228,7 +249,7 @@ impl ObjectStoreWriterLeaseDirectory {
                 let remaining_ms = self.shared_remaining_ms(&path, stored).await?;
                 let owned_by_this_process =
                     stored.node_id == node_id && stored.holder_id == self.holder_id;
-                if remaining_ms > 0 && !owned_by_this_process {
+                if remaining_ms > 0 && !owned_by_this_process && holder_is_live(&stored.node_id) {
                     self.local().remove(&cache_key);
                     self.abandoned().remove(&cache_key);
                     return Err(GraphError::NotCellWriter {
@@ -277,10 +298,19 @@ impl ObjectStoreWriterLeaseDirectory {
                 )
                 .await;
             let write_result = match write_result {
-                Err(ObjectStoreError::NotImplemented { .. }) if same_holder => {
-                    // LocalFileSystem lacks conditional update. Overwrite is safe
-                    // only for the still-valid incumbent; stale takeovers remain
-                    // fail-closed because they require real compare-and-swap.
+                // A store without conditional update (LocalFileSystem):
+                // overwrite. Reached only by this holder renewing, or taking
+                // over a lease that expired or whose holder is dead (a live
+                // holder's answered `NotCellWriter` above). Safe without
+                // compare-and-swap because the lease never protects the data:
+                // the writer that opens the store bumps SlateDB's writer epoch,
+                // and the other's next write fails `Fenced` and never lands
+                // (`second_writer_open_fences_first_writer_on_local_disk`).
+                // Compare-and-swap would only pick which of two simultaneous
+                // takeovers holds the lease; fencing already makes the other
+                // harmless. Refusing instead left a node on local disk unable
+                // to write ever again after a kill -9.
+                Err(ObjectStoreError::NotImplemented { .. }) => {
                     self.object_store
                         .put(&path, PutPayload::from(payload))
                         .await
@@ -359,7 +389,7 @@ impl ObjectStoreWriterLeaseDirectory {
         stream::iter(leases)
             .map(|lease| async move {
                 let result = self
-                    .acquire_or_renew_inner(&lease.scope, &lease.cell_id, node_id, true)
+                    .acquire_or_renew_inner(&lease.scope, &lease.cell_id, node_id, true, &|_| true)
                     .await;
                 (lease, result)
             })
@@ -506,6 +536,16 @@ impl ObjectStoreWriterLeaseDirectory {
         };
         self.release_stored(scope, cell_id, node_id, lease.generation)
             .await
+    }
+
+    /// The cells this node holds a renewing lease for.
+    #[cfg(feature = "query-transport")]
+    pub(crate) fn local_cells(&self, node_id: &str) -> Vec<(GraphScope, String)> {
+        self.local()
+            .values()
+            .filter(|lease| lease.node_id == node_id)
+            .map(|lease| (lease.scope.clone(), lease.cell_id.clone()))
+            .collect()
     }
 
     pub(crate) fn holds_valid_local(

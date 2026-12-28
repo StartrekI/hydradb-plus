@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::state::CountedTxnWrites as _;
 
 struct SegmentCompactionRequest<'a> {
     cell_id: &'a str,
@@ -73,21 +74,34 @@ impl GraphShard {
         let _permit = self
             .acquire_gc_permit("compact_out_adjacency_segments")
             .await?;
-        let _writer = self.writer_lane(cell_id).lock().await;
+        let _writer = self.lock_writer_lane(cell_id).await;
         let lock = self
             .acquire_local_write_guard(cell_id, "compact_out_adjacency_segments")
             .await?;
-        let result = self
-            .compact_out_adjacency_segments_locked(SegmentCompactionRequest {
-                cell_id,
-                edge_type,
-                src,
-                compacted_through_epoch,
-                idempotency_key,
-                started,
-                lock: &lock,
-            })
-            .await;
+        // The lock's earlier holders released it before their commits were
+        // durable (early lock release), and the reads below (the degree, the
+        // segments) see durable data only. Made durable first, they see every
+        // commit, so the degree written back counts the in-flight edges too
+        // instead of overwriting their count.
+        let result = match self.db.writer() {
+            Ok(writer) => writer.flush().await.map_err(Into::into),
+            Err(error) => Err(error),
+        };
+        let result = match result {
+            Ok(()) => {
+                self.compact_out_adjacency_segments_locked(SegmentCompactionRequest {
+                    cell_id,
+                    edge_type,
+                    src,
+                    compacted_through_epoch,
+                    idempotency_key,
+                    started,
+                    lock: &lock,
+                })
+                .await
+            }
+            Err(error) => Err(error),
+        };
         finish_local_write(lock, result).await
     }
 
@@ -239,7 +253,7 @@ impl GraphShard {
             input_edges,
             output_edges: compacted_destinations.len() as u64,
         };
-        batch.put(
+        batch.put_idempotency(
             idem_key.as_bytes(),
             encode_segment_compaction_idempotency(idempotency_key, &result),
         );
@@ -368,6 +382,28 @@ impl GraphShard {
         })
     }
 
+    /// `write_graph_batch_strict_guarded` under the store's write lock, for a
+    /// caller that does not hold it (artifact publication and cleanup, which
+    /// hold only their artifact guard): every commit to the store takes the
+    /// lock, so none lands inside an explicit transaction's snapshot-to-COMMIT
+    /// window, which would leave that transaction uncommittable.
+    pub(crate) async fn write_graph_batch_strict_guarded_with_cell_lock(
+        &self,
+        cell_id: &str,
+        operation: &'static str,
+        guards: Vec<GraphWriteGuard>,
+        batch: GraphWriteBatch,
+    ) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let lock = self.acquire_local_write_guard(cell_id, operation).await?;
+        let result = self
+            .write_graph_batch_strict_guarded(cell_id, operation, guards, batch)
+            .await;
+        finish_local_write(lock, result).await
+    }
+
     pub(crate) async fn write_graph_batch_strict_with_cell_lock(
         &self,
         cell_id: &str,
@@ -399,11 +435,20 @@ impl GraphShard {
             .await?;
         for op in batch.ops {
             match op {
-                GraphWriteOp::Put(key, value) => txn.put(key.as_ref(), value.as_ref())?,
-                GraphWriteOp::Delete(key) => txn.delete(key.as_ref())?,
+                GraphWriteOp::Put(key, value) => txn.counted_put(key.as_ref(), value.as_ref())?,
+                GraphWriteOp::PutIdempotency(key, value) => txn.counted_put_with_options(
+                    key.as_ref(),
+                    value.as_ref(),
+                    &crate::codec::idempotency_put_options(),
+                )?,
+                GraphWriteOp::Delete(key) => txn.counted_delete(key.as_ref())?,
             }
         }
-        commit_txn_strict(txn, self.await_durable_writes).await
+        commit_txn_strict(
+            crate::core::state::GraphTxn::Owned(txn, Some(self.db.writer_identity())),
+            self.await_durable_writes,
+        )
+        .await
     }
 
     async fn write_graph_batch_guarded_txn(
@@ -442,11 +487,20 @@ impl GraphShard {
         }
         for op in batch.ops {
             match op {
-                GraphWriteOp::Put(key, value) => txn.put(key.as_ref(), value.as_ref())?,
-                GraphWriteOp::Delete(key) => txn.delete(key.as_ref())?,
+                GraphWriteOp::Put(key, value) => txn.counted_put(key.as_ref(), value.as_ref())?,
+                GraphWriteOp::PutIdempotency(key, value) => txn.counted_put_with_options(
+                    key.as_ref(),
+                    value.as_ref(),
+                    &crate::codec::idempotency_put_options(),
+                )?,
+                GraphWriteOp::Delete(key) => txn.counted_delete(key.as_ref())?,
             }
         }
-        commit_txn_strict(txn, self.await_durable_writes).await
+        commit_txn_strict(
+            crate::core::state::GraphTxn::Owned(txn, Some(self.db.writer_identity())),
+            self.await_durable_writes,
+        )
+        .await
     }
 }
 

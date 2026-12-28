@@ -3,7 +3,7 @@ use super::*;
 pub(crate) async fn read_txn_remote(txn: &DbTransaction, key: &str) -> Result<Option<Bytes>> {
     txn.mark_read([key.as_bytes()])?;
     Ok(txn
-        .get_with_options(key.as_bytes(), &remote_read_options())
+        .get_with_options(key.as_bytes(), &txn_read_options())
         .await?)
 }
 
@@ -74,7 +74,29 @@ pub(crate) async fn out_segment_edges_for_src_txn(
     src: VertexId,
     read_epoch: StorageSequence,
 ) -> Result<BTreeMap<VertexId, StorageSequence>> {
+    // Segments first: with none (every cell that never used segment import)
+    // the tombstones cannot change the answer, so their scan is skipped. Each
+    // scan builds an iterator over every memtable and SST, and the
+    // relationship import ran two per new edge's source inside the writer's
+    // critical section.
+    let mut segments = Vec::new();
+    {
+        let prefix = keys::out_segment_src_prefix(cell_id, edge_type, src);
+        let mut iter = txn.scan_prefix(prefix.as_bytes(), ..).await?;
+        while let Some(kv) = iter.next().await? {
+            let key = String::from_utf8_lossy(&kv.key).into_owned();
+            let segment = decode_out_edge_segment(&key, &kv.value)?;
+            if segment.storage_sequence > read_epoch {
+                break;
+            }
+            segments.push(segment);
+        }
+    }
     let mut edges = BTreeMap::<VertexId, StorageSequence>::new();
+    if segments.is_empty() {
+        return Ok(edges);
+    }
+
     let mut tombstones = BTreeMap::<VertexId, StorageSequence>::new();
     {
         let prefix = keys::out_segment_tombstone_src_prefix(cell_id, edge_type, src);
@@ -96,22 +118,13 @@ pub(crate) async fn out_segment_edges_for_src_txn(
         }
     }
 
-    {
-        let prefix = keys::out_segment_src_prefix(cell_id, edge_type, src);
-        let mut iter = txn.scan_prefix(prefix.as_bytes(), ..).await?;
-        while let Some(kv) = iter.next().await? {
-            let key = String::from_utf8_lossy(&kv.key).into_owned();
-            let segment = decode_out_edge_segment(&key, &kv.value)?;
-            if segment.storage_sequence > read_epoch {
-                break;
-            }
-            for dst in segment.destinations.iter().copied() {
-                if segment_edge_visible(segment.storage_sequence, tombstones.get(&dst).copied()) {
-                    edges
-                        .entry(dst)
-                        .and_modify(|current| *current = (*current).max(segment.storage_sequence))
-                        .or_insert(segment.storage_sequence);
-                }
+    for segment in segments {
+        for dst in segment.destinations.iter().copied() {
+            if segment_edge_visible(segment.storage_sequence, tombstones.get(&dst).copied()) {
+                edges
+                    .entry(dst)
+                    .and_modify(|current| *current = (*current).max(segment.storage_sequence))
+                    .or_insert(segment.storage_sequence);
             }
         }
     }
@@ -134,16 +147,32 @@ pub(crate) async fn next_epoch_txn(txn: &DbTransaction, cell_id: &str) -> Result
         })
 }
 
-pub(crate) async fn commit_txn_strict(txn: DbTransaction, await_durable: bool) -> Result<()> {
+pub(crate) async fn commit_txn_strict(
+    txn: impl Into<crate::core::state::GraphTxn>,
+    await_durable: bool,
+) -> Result<()> {
     commit_txn_strict_with_sequence(txn, await_durable)
         .await
         .map(|_| ())
 }
 
 pub(crate) async fn commit_txn_strict_with_sequence(
-    txn: DbTransaction,
+    txn: impl Into<crate::core::state::GraphTxn>,
     await_durable: bool,
 ) -> Result<Option<crate::StorageSequence>> {
+    let (txn, store) = match txn.into() {
+        crate::core::state::GraphTxn::Owned(txn, store) => (txn, store),
+        // The statement's transaction commits when the statement ends; its
+        // writes are for the epoch after its snapshot, as every commit's are.
+        crate::core::state::GraphTxn::Shared(txn) => {
+            // In an explicit transaction this write is accepted into it now
+            // and commits at COMMIT: count it with the statement.
+            if crate::core::state::is_explicit_txn(&txn) {
+                crate::core::state::commit_counted_attempt();
+            }
+            return Ok(txn.seqnum().checked_add(1));
+        }
+    };
     let sequence = txn
         .seqnum()
         .checked_add(1)
@@ -151,14 +180,95 @@ pub(crate) async fn commit_txn_strict_with_sequence(
             key: "storage_sequence".to_string(),
             reason: "SlateDB storage sequence overflow".to_string(),
         })?;
+    // An early-release guard's holder waits for durability once, after
+    // releasing the guard (`finish_local_write`). Only a transaction begun on
+    // the guarded store skips the wait here: any other waits for itself.
+    let deferred = store.is_some_and(holds_early_release_guard_for);
     let options = WriteOptions {
-        await_durable,
+        await_durable: await_durable && !deferred,
         seqnum: sequence,
     };
     let handle = txn.commit_with_options(&options).await?;
+    crate::core::state::commit_counted_attempt();
     Ok(handle.map(|handle| handle.seqnum()))
 }
 
+/// (task, store) pairs: a task holding a store's write guard released before
+/// durability (see `GraphDurabilityConfig::early_lock_release`), and how many
+/// there are, so the common case — none — costs one atomic load per read.
+/// Keyed by store, so a holder's view of its own store never leaks into its
+/// reads or commits on another one.
+static EARLY_RELEASE_HOLDERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+/// The holders, for readers: every read of every query checks here while a
+/// holder exists, so the check takes no lock and writes nothing shared. A
+/// read-locked list cost each check ~2 µs at 16 readers (1.9 ns with none),
+/// as every read lock contends on the lock word.
+static EARLY_RELEASE_TASKS: std::sync::LazyLock<arc_swap::ArcSwap<Vec<(tokio::task::Id, usize)>>> =
+    std::sync::LazyLock::new(|| arc_swap::ArcSwap::from_pointee(Vec::new()));
+/// The holders, for the two updates per early-released write. Updating the
+/// published list and the count only under this lock, list first, keeps the
+/// count from reading zero while a holder is registered.
+static EARLY_RELEASE_UPDATES: std::sync::Mutex<Vec<(tokio::task::Id, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn register_early_release(task: tokio::task::Id, store: usize) {
+    let mut tasks = EARLY_RELEASE_UPDATES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    tasks.push((task, store));
+    EARLY_RELEASE_TASKS.store(std::sync::Arc::new(tasks.clone()));
+    EARLY_RELEASE_HOLDERS.store(tasks.len(), std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn unregister_early_release(task: tokio::task::Id, store: usize) {
+    let mut tasks = EARLY_RELEASE_UPDATES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(position) = tasks.iter().position(|held| *held == (task, store)) {
+        tasks.swap_remove(position);
+    }
+    EARLY_RELEASE_TASKS.store(std::sync::Arc::new(tasks.clone()));
+    EARLY_RELEASE_HOLDERS.store(tasks.len(), std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether the running task holds `store`'s write guard released before
+/// durability: its commits there skip the durable wait, and its reads of the
+/// store's writer see the commits in flight ahead of it, which the guard's
+/// earlier holders made (they become durable first: the WAL is written in
+/// sequence order, and a failed flush stops the writer, so nothing after it
+/// is acknowledged — Johnson et al., Aether, PVLDB 2010, §3.1).
+pub(crate) fn holds_early_release_guard_for(store: usize) -> bool {
+    if EARLY_RELEASE_HOLDERS.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        return false;
+    }
+    let Some(task) = tokio::task::try_id() else {
+        return false;
+    };
+    EARLY_RELEASE_TASKS.load().contains(&(task, store))
+}
+
+/// What a read of `store`'s writer (outside a transaction) may see: durable
+/// data only, except for the holder of its early-released guard.
+pub(crate) fn writer_read_level(store: usize) -> DurabilityLevel {
+    if holds_early_release_guard_for(store) {
+        DurabilityLevel::Memory
+    } else {
+        DurabilityLevel::Remote
+    }
+}
+
+/// Reads through a write transaction see its whole snapshot.
+pub(crate) fn txn_read_options() -> ReadOptions {
+    ReadOptions {
+        durability_filter: DurabilityLevel::Memory,
+        ..Default::default()
+    }
+}
+
+/// Durable data only. A read of the writer outside a transaction is widened
+/// for its guard's holder where the store is known (`writer_read_level`);
+/// reads through a transaction see the transaction's snapshot.
 pub(crate) fn remote_read_options() -> ReadOptions {
     ReadOptions {
         durability_filter: DurabilityLevel::Remote,
@@ -166,26 +276,111 @@ pub(crate) fn remote_read_options() -> ReadOptions {
     }
 }
 
+/// Scans fill the block cache like point reads. The block cache is S3-FIFO
+/// (`core::config::shared_db_cache`): a block read once waits in the small
+/// probation queue and leaves, one read again is promoted, so a scan cannot
+/// push out the working set (8 MiB cache, 40 MB hub scan: a small hub's
+/// latency unchanged) and a repeated one is served from memory (a 20k-record
+/// hub read again: 505 → 150 ms). Not caching scans re-read every block from
+/// the disk cache on every repeat. ponytail: a scan larger than the cache
+/// pays ~6 % for the insertions with no hits; skip caching by scan size if
+/// such scans dominate a workload.
 pub(crate) fn remote_scan_options() -> ScanOptions {
     ScanOptions::default()
         .with_durability_filter(DurabilityLevel::Remote)
-        .with_cache_blocks(false)
+        .with_cache_blocks(true)
 }
 
-const MAX_CACHED_REMOTE_SCAN_ITEMS: u64 = 1_024;
+/// How long an idempotency record replays its result: a retry within it is
+/// answered with the original result, one after it runs again. The records
+/// are retry state only (identity lives in canonical records), so a bounded
+/// window bounds their storage instead of keeping one per write forever; 24
+/// hours is the usual window for idempotency keys, past any automated retry.
+pub(crate) const IDEMPOTENCY_WINDOW: std::time::Duration =
+    std::time::Duration::from_secs(24 * 60 * 60);
 
-pub(crate) fn remote_scan_options_for_expected_items(expected_items: u64) -> ScanOptions {
-    ScanOptions::default()
-        .with_durability_filter(DurabilityLevel::Remote)
-        .with_cache_blocks(expected_items <= MAX_CACHED_REMOTE_SCAN_ITEMS)
+/// Puts an idempotency record that expires after `IDEMPOTENCY_WINDOW`
+/// (compaction then purges it). Never a store-wide default TTL, which would
+/// expire canonical records too.
+pub(crate) fn idempotency_put_options() -> slatedb::config::PutOptions {
+    slatedb::config::PutOptions {
+        ttl: slatedb::config::Ttl::ExpireAfter(
+            u64::try_from(IDEMPOTENCY_WINDOW.as_millis()).unwrap_or(u64::MAX),
+        ),
+    }
+}
+
+/// The components that name labels, relationship types and property keys,
+/// which may be any non-empty text: keys carry them through `name_component`.
+const NAME_COMPONENTS: [&str; 5] = [
+    "label",
+    "edge_type",
+    "property",
+    "source_label",
+    "destination_label",
+];
+
+const fn key_safe(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+}
+
+/// A label, relationship type or property key as a key component: each byte
+/// outside `[A-Za-z0-9_.-]` becomes `%XX`. A name made only of those bytes
+/// (every name accepted before names could hold others) is its own
+/// component, so no stored key changes.
+pub(crate) fn name_component(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.bytes().all(key_safe) {
+        return std::borrow::Cow::Borrowed(name);
+    }
+    let mut out = String::with_capacity(name.len() + 8);
+    for byte in name.bytes() {
+        if key_safe(byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// The name a `name_component` encodes.
+pub(crate) fn name_from_component(component: &str) -> Result<std::borrow::Cow<'_, str>> {
+    if !component.contains('%') {
+        return Ok(std::borrow::Cow::Borrowed(component));
+    }
+    let corrupt = || GraphError::CorruptValue {
+        key: component.to_string(),
+        reason: "malformed escaped name component".to_string(),
+    };
+    let bytes = component.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' {
+            let hex = component.get(at + 1..at + 3).ok_or_else(corrupt)?;
+            out.push(u8::from_str_radix(hex, 16).map_err(|_| corrupt())?);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map(std::borrow::Cow::Owned)
+        .map_err(|_| corrupt())
 }
 
 pub(crate) fn validate_component(component: &'static str, value: &str) -> Result<()> {
-    if value.is_empty()
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-    {
+    if NAME_COMPONENTS.contains(&component) {
+        if value.is_empty() {
+            return Err(GraphError::InvalidKeyComponent {
+                component,
+                value: value.to_string(),
+            });
+        }
+        return Ok(());
+    }
+    if value.is_empty() || !value.bytes().all(|b| key_safe(b) || b == b'%') {
         return Err(GraphError::InvalidKeyComponent {
             component,
             value: value.to_string(),
@@ -334,12 +529,12 @@ pub(crate) fn encode_vertex_metadata(metadata: &VertexMetadata) -> Vec<u8> {
     let mut value = String::from("vertex-metadata-v1\n");
     for label in &metadata.labels {
         value.push_str("label\t");
-        value.push_str(label);
+        value.push_str(&name_component(label));
         value.push('\n');
     }
     for (name, property) in &metadata.properties {
         value.push_str("property\t");
-        value.push_str(name);
+        value.push_str(&name_component(name));
         value.push('\t');
         value.push_str(&encode_vertex_property_value_record(property));
         value.push('\n');
@@ -375,12 +570,14 @@ pub(crate) fn decode_vertex_metadata(key: &str, value: &[u8]) -> Result<VertexMe
         match parts.as_slice() {
             ["label", label] => {
                 validate_component("label", label)?;
-                metadata.labels.insert((*label).to_string());
+                metadata
+                    .labels
+                    .insert(name_from_component(label)?.into_owned());
             }
             ["property", name, encoded] => {
                 validate_component("property", name)?;
                 metadata.properties.insert(
-                    (*name).to_string(),
+                    name_from_component(name)?.into_owned(),
                     decode_vertex_property_value_record(key, encoded)?,
                 );
             }
@@ -395,11 +592,53 @@ pub(crate) fn decode_vertex_metadata(key: &str, value: &[u8]) -> Result<VertexMe
     Ok(metadata)
 }
 
+/// [`decode_vertex_metadata`] keeping every label but only the properties in
+/// `keep`; the other lines are skipped unparsed (late materialisation, L16 of
+/// the benchmark root-causes plan). Never cache the result as the record.
+#[cfg(feature = "opencypher")]
+pub(crate) fn decode_vertex_metadata_projected(
+    key: &str,
+    value: &[u8],
+    keep: &std::collections::BTreeSet<String>,
+) -> Result<VertexMetadata> {
+    let text = std::str::from_utf8(value).map_err(|err| GraphError::CorruptValue {
+        key: key.to_string(),
+        reason: err.to_string(),
+    })?;
+    let mut lines = text.lines();
+    if lines.next() != Some("vertex-metadata-v1") {
+        return decode_vertex_metadata(key, value);
+    }
+    let mut metadata = VertexMetadata::default();
+    for line in lines {
+        if let Some(label) = line.strip_prefix("label\t") {
+            validate_component("label", label)?;
+            metadata
+                .labels
+                .insert(name_from_component(label)?.into_owned());
+        } else if let Some(rest) = line.strip_prefix("property\t") {
+            let Some((name, encoded)) = rest.split_once('\t') else {
+                return decode_vertex_metadata(key, value);
+            };
+            let name = name_from_component(name)?;
+            if keep.contains(name.as_ref()) {
+                metadata.properties.insert(
+                    name.into_owned(),
+                    decode_vertex_property_value_record(key, encoded)?,
+                );
+            }
+        } else {
+            return decode_vertex_metadata(key, value);
+        }
+    }
+    Ok(metadata)
+}
+
 pub(crate) fn encode_edge_metadata(metadata: &EdgeMetadata) -> Vec<u8> {
     let mut value = String::from("edge-metadata-v1\n");
     for (name, property) in &metadata.properties {
         value.push_str("property\t");
-        value.push_str(name);
+        value.push_str(&name_component(name));
         value.push('\t');
         value.push_str(&encode_vertex_property_value_record(property));
         value.push('\n');
@@ -411,7 +650,7 @@ pub(crate) fn encode_relationship_record(record: &RelationshipRecord) -> Vec<u8>
     let mut value = String::from("relationship\n");
     for (name, property) in &record.metadata.properties {
         value.push_str("property\t");
-        value.push_str(name);
+        value.push_str(&name_component(name));
         value.push('\t');
         value.push_str(&encode_vertex_property_value_record(property));
         value.push('\n');
@@ -442,7 +681,7 @@ pub(crate) fn decode_relationship_record(key: &str, value: &[u8]) -> Result<Rela
             ["property", name, encoded] => {
                 validate_component("property", name)?;
                 record.metadata.properties.insert(
-                    (*name).to_string(),
+                    name_from_component(name)?.into_owned(),
                     decode_vertex_property_value_record(key, encoded)?,
                 );
             }
@@ -486,7 +725,7 @@ pub(crate) fn decode_edge_metadata(key: &str, value: &[u8]) -> Result<EdgeMetada
             ["property", name, encoded] => {
                 validate_component("property", name)?;
                 metadata.properties.insert(
-                    (*name).to_string(),
+                    name_from_component(name)?.into_owned(),
                     decode_vertex_property_value_record(key, encoded)?,
                 );
             }
@@ -511,17 +750,87 @@ pub(crate) fn encode_vertex_property_value_key(value: &VertexPropertyValue) -> S
         VertexPropertyValue::Bool(true) => "b1".to_string(),
         VertexPropertyValue::Float(value) => format!("n{:016x}", sortable_float_bits(value.0)),
         VertexPropertyValue::String(value) => format!("s{}", hex_encode(value.as_bytes())),
+        // Sign-flipped big-endian hex, like `j`, so keys sort as the values.
+        VertexPropertyValue::Date(days) => format!("d{:016x}", (*days as u64) ^ (1_u64 << 63)),
+        VertexPropertyValue::DateTime(value) => format!(
+            "t{:016x}{:08x}{:08x}{}",
+            (value.seconds as u64) ^ (1_u64 << 63),
+            value.nanos,
+            (value.offset_seconds as u32) ^ (1_u32 << 31),
+            value
+                .zone
+                .map_or_else(String::new, |zone| hex_encode(zone.name().as_bytes()))
+        ),
+        VertexPropertyValue::LocalTime(nanos) => format!("l{nanos:016x}"),
+        // By the UTC time, then the local time: `CypherTime`'s order.
+        VertexPropertyValue::Time(value) => format!(
+            "o{:016x}{:016x}",
+            ((value.nanos_of_day - i64::from(value.offset_seconds) * 1_000_000_000) as u64)
+                ^ (1_u64 << 63),
+            value.nanos_of_day
+        ),
+        VertexPropertyValue::LocalDateTime(value) => format!(
+            "m{:016x}{:08x}",
+            (value.seconds as u64) ^ (1_u64 << 63),
+            value.nanos
+        ),
+        // Lists are only ever equal or not: the whole record, hex-encoded.
+        VertexPropertyValue::List(_) => {
+            format!(
+                "z{}",
+                hex_encode(encode_vertex_property_value_record(value).as_bytes())
+            )
+        }
+        // Durations are only ever equal or not, never ranged over.
+        VertexPropertyValue::Duration(value) => format!(
+            "u{:016x}{:016x}{:016x}{:08x}",
+            value.months as u64, value.days as u64, value.seconds as u64, value.nanos
+        ),
     }
 }
 
 fn encode_vertex_property_value_record(value: &VertexPropertyValue) -> String {
     match value {
+        // `L:` then each element's own record, hex-encoded, comma-separated.
+        VertexPropertyValue::List(values) => format!(
+            "L:{}",
+            values
+                .iter()
+                .map(|value| hex_encode(encode_vertex_property_value_record(value).as_bytes()))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
         VertexPropertyValue::Integer(value) => format!("i:{value}"),
         VertexPropertyValue::SignedInteger(value) => format!("j:{value}"),
         VertexPropertyValue::Bool(false) => "b:false".to_string(),
         VertexPropertyValue::Bool(true) => "b:true".to_string(),
         VertexPropertyValue::Float(value) => format!("f:{:016x}", value.0.to_bits()),
         VertexPropertyValue::String(value) => format!("s:{}", hex_encode(value.as_bytes())),
+        VertexPropertyValue::Date(days) => format!("d:{days}"),
+        VertexPropertyValue::DateTime(value) => match value.zone {
+            Some(zone) => format!(
+                "t:{}:{}:{}:{}",
+                value.seconds,
+                value.nanos,
+                value.offset_seconds,
+                zone.name()
+            ),
+            None => format!(
+                "t:{}:{}:{}",
+                value.seconds, value.nanos, value.offset_seconds
+            ),
+        },
+        VertexPropertyValue::LocalTime(nanos) => format!("l:{nanos}"),
+        VertexPropertyValue::Time(value) => {
+            format!("o:{}:{}", value.nanos_of_day, value.offset_seconds)
+        }
+        VertexPropertyValue::LocalDateTime(value) => {
+            format!("m:{}:{}", value.seconds, value.nanos)
+        }
+        VertexPropertyValue::Duration(value) => format!(
+            "u:{}:{}:{}:{}",
+            value.months, value.days, value.seconds, value.nanos
+        ),
     }
 }
 
@@ -533,6 +842,20 @@ fn decode_vertex_property_value_record(key: &str, value: &str) -> Result<VertexP
         });
     };
     match kind {
+        "L" => payload
+            .split(',')
+            .filter(|element| !element.is_empty())
+            .map(|element| {
+                let record = String::from_utf8(hex_decode(key, element)?).map_err(|err| {
+                    GraphError::CorruptValue {
+                        key: key.to_string(),
+                        reason: err.to_string(),
+                    }
+                })?;
+                decode_vertex_property_value_record(key, &record)
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(VertexPropertyValue::List),
         "i" => payload
             .parse::<u64>()
             .map(VertexPropertyValue::Integer)
@@ -570,6 +893,69 @@ fn decode_vertex_property_value_record(key: &str, value: &str) -> Result<VertexP
                     reason: err.to_string(),
                 })
         }
+        "d" => payload
+            .parse::<i64>()
+            .ok()
+            .filter(|days| crate::core::temporal::valid_date(*days))
+            .map(VertexPropertyValue::Date)
+            .ok_or_else(|| GraphError::CorruptValue {
+                key: key.to_string(),
+                reason: format!("invalid date vertex property {payload}"),
+            }),
+        "t" | "l" | "o" | "m" | "u" => {
+            let fields: Vec<&str> = payload.split(':').collect();
+            let int = |at: usize| fields.get(at).and_then(|field| field.parse::<i64>().ok());
+            let parsed = match (kind, fields.len()) {
+                ("t", 3 | 4) => (|| {
+                    let value = crate::CypherDateTime::new(
+                        int(0)?,
+                        u32::try_from(int(1)?).ok()?,
+                        i32::try_from(int(2)?).ok()?,
+                    )?;
+                    let zone = match fields.get(3) {
+                        Some(name) => Some(crate::core::temporal::ZoneName::parse(name)?),
+                        None => None,
+                    };
+                    Some(VertexPropertyValue::DateTime(crate::CypherDateTime {
+                        zone,
+                        ..value
+                    }))
+                })(),
+                ("l", 1) => int(0)
+                    .filter(|nanos| (0..86_400_000_000_000).contains(nanos))
+                    .map(VertexPropertyValue::LocalTime),
+                ("o", 2) => (|| {
+                    let nanos_of_day = int(0).filter(|n| (0..86_400_000_000_000).contains(n))?;
+                    Some(VertexPropertyValue::Time(
+                        crate::core::temporal::CypherTime {
+                            nanos_of_day,
+                            offset_seconds: i32::try_from(int(1)?).ok()?,
+                        },
+                    ))
+                })(),
+                ("m", 2) => (|| {
+                    let seconds = int(0)?;
+                    let nanos = u32::try_from(int(1)?).ok().filter(|n| *n < 1_000_000_000)?;
+                    crate::CypherDateTime::new(seconds, 0, 0)?;
+                    Some(VertexPropertyValue::LocalDateTime(
+                        crate::core::temporal::CypherLocalDateTime { seconds, nanos },
+                    ))
+                })(),
+                ("u", 4) => crate::core::temporal::CypherDuration::new(
+                    int(0).unwrap_or(i64::MAX),
+                    int(1).unwrap_or(i64::MAX),
+                    int(2).unwrap_or(i64::MAX),
+                    int(3).unwrap_or(-1),
+                )
+                .filter(|_| (0..4).all(|at| int(at).is_some()))
+                .map(VertexPropertyValue::Duration),
+                _ => None,
+            };
+            parsed.ok_or_else(|| GraphError::CorruptValue {
+                key: key.to_string(),
+                reason: format!("invalid temporal vertex property {kind}:{payload}"),
+            })
+        }
         other => Err(GraphError::CorruptValue {
             key: key.to_string(),
             reason: format!("unsupported vertex property kind {other}"),
@@ -596,7 +982,43 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Nibble values by ASCII byte, `0xff` for a byte that is not a hex digit.
+static HEX_NIBBLES: [u8; 256] = {
+    let mut table = [0xff_u8; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        if let Some(value) = hex_value(byte as u8) {
+            table[byte] = value;
+        }
+        byte += 1;
+    }
+    table
+};
+
+/// Every string property is hex in its record, so this runs once per property
+/// a read decodes: ~60 % of relationship decoding on ERB `expand` (2026-11-01).
+/// A table lookup per nibble, checked once at the end, is ~35 % faster than a
+/// branch per nibble; invalid input takes the checked path for its error.
 fn hex_decode(key: &str, text: &str) -> Result<Vec<u8>> {
+    if (text.len() & 1) == 0 {
+        let mut bytes = Vec::with_capacity(text.len() / 2);
+        let mut invalid = 0_u8;
+        for pair in text.as_bytes().as_chunks::<2>().0 {
+            let (high, low) = (
+                HEX_NIBBLES[usize::from(pair[0])],
+                HEX_NIBBLES[usize::from(pair[1])],
+            );
+            invalid |= high | low;
+            bytes.push((high << 4) | (low & 0x0f));
+        }
+        if invalid & 0xf0 == 0 {
+            return Ok(bytes);
+        }
+    }
+    hex_decode_checked(key, text)
+}
+
+fn hex_decode_checked(key: &str, text: &str) -> Result<Vec<u8>> {
     if (text.len() & 1) != 0 {
         return Err(GraphError::CorruptValue {
             key: key.to_string(),
@@ -604,7 +1026,7 @@ fn hex_decode(key: &str, text: &str) -> Result<Vec<u8>> {
         });
     }
     let mut bytes = Vec::with_capacity(text.len() / 2);
-    for pair in text.as_bytes().chunks_exact(2) {
+    for pair in text.as_bytes().as_chunks::<2>().0 {
         let high = hex_value(pair[0]).ok_or_else(|| GraphError::CorruptValue {
             key: key.to_string(),
             reason: format!("invalid hex digit {}", pair[0] as char),
@@ -618,7 +1040,7 @@ fn hex_decode(key: &str, text: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn hex_value(byte: u8) -> Option<u8> {
+const fn hex_value(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
@@ -639,6 +1061,32 @@ pub(crate) fn decode_edge_record(key: &str, value: &[u8]) -> Result<EdgeRecord> 
         });
     }
     parse_edge_record_key(key)
+}
+
+/// The last id of an edge index key — `dst` of `…/e/out/{type}/{src}/{dst}`,
+/// `src` of the reverse index's `…/e/in/{type}/{dst}/{src}` — checked as
+/// `decode_edge_record` checks it, without allocating. For cursors that
+/// already know the key's prefix: one adjacency read decoded every edge
+/// through five allocations (the key copied, split and its components
+/// copied), most of the read's non-storage time.
+pub(crate) fn edge_key_last_id(key: &[u8], value: &[u8]) -> Result<VertexId> {
+    let corrupt = |reason: &str| GraphError::CorruptValue {
+        key: String::from_utf8_lossy(key).into_owned(),
+        reason: reason.to_string(),
+    };
+    if value != b"graph-edge\n" {
+        return Err(corrupt("expected graph-edge record"));
+    }
+    let digits = key.rsplit(|byte| *byte == b'/').next().unwrap_or_default();
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return Err(corrupt("invalid edge endpoint id"));
+    }
+    digits
+        .iter()
+        .try_fold(0_u64, |id, digit| {
+            id.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+        })
+        .ok_or_else(|| corrupt("invalid edge endpoint id"))
 }
 
 pub(crate) fn encode_out_edge_segment_records(destinations: &[VertexId]) -> Vec<u8> {
@@ -750,13 +1198,8 @@ pub(crate) fn decode_out_edge_segment(key: &str, value: &[u8]) -> Result<OutEdge
         });
     }
     let mut destinations = Vec::with_capacity(expected_count);
-    for chunk in edge_bytes.chunks_exact(8) {
-        destinations.push(u64::from_be_bytes(chunk.try_into().map_err(|_| {
-            GraphError::CorruptValue {
-                key: key.to_string(),
-                reason: "invalid graph-out-segment destination bytes".to_string(),
-            }
-        })?));
+    for chunk in edge_bytes.as_chunks::<8>().0 {
+        destinations.push(u64::from_be_bytes(*chunk));
     }
     Ok(OutEdgeSegment {
         cell_id,
@@ -773,7 +1216,7 @@ pub(crate) fn encode_commit_idempotency(mutation: &EdgeMutation, result: &Commit
         result.epoch,
         u8::from(result.already_existed),
         mutation.cell_id,
-        mutation.edge_type,
+        name_component(&mutation.edge_type),
         mutation.src,
         mutation.dst
     )
@@ -786,7 +1229,7 @@ pub(crate) fn encode_delete_idempotency(mutation: &EdgeMutation, result: &Delete
         result.epoch,
         u8::from(result.deleted),
         mutation.cell_id,
-        mutation.edge_type,
+        name_component(&mutation.edge_type),
         mutation.src,
         mutation.dst
     )
@@ -803,7 +1246,7 @@ pub(crate) fn encode_relationship_delete_idempotency(
         result.epoch,
         u8::from(result.deleted),
         mutation.cell_id,
-        mutation.edge_type,
+        name_component(&mutation.edge_type),
         mutation.src,
         mutation.dst,
         relationship_id
@@ -867,8 +1310,8 @@ pub(crate) fn encode_relationship_import_idempotency(
     fingerprint: u64,
     result: &RelationshipImportResult,
 ) -> Vec<u8> {
-    format!(
-        "relationship_import1\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+    let mut record = format!(
+        "relationship_import1\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         result.start_epoch,
         result.end_epoch,
         result.relationships_inserted,
@@ -877,8 +1320,21 @@ pub(crate) fn encode_relationship_import_idempotency(
         result.structural_edges_already_existed,
         fingerprint,
         idempotency_key
-    )
-    .into_bytes()
+    );
+    // A tenth field, the CREATE ids; records without it still decode.
+    if !result.relationship_ids.is_empty() {
+        record.push('\t');
+        record.push_str(
+            &result
+                .relationship_ids
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    record.push('\n');
+    record.into_bytes()
 }
 
 pub(crate) fn encode_relationship_create_idempotency(
@@ -894,7 +1350,7 @@ pub(crate) fn encode_relationship_create_idempotency(
         u8::from(result.already_created),
         fingerprint,
         mutation.cell_id,
-        mutation.edge_type,
+        name_component(&mutation.edge_type),
         mutation.src,
         mutation.dst
     )
@@ -951,10 +1407,10 @@ pub(crate) fn decode_relationship_import_idempotency(
         reason: err.to_string(),
     })?;
     let parts: Vec<&str> = text.trim_end_matches('\n').split('\t').collect();
-    if parts.len() != 9 || parts[0] != "relationship_import1" {
+    if !(9..=10).contains(&parts.len()) || parts[0] != "relationship_import1" {
         return Err(GraphError::CorruptValue {
             key: key.to_string(),
-            reason: "expected relationship_import1 record with 9 fields".to_string(),
+            reason: "expected relationship_import1 record with 9 or 10 fields".to_string(),
         });
     }
     // Split from one `||` into two arms so the reason can name which half
@@ -988,6 +1444,13 @@ pub(crate) fn decode_relationship_import_idempotency(
             parts[6],
             "structural_edges_already_existed",
         )?,
+        relationship_ids: match parts.get(9) {
+            Some(ids) => ids
+                .split(',')
+                .map(|id| parse_u64(key, id, "relationship_ids"))
+                .collect::<Result<_>>()?,
+            None => Vec::new(),
+        },
     })
 }
 
@@ -1010,7 +1473,7 @@ pub(crate) fn decode_relationship_create_idempotency(
     }
     if parse_u64(key, parts[5], "fingerprint")? != fingerprint
         || parts[6] != mutation.cell_id
-        || parts[7] != mutation.edge_type
+        || parts[7] != name_component(&mutation.edge_type)
         || parse_u64(key, parts[8], "src")? != mutation.src
         || parse_u64(key, parts[9], "dst")? != mutation.dst
     {
@@ -1070,7 +1533,7 @@ pub(crate) fn decode_relationship_delete_idempotency(
         });
     }
     if parts[3] != mutation.cell_id
-        || parts[4] != mutation.edge_type
+        || parts[4] != name_component(&mutation.edge_type)
         || parse_u64(key, parts[5], "src")? != mutation.src
         || parse_u64(key, parts[6], "dst")? != mutation.dst
         || parse_u64(key, parts[7], "relationship_id")? != relationship_id
@@ -1189,7 +1652,7 @@ pub(crate) fn ensure_idempotent_edge(
         });
     };
     if *cell_id != mutation.cell_id
-        || *edge_type != mutation.edge_type
+        || *edge_type != name_component(&mutation.edge_type)
         || parse_u64(key, src, "src")? != mutation.src
         || parse_u64(key, dst, "dst")? != mutation.dst
     {
@@ -1327,7 +1790,7 @@ pub(crate) fn bulk_import_chunk_order(src: VertexId, dst: VertexId) -> u64 {
 }
 
 pub(crate) fn segment_compaction_idempotency_operation(edge_type: &str, src: VertexId) -> String {
-    format!("segment-compact-{edge_type}-{src:020}")
+    format!("segment-compact-{}-{src:020}", name_component(edge_type))
 }
 
 pub(crate) fn writer_lane_index(cell_id: &str) -> usize {
@@ -1377,7 +1840,7 @@ pub(crate) fn parse_edge_record_key(key: &str) -> Result<EdgeRecord> {
             validate_component("edge_type", edge_type)?;
             Ok(EdgeRecord {
                 cell_id: (*cell_id).to_string(),
-                edge_type: (*edge_type).to_string(),
+                edge_type: name_from_component(edge_type)?.into_owned(),
                 src: parse_u64(key, src, "src")?,
                 dst: parse_u64(key, dst, "dst")?,
             })
@@ -1387,7 +1850,7 @@ pub(crate) fn parse_edge_record_key(key: &str) -> Result<EdgeRecord> {
             validate_component("edge_type", edge_type)?;
             Ok(EdgeRecord {
                 cell_id: (*cell_id).to_string(),
-                edge_type: (*edge_type).to_string(),
+                edge_type: name_from_component(edge_type)?.into_owned(),
                 src: parse_u64(key, src, "src")?,
                 dst: parse_u64(key, dst, "dst")?,
             })
@@ -1407,7 +1870,7 @@ pub(crate) fn parse_relationship_record_key(key: &str) -> Result<RelationshipRec
             validate_component("edge_type", edge_type)?;
             Ok(RelationshipRecord {
                 cell_id: (*cell_id).to_string(),
-                edge_type: (*edge_type).to_string(),
+                edge_type: name_from_component(edge_type)?.into_owned(),
                 src: parse_u64(key, src, "src")?,
                 dst: parse_u64(key, dst, "dst")?,
                 relationship_id: parse_u64(key, relationship_id, "relationship_id")?,
@@ -1438,8 +1901,8 @@ pub(crate) fn parse_relationship_property_index_key(
         ["cell", cell_id, "rprop_idx", edge_type, property, encoded, src, dst, relationship_id] => {
             Ok((
                 (*cell_id).to_string(),
-                (*edge_type).to_string(),
-                (*property).to_string(),
+                name_from_component(edge_type)?.into_owned(),
+                name_from_component(property)?.into_owned(),
                 (*encoded).to_string(),
                 parse_u64(key, src, "src")?,
                 parse_u64(key, dst, "dst")?,
@@ -1464,7 +1927,7 @@ pub(crate) fn parse_out_edge_segment_key(
             validate_component("segment_id", segment_id)?;
             Ok((
                 (*cell_id).to_string(),
-                (*edge_type).to_string(),
+                name_from_component(edge_type)?.into_owned(),
                 parse_u64(key, src, "src")?,
                 parse_u64(key, storage_sequence, "storage_sequence")?,
             ))
@@ -1486,7 +1949,7 @@ pub(crate) fn parse_out_edge_segment_tombstone_key(
             validate_component("edge_type", edge_type)?;
             Ok((
                 (*cell_id).to_string(),
-                (*edge_type).to_string(),
+                name_from_component(edge_type)?.into_owned(),
                 parse_u64(key, src, "src")?,
                 parse_u64(key, dst, "dst")?,
             ))
@@ -1542,16 +2005,105 @@ mod scan_option_tests {
     use super::*;
 
     #[test]
-    fn remote_prefix_scans_do_not_pollute_the_block_cache() {
+    fn remote_scans_read_durable_data_through_the_block_cache() {
         let options = remote_scan_options();
 
         assert_eq!(options.durability_filter, DurabilityLevel::Remote);
-        assert!(!options.cache_blocks);
+        // S3-FIFO keeps a scan from displacing the working set; see
+        // `remote_scan_options`.
+        assert!(options.cache_blocks);
     }
+}
+
+#[cfg(test)]
+mod hex_decode_tests {
+    use super::*;
 
     #[test]
-    fn bounded_remote_scans_admit_only_small_working_sets() {
-        assert!(remote_scan_options_for_expected_items(1_024).cache_blocks);
-        assert!(!remote_scan_options_for_expected_items(1_025).cache_blocks);
+    fn the_table_decode_agrees_with_the_checked_one() {
+        let all: Vec<u8> = (0..=255).collect();
+        let lower: String = all.iter().map(|byte| format!("{byte:02x}")).collect();
+        let upper = lower.to_uppercase();
+        for text in [lower.as_str(), upper.as_str(), "", "0aF9"] {
+            assert_eq!(
+                hex_decode("k", text).unwrap(),
+                hex_decode_checked("k", text).unwrap()
+            );
+        }
+        assert_eq!(hex_decode("k", &lower).unwrap(), all);
+        // Invalid and odd input: the same error as before.
+        for text in ["zz", "0g", "abc", "g0", "0\u{ff}"] {
+            assert_eq!(
+                hex_decode("k", text).unwrap_err().to_string(),
+                hex_decode_checked("k", text).unwrap_err().to_string()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod idempotency_ttl_tests {
+    use super::*;
+    use slatedb::object_store::memory::InMemory;
+
+    /// A record put with `idempotency_put_options` carries an expiry one
+    /// window out. This fork keeps serving an expired record until compaction
+    /// purges it (`retention_iterator`), so the window is a floor: a retry
+    /// inside it always replays.
+    #[tokio::test]
+    async fn idempotency_records_expire_one_window_out() {
+        let store: Arc<dyn slatedb::object_store::ObjectStore> = Arc::new(InMemory::new());
+        let db = slatedb::Db::builder("idem-ttl", store)
+            .build()
+            .await
+            .unwrap();
+        let before = chrono::Utc::now().timestamp_millis();
+        let txn = db
+            .begin(slatedb::IsolationLevel::SerializableSnapshot)
+            .await
+            .unwrap();
+        txn.put_with_options(
+            b"cell/c/idem/create/k",
+            b"result",
+            &idempotency_put_options(),
+        )
+        .unwrap();
+        txn.commit().await.unwrap();
+        let after = chrono::Utc::now().timestamp_millis();
+        let kv = db
+            .get_key_value(b"cell/c/idem/create/k")
+            .await
+            .unwrap()
+            .unwrap();
+        let window = i64::try_from(IDEMPOTENCY_WINDOW.as_millis()).unwrap();
+        let expires = kv.expire_ts.expect("an idempotency record expires");
+        assert!(
+            (before + window..=after + window).contains(&expires),
+            "{expires}"
+        );
+        db.close().await.unwrap();
+    }
+
+    /// Every idempotency record a write path puts carries the window, except
+    /// the two whose expiry could act on newer data: a cell drop (a late
+    /// retry would drop a recreated cell) and a graph's creation. A put added
+    /// without it fails here, before it can grow the store without bound.
+    #[test]
+    fn every_idempotency_put_carries_the_window() {
+        for (file, source) in [("src/shard/write.rs", include_str!("shard/write.rs"))] {
+            for (index, _) in source.match_indices("idem_key.as_bytes(),") {
+                let before = &source[index.saturating_sub(80)..index];
+                if !before.trim_end().ends_with("put(") && !before.contains("put(\n") {
+                    continue; // a read or a put_with_options
+                }
+                let after = &source[index..(index + 200).min(source.len())];
+                let exempt = after.contains("encode_cell_drop_idempotency")
+                    || after.contains("encode_create_graph_idempotency");
+                assert!(
+                    exempt,
+                    "{file}: an idempotency put without the window near byte {index}"
+                );
+            }
+        }
     }
 }

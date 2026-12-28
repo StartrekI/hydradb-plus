@@ -1,3 +1,6 @@
+#[path = "graph_node/runtime.rs"]
+mod runtime;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -13,6 +16,7 @@ use axum::routing::get;
 use axum::Router;
 use bytes::Bytes;
 use futures::StreamExt;
+use hydradb_telemetry::{semconv, ErrorClass, Outcome, ServiceIdentity, TelemetryConfig};
 use slatedb::object_store::path::Path;
 use slatedb::object_store::{ObjectStoreExt, PutMode, UpdateVersion};
 use slatedb_graph_kernel::{
@@ -25,7 +29,6 @@ use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use tracing::field::Empty;
 use tracing::Instrument;
-use hydradb_telemetry::{semconv, ErrorClass, Outcome, ServiceIdentity, TelemetryConfig};
 
 type RuntimeResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -759,8 +762,11 @@ struct IndexerAdminServer {
     task: JoinHandle<std::io::Result<()>>,
 }
 
-#[tokio::main]
-async fn main() -> RuntimeResult<()> {
+fn main() -> RuntimeResult<()> {
+    runtime::build()?.block_on(run())
+}
+
+async fn run() -> RuntimeResult<()> {
     // One subscriber for both binaries, so a shared log sink separates a node
     // line from an indexer line by field rather than by message text. `init` is
     // total: with `OTEL_EXPORTER_OTLP_ENDPOINT` unset it installs the fmt layer
@@ -2212,8 +2218,14 @@ fn graph_scope() -> RuntimeResult<GraphScope> {
     ))
 }
 
+/// An environment setting, trimmed; unset or blank takes `default`, as
+/// graph-node reads its settings (upstream cf9be8f). A stray space or an
+/// empty value failed to parse and stopped the indexer.
 fn env_value(name: &str, default: &str) -> String {
-    std::env::var(name).unwrap_or_else(|_| default.to_string())
+    match std::env::var(name) {
+        Ok(value) if !value.trim().is_empty() => value.trim().to_string(),
+        _ => default.to_string(),
+    }
 }
 
 /// How a cycle builds a dirty edge type's index, set by

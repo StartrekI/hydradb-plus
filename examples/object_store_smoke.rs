@@ -86,6 +86,6 @@ fn selected_matrix_kernel() -> SparseKernelBackend {
         Ok(value) if value.eq_ignore_ascii_case("graphblas") => SparseKernelBackend::SuiteSparse,
         Ok(value) if value.eq_ignore_ascii_case("compact") => SparseKernelBackend::CompactCsc,
         Ok(value) if value.eq_ignore_ascii_case("rust") => SparseKernelBackend::Adjacency,
-        _ => SparseKernelBackend::SuiteSparse,
+        _ => SparseKernelBackend::CompactCsc,
     }
 }

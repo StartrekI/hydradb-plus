@@ -1,5 +1,8 @@
 use super::*;
 
+/// Decodes one CSC chunk: (key, value, field, chunk id) to its values.
+type CscChunkDecoder<T> = fn(&str, &[u8], &str, u64) -> Result<Vec<T>>;
+
 impl GraphShard {
     pub(crate) async fn cached_matrix_adjacency(
         &self,
@@ -181,38 +184,45 @@ impl GraphShard {
         {
             return corrupt(&key, "GraphBLAS CSC manifest identity does not match key");
         }
+        // Pointers run to the edge count and indices below the vertex count,
+        // so both fit u32 exactly when these do. A larger artifact is valid:
+        // the caller loads it as u64 rather than this decode calling it corrupt.
+        let max = u64::from(u32::MAX);
+        if manifest.indices_len > max || manifest.vertices_len > max {
+            self.record_hydration_complete();
+            return Ok(None);
+        }
 
-        let vertices = self
-            .load_graphblas_csc_chunks(
+        // The three fields are independent reads: fetch them together.
+        let (vertices, pointers, indices) = futures::try_join!(
+            self.load_graphblas_csc_chunks(
                 cell_id,
                 edge_type,
                 base_epoch,
                 "vertices",
                 manifest.vertex_chunks,
                 manifest.vertices_len,
-            )
-            .await?;
-        let pointers = self
-            .load_graphblas_csc_chunks_u32(
+            ),
+            self.load_graphblas_csc_chunks_u32(
                 cell_id,
                 edge_type,
                 base_epoch,
                 "pointers",
                 manifest.pointer_chunks,
                 manifest.pointers_len,
-            )
-            .await?;
-        let indices = self
-            .load_graphblas_csc_chunks_u32(
+            ),
+            self.load_graphblas_csc_chunks_u32(
                 cell_id,
                 edge_type,
                 base_epoch,
                 "indices",
                 manifest.index_chunks,
                 manifest.indices_len,
-            )
-            .await?;
-        if graphblas_csc_checksum_compact(&vertices, &pointers, &indices) != manifest.checksum {
+            ),
+        )?;
+        if graphblas_csc_checksum_compact(&vertices, &pointers, &indices, manifest.checksum_kind)
+            != manifest.checksum
+        {
             return corrupt(&key, "GraphBLAS CSC checksum mismatch");
         }
         let edge_count = indices.len() as u64;
@@ -247,42 +257,39 @@ impl GraphShard {
             return corrupt(&key, "GraphBLAS CSC manifest identity does not match key");
         }
 
-        let vertices = self
-            .load_graphblas_csc_chunks(
+        // The three fields are independent reads: fetch them together.
+        let (vertices, pointers, indices) = futures::try_join!(
+            self.load_graphblas_csc_chunks(
                 cell_id,
                 edge_type,
                 base_epoch,
                 "vertices",
                 manifest.vertex_chunks,
                 manifest.vertices_len,
-            )
-            .await?;
-        let pointers = self
-            .load_graphblas_csc_chunks(
+            ),
+            self.load_graphblas_csc_chunks(
                 cell_id,
                 edge_type,
                 base_epoch,
                 "pointers",
                 manifest.pointer_chunks,
                 manifest.pointers_len,
-            )
-            .await?;
-        let indices = self
-            .load_graphblas_csc_chunks(
+            ),
+            self.load_graphblas_csc_chunks(
                 cell_id,
                 edge_type,
                 base_epoch,
                 "indices",
                 manifest.index_chunks,
                 manifest.indices_len,
-            )
-            .await?;
+            ),
+        )?;
         let csc = GraphBlasCsc {
             vertices,
             pointers,
             indices,
         };
-        if graphblas_csc_checksum(&csc) != manifest.checksum {
+        if graphblas_csc_checksum(&csc, manifest.checksum_kind) != manifest.checksum {
             return corrupt(&key, "GraphBLAS CSC checksum mismatch");
         }
         validate_graphblas_csc_artifact(&key, &csc)?;
@@ -299,24 +306,16 @@ impl GraphShard {
         chunk_count: u64,
         expected_len: u64,
     ) -> Result<Vec<u64>> {
-        let mut values = Vec::new();
-        for chunk_id in 0..chunk_count {
-            let key = graphblas_csc_chunk_key(cell_id, edge_type, base_epoch, field, chunk_id);
-            let Some(value) = self.read_remote(&key).await? else {
-                return corrupt(&key, "missing GraphBLAS CSC chunk");
-            };
-            values.extend(decode_graphblas_csc_chunk(&key, &value, field, chunk_id)?);
-        }
-        if values.len() as u64 != expected_len {
-            return corrupt(
-                &graphblas_csc_key(cell_id, edge_type, base_epoch),
-                format!(
-                    "GraphBLAS CSC {field} length {} does not match manifest {expected_len}",
-                    values.len()
-                ),
-            );
-        }
-        Ok(values)
+        self.load_graphblas_csc_field(
+            cell_id,
+            edge_type,
+            base_epoch,
+            field,
+            chunk_count,
+            expected_len,
+            decode_graphblas_csc_chunk,
+        )
+        .await
     }
 
     async fn load_graphblas_csc_chunks_u32(
@@ -328,15 +327,48 @@ impl GraphShard {
         chunk_count: u64,
         expected_len: u64,
     ) -> Result<Vec<u32>> {
+        self.load_graphblas_csc_field(
+            cell_id,
+            edge_type,
+            base_epoch,
+            field,
+            chunk_count,
+            expected_len,
+            decode_graphblas_csc_chunk_u32,
+        )
+        .await
+    }
+
+    /// One CSC field's chunks, appended in chunk order. Up to
+    /// `GRAPHBLAS_CSC_CHUNK_READ_CONCURRENCY` reads are in flight: one at a
+    /// time, a cold load waited out a round trip per chunk in turn (twelve at
+    /// 200k edges). Nothing is sized from the manifest before its bytes
+    /// arrive, so a corrupt length cannot force an allocation.
+    #[allow(clippy::too_many_arguments)]
+    async fn load_graphblas_csc_field<T>(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+        base_epoch: StorageSequence,
+        field: &'static str,
+        chunk_count: u64,
+        expected_len: u64,
+        decode: CscChunkDecoder<T>,
+    ) -> Result<Vec<T>> {
+        use futures::{StreamExt as _, TryStreamExt as _};
+        let mut chunks = futures::stream::iter(0..chunk_count)
+            .map(|chunk_id| async move {
+                let key = graphblas_csc_chunk_key(cell_id, edge_type, base_epoch, field, chunk_id);
+                let value = self.read_remote(&key).await?;
+                Ok::<_, GraphError>((key, chunk_id, value))
+            })
+            .buffered(GRAPHBLAS_CSC_CHUNK_READ_CONCURRENCY);
         let mut values = Vec::new();
-        for chunk_id in 0..chunk_count {
-            let key = graphblas_csc_chunk_key(cell_id, edge_type, base_epoch, field, chunk_id);
-            let Some(value) = self.read_remote(&key).await? else {
+        while let Some((key, chunk_id, value)) = chunks.try_next().await? {
+            let Some(value) = value else {
                 return corrupt(&key, "missing GraphBLAS CSC chunk");
             };
-            values.extend(decode_graphblas_csc_chunk_u32(
-                &key, &value, field, chunk_id,
-            )?);
+            values.extend(decode(&key, &value, field, chunk_id)?);
         }
         if values.len() as u64 != expected_len {
             return corrupt(

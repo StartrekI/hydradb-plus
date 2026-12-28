@@ -574,7 +574,19 @@ impl GraphShard {
 
         self.cache_metrics
             .record_miss(GraphCacheKind::MatrixArtifact);
-        if let Some(generation) = self.discover_graph_index(cell_id, edge_type).await? {
+        let absent_key = (cell_id.to_string(), edge_type.to_string());
+        if self
+            .matrix_artifact_absent
+            .lock()
+            .await
+            .get(&absent_key)
+            .is_some_and(|checked| checked.elapsed() < MATRIX_ARTIFACT_ABSENT_TTL)
+        {
+            return Ok(None);
+        }
+        let index = self.discover_graph_index(cell_id, edge_type).await?;
+        let index_published = index.is_some();
+        if let Some(generation) = index {
             if generation.base_sequence <= read_epoch {
                 let artifact = MatrixArtifact {
                     cell_id: generation.cell_id,
@@ -616,6 +628,12 @@ impl GraphShard {
             }
         }
         self.record_hydration_complete();
+        if decoded.is_empty() && !index_published {
+            self.matrix_artifact_absent
+                .lock()
+                .await
+                .insert(absent_key, std::time::Instant::now());
+        }
         if !decoded.is_empty() {
             let mut cache = self.matrix_artifact_cache.lock().await;
             for artifact in decoded {
@@ -636,6 +654,12 @@ impl GraphShard {
         Ok(latest)
     }
 }
+
+/// How long `latest_matrix_artifact` trusts a miss. The graph index manifest
+/// lives in the object store, outside SlateDB's sequence, so a TTL is the
+/// only freshness signal; this matches a reader's manifest poll interval.
+pub(crate) const MATRIX_ARTIFACT_ABSENT_TTL: std::time::Duration =
+    std::time::Duration::from_secs(10);
 
 async fn prepare_matrix_artifact_build(
     shard: &GraphShard,

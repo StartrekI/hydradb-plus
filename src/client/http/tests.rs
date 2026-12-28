@@ -171,6 +171,17 @@ fn a_routing_refusal_is_a_503_and_not_an_internal_error() {
     );
 }
 
+/// Write contention after the engine's retries: 409, retryable, not a 500.
+#[test]
+fn write_contention_is_a_409_and_not_an_internal_error() {
+    let conflict = HttpApiError::from_graph(GraphError::StatementReadConflict {
+        key: "cell/c/meta/shared_integer_ids".to_string(),
+        committed_seq: 7,
+    });
+    assert_eq!(conflict.status, StatusCode::CONFLICT);
+    assert_eq!(conflict.code, "write_conflict");
+}
+
 #[tokio::test]
 async fn http_api_enforces_auth_scope_and_returns_typed_json() {
     let backend = Arc::new(HttpTestClient {
@@ -355,4 +366,43 @@ async fn http_api_serves_authenticated_queries_over_https() {
     drop(response);
     drop(client);
     server.stop().await.unwrap();
+}
+
+/// Freshness errors are retryable 503s with their own codes (upstream
+/// 2cf6f9b): a bookmark wait was a 400 here.
+#[test]
+fn freshness_errors_are_retryable_503s() {
+    for (error, code) in [
+        (
+            GraphError::SnapshotAhead {
+                cell_id: "cell-a".into(),
+                read_epoch: 20,
+                current_epoch: 10,
+            },
+            "bookmark_timeout",
+        ),
+        (
+            GraphError::SnapshotChanged {
+                operation: "artifact-build",
+                cell_id: "cell-a".into(),
+                edge_type: "KNOWS".into(),
+                read_epoch: 5,
+                current_epoch: 15,
+            },
+            "transaction_outdated",
+        ),
+        (
+            GraphError::SnapshotExpired {
+                cell_id: "cell-a".into(),
+                edge_type: "KNOWS".into(),
+                read_epoch: 5,
+                min_epoch: 15,
+            },
+            "transaction_lease_expired",
+        ),
+    ] {
+        let mapped = super::HttpApiError::from_graph_ref(&error);
+        assert_eq!(mapped.status, StatusCode::SERVICE_UNAVAILABLE, "{error:?}");
+        assert_eq!(mapped.code, code, "{error:?}");
+    }
 }

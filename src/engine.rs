@@ -100,6 +100,8 @@ pub struct RoutedGraphCluster {
 struct ScopedRoutedClusterEntry {
     cluster: Arc<RoutedGraphCluster>,
     last_used: u64,
+    /// Wall-clock twin of `last_used`, for retiring scopes idle past a TTL.
+    last_used_at: std::time::Instant,
 }
 
 #[cfg(feature = "query-transport")]
@@ -136,6 +138,9 @@ pub struct GraphShardRuntimeMetrics {
     pub cache: GraphCacheMetricsSnapshot,
     pub cache_entries: GraphCacheEntryCounts,
     pub cache_resident_bytes: GraphCacheResidentBytes,
+    /// Sorted runs in the writer's manifest (`GraphStore::sorted_run_count`);
+    /// `None` without a writer.
+    pub storage_sorted_runs: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -184,6 +189,7 @@ struct GraphBlasCscManifest {
     pointer_chunks: u64,
     index_chunks: u64,
     checksum: u64,
+    checksum_kind: CscChecksum,
 }
 
 #[derive(Default)]
@@ -549,8 +555,8 @@ fn parse_relationship_property_index_key_for_verify(
         ["cell", cell_id, "rprop_idx", edge_type, property, encoded, src, dst, relationship_id] => {
             Ok((
                 (*cell_id).to_string(),
-                (*edge_type).to_string(),
-                (*property).to_string(),
+                crate::codec::name_from_component(edge_type)?.into_owned(),
+                crate::codec::name_from_component(property)?.into_owned(),
                 (*encoded).to_string(),
                 parse_u64(key, src, "src")?,
                 parse_u64(key, dst, "dst")?,
@@ -616,6 +622,7 @@ fn parse_last_key_component(key: &str, field: &str) -> Result<u64> {
 }
 
 fn matrix_manifest_key(cell_id: &str, edge_type: &str, base_epoch: StorageSequence) -> String {
+    let edge_type = crate::codec::name_component(edge_type);
     format!("cell/{cell_id}/artifact/matrix_manifest/{edge_type}/{base_epoch:020}")
 }
 
@@ -624,6 +631,7 @@ pub(crate) fn matrix_cleanup_marker_key(
     edge_type: &str,
     base_epoch: StorageSequence,
 ) -> String {
+    let edge_type = crate::codec::name_component(edge_type);
     format!("cell/{cell_id}/meta/matrix_cleanup/{edge_type}/{base_epoch:020}")
 }
 
@@ -682,6 +690,7 @@ async fn publish_artifact_records_guarded_with_cell_lock(
 }
 
 fn matrix_manifest_prefix(cell_id: &str, edge_type: &str) -> String {
+    let edge_type = crate::codec::name_component(edge_type);
     format!("cell/{cell_id}/artifact/matrix_manifest/{edge_type}/")
 }
 
@@ -689,7 +698,7 @@ fn matrix_tile_key(tile: &MatrixTile) -> String {
     format!(
         "cell/{}/artifact/matrix/{}/{:020}/{}/{:020}/{:020}",
         tile.cell_id,
-        tile.edge_type,
+        crate::codec::name_component(&tile.edge_type),
         tile.base_epoch,
         direction_str(tile.direction),
         tile.tile_row,
@@ -703,6 +712,7 @@ fn matrix_tile_prefix(
     base_epoch: StorageSequence,
     direction: MatrixDirection,
 ) -> String {
+    let edge_type = crate::codec::name_component(edge_type);
     format!(
         "cell/{cell_id}/artifact/matrix/{edge_type}/{base_epoch:020}/{}/",
         direction_str(direction)
@@ -710,14 +720,17 @@ fn matrix_tile_prefix(
 }
 
 fn graphblas_csc_key(cell_id: &str, edge_type: &str, base_epoch: StorageSequence) -> String {
+    let edge_type = crate::codec::name_component(edge_type);
     format!("cell/{cell_id}/artifact/graphblas_csc/{edge_type}/{base_epoch:020}")
 }
 
 fn graphblas_csc_prefix(cell_id: &str, edge_type: &str) -> String {
+    let edge_type = crate::codec::name_component(edge_type);
     format!("cell/{cell_id}/artifact/graphblas_csc/{edge_type}/")
 }
 
 fn graphblas_csc_chunk_prefix(cell_id: &str, edge_type: &str) -> String {
+    let edge_type = crate::codec::name_component(edge_type);
     format!("cell/{cell_id}/artifact/graphblas_csc_chunk/{edge_type}/")
 }
 
@@ -726,6 +739,7 @@ fn graphblas_csc_chunk_epoch_prefix(
     edge_type: &str,
     base_epoch: StorageSequence,
 ) -> String {
+    let edge_type = crate::codec::name_component(edge_type);
     format!("cell/{cell_id}/artifact/graphblas_csc_chunk/{edge_type}/{base_epoch:020}/")
 }
 
@@ -736,6 +750,7 @@ fn graphblas_csc_chunk_key(
     field: &str,
     chunk_id: u64,
 ) -> String {
+    let edge_type = crate::codec::name_component(edge_type);
     format!(
         "cell/{cell_id}/artifact/graphblas_csc_chunk/{edge_type}/{base_epoch:020}/{field}/{chunk_id:020}"
     )
@@ -744,7 +759,10 @@ fn graphblas_csc_chunk_key(
 fn graph_artifact_gc_prefixes(cell_id: &str, edge_type: &str) -> Vec<String> {
     vec![
         matrix_manifest_prefix(cell_id, edge_type),
-        format!("cell/{cell_id}/artifact/matrix/{edge_type}/"),
+        format!(
+            "cell/{cell_id}/artifact/matrix/{}/",
+            crate::codec::name_component(edge_type)
+        ),
         graphblas_csc_prefix(cell_id, edge_type),
         graphblas_csc_chunk_prefix(cell_id, edge_type),
     ]
@@ -925,7 +943,7 @@ pub(crate) async fn cleanup_unpublished_matrix_artifact_epoch(
         let mut claim_batch = GraphWriteBatch::new();
         claim_batch.put(&cleanup_marker_key, &cleanup_token);
         match shard
-            .write_graph_batch_strict_guarded(
+            .write_graph_batch_strict_guarded_with_cell_lock(
                 cell_id,
                 operation,
                 vec![GraphWriteGuard::absent(&manifest_key)],
@@ -1092,7 +1110,7 @@ pub(crate) async fn cleanup_unpublished_matrix_artifact_epoch(
         let mut release_batch = GraphWriteBatch::new();
         release_batch.delete(&cleanup_marker_key);
         if let Err(err) = shard
-            .write_graph_batch_strict_guarded(
+            .write_graph_batch_strict_guarded_with_cell_lock(
                 cell_id,
                 operation,
                 vec![GraphWriteGuard::equals(&cleanup_marker_key, &cleanup_token)],
@@ -1148,7 +1166,7 @@ async fn flush_unpublished_artifact_gc_batch_best_effort(
     let locked_delete = async {
         artifact_lock.renew().await?;
         shard
-            .write_graph_batch_strict_guarded(
+            .write_graph_batch_strict_guarded_with_cell_lock(
                 cell_id,
                 operation,
                 vec![
@@ -1231,7 +1249,7 @@ fn encode_matrix_artifact(artifact: &MatrixArtifact) -> Vec<u8> {
     format!(
         "matrix_manifest1\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
         artifact.cell_id,
-        artifact.edge_type,
+        crate::codec::name_component(&artifact.edge_type),
         artifact.base_epoch,
         artifact.tile_size,
         artifact.out_tiles,
@@ -1249,7 +1267,7 @@ fn decode_matrix_artifact(key: &str, value: &[u8]) -> Result<MatrixArtifact> {
     }
     Ok(MatrixArtifact {
         cell_id: parts[1].to_string(),
-        edge_type: parts[2].to_string(),
+        edge_type: crate::codec::name_from_component(parts[2])?.into_owned(),
         base_epoch: parse_u64(key, parts[3], "base_epoch")?,
         tile_size: parse_u64(key, parts[4], "tile_size")?,
         out_tiles: parse_u64(key, parts[5], "out_tiles")?,
@@ -1260,8 +1278,13 @@ fn decode_matrix_artifact(key: &str, value: &[u8]) -> Result<MatrixArtifact> {
 
 const GRAPHBLAS_CSC_MAGIC: &[u8] = b"graphblas_csc1\n";
 const GRAPHBLAS_CSC_MANIFEST_MAGIC: &str = "graph-graphblas-csc-manifest-v1";
+/// The same record as v1, its checksum xxh3-64 (`CscChecksum::Xxh3`).
+const GRAPHBLAS_CSC_MANIFEST_MAGIC_V2: &str = "graph-graphblas-csc-manifest-v2";
 const GRAPHBLAS_CSC_CHUNK_MAGIC: &[u8] = b"graphblas_csc_chunk1\n";
 const GRAPHBLAS_CSC_CHUNK_U64S: usize = 64 * 1024;
+/// CSC chunk reads in flight per field on a matrix load (three fields load
+/// together); each chunk is at most 512 KiB.
+const GRAPHBLAS_CSC_CHUNK_READ_CONCURRENCY: usize = 4;
 
 #[allow(clippy::too_many_arguments)]
 async fn append_graphblas_csc_chunks(
@@ -1321,7 +1344,8 @@ async fn append_graphblas_csc_chunks(
         vertex_chunks,
         pointer_chunks,
         index_chunks,
-        checksum: graphblas_csc_checksum(csc),
+        checksum: graphblas_csc_checksum(csc, shard.db.csc_checksum()),
+        checksum_kind: shard.db.csc_checksum(),
     })
 }
 
@@ -1338,16 +1362,13 @@ async fn append_graphblas_csc_chunks_from_rows(
 ) -> Result<GraphBlasCscManifest> {
     let vertices = matrix_rows_vertices(rows);
     let pointers = matrix_rows_pointers(rows, &vertices)?;
-    let mut checksum = 0xcbf2_9ce4_8422_2325_u64;
-    checksum_u64(&mut checksum, 0x01);
-    for value in &vertices {
-        checksum_u64(&mut checksum, *value);
-    }
-    checksum_u64(&mut checksum, 0x02);
-    for value in &pointers {
-        checksum_u64(&mut checksum, *value);
-    }
-    checksum_u64(&mut checksum, 0x03);
+    let checksum_kind = shard.db.csc_checksum();
+    let mut checksum = CscHasher::new(checksum_kind);
+    checksum.push(0x01);
+    checksum.extend(vertices.iter().copied());
+    checksum.push(0x02);
+    checksum.extend(pointers.iter().copied());
+    checksum.push(0x03);
 
     let vertex_chunks = append_graphblas_csc_field_chunks(
         shard,
@@ -1387,7 +1408,7 @@ async fn append_graphblas_csc_chunks_from_rows(
                     key: "graphblas_csc_indices".to_string(),
                     reason: format!("destination vertex {dst} missing from CSC vertex dictionary"),
                 })? as u64;
-            checksum_u64(&mut checksum, ordinal);
+            checksum.push(ordinal);
             index_chunk.push(ordinal);
             if index_chunk.len() == GRAPHBLAS_CSC_CHUNK_U64S {
                 let chunk_id = index_chunks;
@@ -1435,7 +1456,8 @@ async fn append_graphblas_csc_chunks_from_rows(
         vertex_chunks,
         pointer_chunks,
         index_chunks,
-        checksum,
+        checksum: checksum.finish(),
+        checksum_kind,
     })
 }
 
@@ -1470,10 +1492,14 @@ async fn append_graphblas_csc_field_chunks(
 }
 
 fn encode_graphblas_csc_manifest(manifest: &GraphBlasCscManifest) -> Vec<u8> {
+    let magic = match manifest.checksum_kind {
+        CscChecksum::Fnv1a => GRAPHBLAS_CSC_MANIFEST_MAGIC,
+        CscChecksum::Xxh3 => GRAPHBLAS_CSC_MANIFEST_MAGIC_V2,
+    };
     format!(
-        "{GRAPHBLAS_CSC_MANIFEST_MAGIC}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        "{magic}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
         manifest.cell_id,
-        manifest.edge_type,
+        crate::codec::name_component(&manifest.edge_type),
         manifest.base_epoch,
         manifest.chunk_size,
         manifest.vertices_len,
@@ -1490,15 +1516,25 @@ fn encode_graphblas_csc_manifest(manifest: &GraphBlasCscManifest) -> Vec<u8> {
 fn decode_graphblas_csc_manifest(key: &str, value: &[u8]) -> Result<GraphBlasCscManifest> {
     let text = text_value(key, value)?;
     let parts: Vec<&str> = text.trim_end_matches('\n').split('\t').collect();
-    if parts.len() != 12 || parts[0] != GRAPHBLAS_CSC_MANIFEST_MAGIC {
+    let checksum_kind = match parts[0] {
+        GRAPHBLAS_CSC_MANIFEST_MAGIC => CscChecksum::Fnv1a,
+        GRAPHBLAS_CSC_MANIFEST_MAGIC_V2 => CscChecksum::Xxh3,
+        _ => {
+            return corrupt(
+                key,
+                "expected graph-graphblas-csc-manifest-v1 or -v2 record with 12 fields",
+            )
+        }
+    };
+    if parts.len() != 12 {
         return corrupt(
             key,
-            "expected graph-graphblas-csc-manifest-v1 record with 12 fields",
+            "expected graph-graphblas-csc-manifest-v1 or -v2 record with 12 fields",
         );
     }
     let manifest = GraphBlasCscManifest {
         cell_id: parts[1].to_string(),
-        edge_type: parts[2].to_string(),
+        edge_type: crate::codec::name_from_component(parts[2])?.into_owned(),
         base_epoch: parse_u64(key, parts[3], "base_epoch")?,
         chunk_size: parse_u64(key, parts[4], "chunk_size")?,
         vertices_len: parse_u64(key, parts[5], "vertices_len")?,
@@ -1508,6 +1544,7 @@ fn decode_graphblas_csc_manifest(key: &str, value: &[u8]) -> Result<GraphBlasCsc
         pointer_chunks: parse_u64(key, parts[9], "pointer_chunks")?,
         index_chunks: parse_u64(key, parts[10], "index_chunks")?,
         checksum: parse_u64(key, parts[11], "checksum")?,
+        checksum_kind,
     };
     if manifest.chunk_size != GRAPHBLAS_CSC_CHUNK_U64S as u64 {
         return corrupt(key, "unsupported GraphBLAS CSC chunk size");
@@ -1648,38 +1685,112 @@ fn validate_graphblas_csc_artifact(key: &str, csc: &GraphBlasCsc) -> Result<()> 
     Ok(())
 }
 
-fn graphblas_csc_checksum(csc: &GraphBlasCsc) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    checksum_u64(&mut hash, 0x01);
-    for value in &csc.vertices {
-        checksum_u64(&mut hash, *value);
-    }
-    checksum_u64(&mut hash, 0x02);
-    for value in &csc.pointers {
-        checksum_u64(&mut hash, *value);
-    }
-    checksum_u64(&mut hash, 0x03);
-    for value in &csc.indices {
-        checksum_u64(&mut hash, *value);
-    }
-    hash
+fn graphblas_csc_checksum(csc: &GraphBlasCsc, kind: CscChecksum) -> u64 {
+    let mut hash = CscHasher::new(kind);
+    hash.push(0x01);
+    hash.extend(csc.vertices.iter().copied());
+    hash.push(0x02);
+    hash.extend(csc.pointers.iter().copied());
+    hash.push(0x03);
+    hash.extend(csc.indices.iter().copied());
+    hash.finish()
 }
 
-fn graphblas_csc_checksum_compact(vertices: &[VertexId], pointers: &[u32], indices: &[u32]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    checksum_u64(&mut hash, 0x01);
-    for value in vertices {
-        checksum_u64(&mut hash, *value);
+fn graphblas_csc_checksum_compact(
+    vertices: &[VertexId],
+    pointers: &[u32],
+    indices: &[u32],
+    kind: CscChecksum,
+) -> u64 {
+    let mut hash = CscHasher::new(kind);
+    hash.push(0x01);
+    vertices.iter().for_each(|value| hash.push(*value));
+    hash.push(0x02);
+    pointers
+        .iter()
+        .for_each(|value| hash.push(u64::from(*value)));
+    hash.push(0x03);
+    indices
+        .iter()
+        .for_each(|value| hash.push(u64::from(*value)));
+    hash.finish()
+}
+
+/// How a CSC artifact's checksum is computed. Both hash the same stream —
+/// `[1, vertices.., 2, pointers.., 3, indices..]` as little-endian u64s — and
+/// the artifact's format version says which.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CscChecksum {
+    /// v1: FNV-1a a byte at a time, a serial multiply chain (~7 ms for a
+    /// 200k-edge matrix, on every cold load). Read; written only below
+    /// storage feature level 2, which upstream reads (`core::feature_level`).
+    Fnv1a,
+    /// v2: xxh3-64, written since 2026-10-17.
+    Xxh3,
+}
+
+/// A CSC checksum fed one u64 at a time, in stream order.
+pub(crate) struct CscHasher {
+    kind: CscChecksum,
+    fnv: u64,
+    xxh: twox_hash::XxHash3_64,
+    buf: [u8; 4096],
+    len: usize,
+}
+
+impl CscHasher {
+    pub(crate) fn new(kind: CscChecksum) -> Self {
+        Self {
+            kind,
+            fnv: 0xcbf2_9ce4_8422_2325,
+            xxh: twox_hash::XxHash3_64::new(),
+            buf: [0; 4096],
+            len: 0,
+        }
     }
-    checksum_u64(&mut hash, 0x02);
-    for value in pointers {
-        checksum_u64(&mut hash, u64::from(*value));
+
+    pub(crate) fn push(&mut self, value: u64) {
+        match self.kind {
+            CscChecksum::Fnv1a => checksum_u64(&mut self.fnv, value),
+            CscChecksum::Xxh3 => {
+                self.buf[self.len..self.len + 8].copy_from_slice(&value.to_le_bytes());
+                self.len += 8;
+                if self.len == self.buf.len() {
+                    std::hash::Hasher::write(&mut self.xxh, &self.buf);
+                    self.len = 0;
+                }
+            }
+        }
     }
-    checksum_u64(&mut hash, 0x03);
-    for value in indices {
-        checksum_u64(&mut hash, u64::from(*value));
+
+    /// `push` for each value, choosing the algorithm once per call.
+    pub(crate) fn extend(&mut self, values: impl IntoIterator<Item = u64>) {
+        match self.kind {
+            CscChecksum::Fnv1a => values
+                .into_iter()
+                .for_each(|value| checksum_u64(&mut self.fnv, value)),
+            CscChecksum::Xxh3 => {
+                for value in values {
+                    self.buf[self.len..self.len + 8].copy_from_slice(&value.to_le_bytes());
+                    self.len += 8;
+                    if self.len == self.buf.len() {
+                        std::hash::Hasher::write(&mut self.xxh, &self.buf);
+                        self.len = 0;
+                    }
+                }
+            }
+        }
     }
-    hash
+
+    pub(crate) fn finish(mut self) -> u64 {
+        match self.kind {
+            CscChecksum::Fnv1a => self.fnv,
+            CscChecksum::Xxh3 => {
+                std::hash::Hasher::write(&mut self.xxh, &self.buf[..self.len]);
+                std::hash::Hasher::finish(&self.xxh)
+            }
+        }
+    }
 }
 
 fn checksum_u64(hash: &mut u64, value: u64) {
@@ -1699,7 +1810,7 @@ fn encode_matrix_tile(tile: &MatrixTile) -> Vec<u8> {
     format!(
         "matrix_tile1\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
         tile.cell_id,
-        tile.edge_type,
+        crate::codec::name_component(&tile.edge_type),
         tile.base_epoch,
         tile.tile_size,
         direction_str(tile.direction),
@@ -1730,7 +1841,7 @@ fn decode_matrix_tile(key: &str, value: &[u8]) -> Result<MatrixTile> {
     }
     Ok(MatrixTile {
         cell_id: parts[1].to_string(),
-        edge_type: parts[2].to_string(),
+        edge_type: crate::codec::name_from_component(parts[2])?.into_owned(),
         base_epoch: parse_u64(key, parts[3], "base_epoch")?,
         tile_size: parse_u64(key, parts[4], "tile_size")?,
         direction: parse_direction(parts[5])?,
@@ -1807,7 +1918,9 @@ fn decode_binary_u64s(
         field,
     )?;
     bytes
-        .chunks_exact(std::mem::size_of::<u64>())
+        .as_chunks::<{ std::mem::size_of::<u64>() }>()
+        .0
+        .iter()
         .map(|chunk| decode_binary_u64_bytes(key, chunk, field))
         .collect()
 }
@@ -1831,7 +1944,7 @@ fn decode_binary_u32s_from_u64s(
         field,
     )?;
     let mut out = Vec::with_capacity(len);
-    for chunk in bytes.chunks_exact(std::mem::size_of::<u64>()) {
+    for chunk in bytes.as_chunks::<{ std::mem::size_of::<u64>() }>().0 {
         let value = decode_binary_u64_bytes(key, chunk, field)?;
         out.push(u32::try_from(value).map_err(|_| GraphError::CorruptValue {
             key: key.to_string(),
@@ -1939,3 +2052,117 @@ fn trim_process_memory() {
 
 #[cfg(not(target_os = "linux"))]
 fn trim_process_memory() {}
+
+#[cfg(test)]
+mod csc_checksum_tests {
+    use super::*;
+
+    /// The v1 checksum exactly as written before v2: every artifact already
+    /// stored carries this value.
+    fn legacy_fnv(vertices: &[u64], pointers: &[u64], indices: &[u64]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for value in [1]
+            .iter()
+            .chain(vertices)
+            .chain(&[2])
+            .chain(pointers)
+            .chain(&[3])
+            .chain(indices)
+        {
+            for byte in value.to_le_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        hash
+    }
+
+    fn sample() -> GraphBlasCsc {
+        // 700 + 701 + 1,500 values: the xxh3 path crosses its 4 KiB buffer.
+        let vertices = (0..700_u64).map(|v| v * 3 + 1).collect::<Vec<_>>();
+        let pointers = (0..=700_u64).map(|p| p * 1_500 / 700).collect::<Vec<_>>();
+        let indices = (0..1_500_u64).map(|i| (i * 7) % 700).collect::<Vec<_>>();
+        GraphBlasCsc {
+            vertices,
+            pointers,
+            indices,
+        }
+    }
+
+    #[test]
+    fn v1_checksums_are_unchanged() {
+        let csc = sample();
+        assert_eq!(
+            graphblas_csc_checksum(&csc, CscChecksum::Fnv1a),
+            legacy_fnv(&csc.vertices, &csc.pointers, &csc.indices)
+        );
+    }
+
+    #[test]
+    fn v2_checksums_are_xxh3_of_the_v1_stream() {
+        let csc = sample();
+        let mut stream = Vec::new();
+        for value in [1]
+            .iter()
+            .chain(&csc.vertices)
+            .chain(&[2])
+            .chain(&csc.pointers)
+            .chain(&[3])
+            .chain(&csc.indices)
+        {
+            stream.extend_from_slice(&value.to_le_bytes());
+        }
+        let v2 = graphblas_csc_checksum(&csc, CscChecksum::Xxh3);
+        assert_eq!(v2, twox_hash::XxHash3_64::oneshot(&stream));
+        assert_ne!(v2, graphblas_csc_checksum(&csc, CscChecksum::Fnv1a));
+    }
+
+    #[test]
+    fn compact_and_full_checksums_agree_for_both_versions() {
+        let csc = sample();
+        let pointers = csc.pointers.iter().map(|p| *p as u32).collect::<Vec<_>>();
+        let indices = csc.indices.iter().map(|i| *i as u32).collect::<Vec<_>>();
+        for kind in [CscChecksum::Fnv1a, CscChecksum::Xxh3] {
+            assert_eq!(
+                graphblas_csc_checksum(&csc, kind),
+                graphblas_csc_checksum_compact(&csc.vertices, &pointers, &indices, kind)
+            );
+        }
+    }
+
+    #[test]
+    fn manifests_record_their_checksum_version() {
+        let manifest = |checksum_kind| GraphBlasCscManifest {
+            cell_id: "cell-a".to_string(),
+            edge_type: "T".to_string(),
+            base_epoch: 7,
+            chunk_size: GRAPHBLAS_CSC_CHUNK_U64S as u64,
+            vertices_len: 3,
+            pointers_len: 4,
+            indices_len: 2,
+            vertex_chunks: 1,
+            pointer_chunks: 1,
+            index_chunks: 1,
+            checksum: 42,
+            checksum_kind,
+        };
+        for kind in [CscChecksum::Fnv1a, CscChecksum::Xxh3] {
+            let encoded = encode_graphblas_csc_manifest(&manifest(kind));
+            assert_eq!(
+                decode_graphblas_csc_manifest("k", &encoded).unwrap(),
+                manifest(kind)
+            );
+        }
+        // A manifest written before v2 decodes as v1.
+        let v1 = b"graph-graphblas-csc-manifest-v1\tcell-a\tT\t7\t65536\t3\t4\t2\t1\t1\t1\t42\n";
+        assert_eq!(
+            decode_graphblas_csc_manifest("k", v1)
+                .unwrap()
+                .checksum_kind,
+            CscChecksum::Fnv1a
+        );
+        let unknown =
+            b"graph-graphblas-csc-manifest-v9\tcell-a\tT\t7\t65536\t3\t4\t2\t1\t1\t1\t42\n";
+        assert!(decode_graphblas_csc_manifest("k", unknown).is_err());
+    }
+}
