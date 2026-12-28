@@ -2001,11 +2001,7 @@ impl GraphShard {
 
     #[cfg(feature = "opencypher")]
     pub(crate) fn unshared_integer_ids_at(&self, cell_id: &str) -> Option<u64> {
-        self.unshared_integer_ids_at
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(cell_id)
-            .copied()
+        self.unshared_integer_ids_at.load().get(cell_id).copied()
     }
 
     /// Runs a read with an integer `id` lowered as the cell's mark has it
@@ -2030,11 +2026,18 @@ impl GraphShard {
             Some(sequence) if self.unshared_integer_ids_at(cell_id) == Some(sequence) => false,
             _ => self.integer_ids_shared(cell_id).await?,
         };
+        // Read on every query from every worker, so read without a lock and
+        // written only when the remembered sequence moves (once per durable
+        // commit, not per query): a mutex taken twice per query serialised
+        // small queries past four workers.
         if let (false, Some(sequence)) = (shared, before) {
-            self.unshared_integer_ids_at
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(cell_id.to_string(), sequence);
+            if self.unshared_integer_ids_at(cell_id) != Some(sequence) {
+                self.unshared_integer_ids_at.rcu(|current| {
+                    let mut next = (**current).clone();
+                    next.insert(cell_id.to_string(), sequence);
+                    next
+                });
+            }
         }
         let first = crate::query::opencypher::INTEGER_IDS_PINNED
             .scope(!shared, run())

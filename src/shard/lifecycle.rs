@@ -246,7 +246,9 @@ impl GraphShard {
             #[cfg(feature = "opencypher")]
             shared_integer_ids_read: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "opencypher")]
-            unshared_integer_ids_at: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            unshared_integer_ids_at: arc_swap::ArcSwap::from_pointee(
+                std::collections::BTreeMap::new(),
+            ),
             #[cfg(feature = "opencypher")]
             simple_relationship_types: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             #[cfg(feature = "opencypher")]

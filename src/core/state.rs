@@ -551,7 +551,7 @@ pub struct GraphShard {
     /// commit). Read and filled only by plain reads, which see the durable
     /// store (`reads_durable_store`).
     #[cfg(feature = "opencypher")]
-    pub(crate) unshared_integer_ids_at: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+    pub(crate) unshared_integer_ids_at: arc_swap::ArcSwap<std::collections::BTreeMap<String, u64>>,
     /// Per (cell, relationship type): whether any relationship record exists,
     /// as of a storage sequence. A type written only as structural edges has
     /// none, and its edges need no per-edge record scan.
@@ -1411,7 +1411,7 @@ impl GraphStore {
         Self::reads_committed_only()
             && match self.readable_writer() {
                 Some(writer) => {
-                    writer.status().durable_seq >= sequence
+                    durable_seq_of(&writer) >= sequence
                         && !crate::codec::holds_early_release_guard_for(self.writer_identity())
                 }
                 None => true,
@@ -1947,7 +1947,7 @@ impl GraphStore {
 
     fn readable_writer(&self) -> Option<Db> {
         let writer = self.open_writer()?;
-        if writer.status().close_reason.is_none() {
+        if writer.subscribe().borrow().close_reason.is_none() {
             return Some(writer);
         }
         self.clear_closed_writer();
@@ -2975,12 +2975,12 @@ impl GraphStore {
 
     pub(crate) async fn durable_sequence(&self) -> Result<u64> {
         if let Some(writer) = self.readable_writer() {
-            return Ok(writer.status().durable_seq);
+            return Ok(durable_seq_of(&writer));
         }
         Ok(self
             .readable_reader()
             .await?
-            .map(|reader| reader.status().durable_seq)
+            .map(|reader| reader.subscribe().borrow().durable_seq)
             .unwrap_or(0))
     }
 
@@ -2999,7 +2999,7 @@ impl GraphStore {
                 break;
             }
         }
-        Ok(reader.status().durable_seq)
+        Ok(reader.subscribe().borrow().durable_seq)
     }
 
     pub(crate) async fn last_durable_wal_id(&self) -> Result<u64> {
@@ -3324,6 +3324,14 @@ impl PendingDurable {
 tokio::task_local! {
     /// A durable-ack scope's early commits and the store it acknowledges for.
     pub(crate) static PENDING_DURABLE: (Arc<PendingDurable>, usize);
+}
+
+/// The writer's durable sequence, read without cloning its status: `status()`
+/// clones the whole status, its manifest included, under the status channel's
+/// lock, and every query read it several times (most of a `RETURN 1` at 32
+/// tasks, serialised on that lock).
+pub(crate) fn durable_seq_of(writer: &Db) -> u64 {
+    writer.subscribe().borrow().durable_seq
 }
 
 /// Waits until `writer` has made `sequence` durable, or fails if it closes

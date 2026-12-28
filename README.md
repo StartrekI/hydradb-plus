@@ -60,6 +60,8 @@ Every fast path below falls back to the general path when it cannot prove its an
 | Early lock release for writes | The next write starts while the previous one's WAL flush runs, and each write is acknowledged only once durable (writes 3.2×). |
 | Lock-free early-release check | Every read checked a lock-guarded list while writes were in flight (~2,100 → 2 ns). |
 | Byte-bounded memos | Memos held whole labels without a byte limit (peak read RSS 716 → 367 MiB). |
+| Lock-free per-query id check | A cache every query read and rewrote under one mutex serialised small queries across cores; now read without a lock and written only when it changes (`RETURN 1` at 32 tasks +23%, one-hop at 4 tasks +42%). |
+| Storage status read without copying | Each query copied SlateDB's whole status, manifest included, under a lock, several times, to read one number. |
 
 ### Correctness and robustness changes, and why
 
@@ -84,8 +86,9 @@ Every fast path below falls back to the general path when it cannot prove its an
 - The first query after a cache wipe runs at ~0.6× upstream's speed: the pinned SlateDB
   fsyncs each disk-cache part (a fix exists as a patch for the SlateDB fork).
 - The smallest one-hop query costs ~0.08 ms more.
-- Very small queries stop scaling past ~4 workers (~100k q/s, still ~6× upstream there);
-  the cause is being investigated.
+- Very small traversal queries stop scaling past ~4 workers (~110–140k q/s, still ~6×
+  upstream there). The test machine has 4 performance cores; the rest is per-query work on
+  shared reference counts.
 
 ### Verification
 
