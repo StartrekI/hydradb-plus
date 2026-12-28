@@ -23270,6 +23270,133 @@ async fn a_durable_ack_scope_never_acknowledges_a_write_its_writer_lost_task() {
     );
 }
 
+/// An explicit transaction reads commits still on their way to durability
+/// (its snapshot is the writer's, not the durable one), so its statements can
+/// return rows that rest on one (Aether's dependent transaction, PVLDB 2010
+/// §3.1). Its COMMIT waits for its own commit, which is after that one: when
+/// the earlier commit is lost, the COMMIT fails and nothing it wrote is
+/// visible, so no committed result ever rests on a lost write.
+#[cfg(feature = "opencypher")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_explicit_transaction_that_read_a_lost_write_never_commits() {
+    tokio::spawn(an_explicit_transaction_that_read_a_lost_write_never_commits_task())
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "opencypher")]
+async fn an_explicit_transaction_that_read_a_lost_write_never_commits_task() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let path = "graph/explicit-read-lost-write";
+    let cell = "reddit-home";
+    let a = Arc::new(
+        GraphShard::open_promotable_for_node_with_memory_options(
+            path,
+            Arc::clone(&store),
+            GraphOpenOptions {
+                durability: GraphDurabilityConfig {
+                    wal_flush_interval_ms: Some(10_000),
+                    ..Default::default()
+                }
+                .with_early_lock_release(true),
+                ..Default::default()
+            },
+            GraphMemoryConfig::default(),
+            "node-a",
+            Arc::new(crate::ProcessWriterRegistry::new()),
+        )
+        .await
+        .unwrap(),
+    );
+    a.promote_to_writer(cell, "test").await.unwrap();
+    a.write_edge(typed_mutation(cell, "T", 1, 2, "base"))
+        .await
+        .unwrap();
+    a.db.writer().unwrap().flush().await.unwrap();
+    let explicit = Arc::new(crate::core::state::ExplicitTransaction::default());
+    let scope = a
+        .with_durable_ack(async {
+            // Committed early, not durable: A flushes every 10 s.
+            let lost = a
+                .write_edge(typed_mutation(cell, "T", 1, 3, "lost"))
+                .await?;
+            crate::core::state::EXPLICIT_TRANSACTION
+                .scope(
+                    Arc::clone(&explicit),
+                    a.execute_cypher(
+                        QueryContext::new(cell, "explicit-write"),
+                        "MATCH ()-[:T]->() WITH count(*) AS n CREATE (:Seen {n: n})",
+                    ),
+                )
+                .await
+                .unwrap();
+            // Its own statements read the commit that is not durable yet.
+            let seen = crate::core::state::EXPLICIT_TRANSACTION
+                .scope(
+                    Arc::clone(&explicit),
+                    a.execute_cypher_rows(
+                        QueryContext::new(cell, "explicit-read"),
+                        "MATCH (s:Seen) RETURN s.n",
+                    ),
+                )
+                .await
+                .unwrap()
+                .rows;
+            assert_eq!(
+                seen,
+                vec![QueryRow::new(vec![QueryValue::Property(
+                    crate::VertexPropertyValue::Integer(2)
+                )])],
+                "the transaction saw both relationships"
+            );
+            // B takes the store over and commits durably past A's sequence.
+            let b = GraphShard::open_standalone_writer_with_options(
+                path,
+                Arc::clone(&store),
+                GraphOpenOptions::default(),
+            )
+            .await
+            .unwrap();
+            let mut i = 0_u64;
+            while b.db.writer().unwrap().status().durable_seq < lost.epoch + 2 {
+                i += 1;
+                b.write_edge(typed_mutation(cell, "T", 20 + i, 21 + i, &format!("b-{i}")))
+                    .await
+                    .unwrap();
+            }
+            b.close().await.unwrap();
+            // A finds itself fenced: its unflushed commits are lost.
+            let committed = explicit.commit().await;
+            assert!(
+                committed.is_err(),
+                "a transaction that read a lost write committed: {committed:?}"
+            );
+            Ok(lost)
+        })
+        .await;
+    assert!(
+        matches!(scope, Err(GraphError::WriteNotDurable { .. })),
+        "the lost write was acknowledged: {scope:?}"
+    );
+    let reader = GraphShard::open_standalone_writer_with_options(
+        path,
+        Arc::clone(&store),
+        GraphOpenOptions::default(),
+    )
+    .await
+    .unwrap();
+    let rows = reader
+        .execute_cypher_rows(
+            QueryContext::new(cell, "after"),
+            "MATCH (s:Seen) RETURN count(*)",
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![QueryRow::new(vec![QueryValue::Count(0)])]);
+    assert!(!reader.edge_exists(cell, "T", 1, 3).await.unwrap());
+}
+
 /// Segment compaction rewrites a source's degree from what it reads, which is
 /// durable data. Under early lock release the write lock's previous holder
 /// may still have a commit in flight: compaction must count it, not overwrite
@@ -28027,6 +28154,570 @@ async fn topology_on_read_is_built_in_the_background_after_repeated_walks() {
     );
 }
 
+/// The background topology build's backoff, replayed on the r56 trace: one
+/// write per read over a type whose build outlasts the writes. Every build
+/// finished stale (a newer generation walked meanwhile) and the backoff reset
+/// on each new generation, so seven ran back to back in 1.6 s; now each stale
+/// build doubles the wait, and only a build that served resets it.
+#[test]
+fn topology_builds_back_off_when_writes_outpace_them() {
+    use crate::core::state::TopologyDemand;
+    let t0 = std::time::Instant::now();
+    let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
+    let mut demand = TopologyDemand::new(1, t0);
+    // Two walks of generation 1 schedule a build.
+    assert!(!demand.walked(1, ms(0)));
+    assert!(demand.walked(1, ms(1)));
+    demand.start_build(ms(1));
+    // Writes move on while it compiles; no second build is scheduled.
+    for (i, generation) in (2..=50).enumerate() {
+        assert!(!demand.walked(generation, ms(4 * i as u64 + 2)));
+    }
+    // It lands stale: the next build waits 2 s.
+    demand.finished(Some(1), ms(208));
+    assert_eq!(demand.backoff, std::time::Duration::from_secs(2));
+    let mut builds = 1;
+    let mut generation = 51;
+    // 1.6 s more of a write per read (4 ms each): before, one build per ~208 ms.
+    for step in 0..400_u64 {
+        let now = ms(208 + 4 * step);
+        demand.walked(generation, now);
+        if demand.walked(generation, now) {
+            builds += 1;
+            demand.start_build(now);
+            demand.finished(
+                Some(generation),
+                now + std::time::Duration::from_millis(208),
+            );
+        }
+        generation += 1;
+    }
+    assert_eq!(builds, 1, "no rebuild inside the 2 s backoff");
+    // Past it, one more build, stale again: the wait doubles to 4 s.
+    demand.walked(generation, ms(2_300));
+    assert!(demand.walked(generation, ms(2_301)));
+    demand.start_build(ms(2_301));
+    demand.walked(generation + 1, ms(2_400));
+    demand.finished(Some(generation), ms(2_508));
+    assert_eq!(demand.backoff, std::time::Duration::from_secs(4));
+    // A build no write supersedes for a second served: the next write's walk
+    // resets the backoff.
+    generation += 2;
+    demand.walked(generation, ms(7_000));
+    assert!(demand.walked(generation, ms(7_001)));
+    demand.start_build(ms(7_001));
+    demand.finished(Some(generation), ms(7_100));
+    assert_eq!(demand.backoff, std::time::Duration::from_secs(4));
+    demand.walked(generation + 1, ms(8_200));
+    assert_eq!(demand.backoff, std::time::Duration::from_secs(1));
+    // A build that compiled past the walked generation stands for its own.
+    assert!(demand.walked(generation + 1, ms(9_300)));
+    demand.start_build(ms(9_300));
+    demand.finished(Some(generation + 5), ms(9_400));
+    assert_eq!(demand.generation, generation + 5);
+    demand.walked(generation + 6, ms(9_500));
+    assert_eq!(
+        demand.backoff,
+        std::time::Duration::from_secs(2),
+        "superseded 100 ms after it landed: wasted"
+    );
+    // Writes stop after a burst that took the backoff to its maximum: the
+    // generation that then stands still is built once it has stood for
+    // max(1 s, 2 x the last build), not after the backoff's 64 s.
+    let mut demand = TopologyDemand::new(1, t0);
+    demand.backoff = std::time::Duration::from_secs(64);
+    demand.not_before = ms(64_000);
+    demand.last_build_took = std::time::Duration::from_millis(700);
+    assert!(!demand.walked(2, ms(100)));
+    assert!(
+        !demand.walked(2, ms(1_000)),
+        "1.4 s (2 x the build) not reached"
+    );
+    assert!(!demand.walked(2, ms(1_499)));
+    assert!(
+        demand.walked(2, ms(1_500)),
+        "stood 1.4 s: built inside the backoff"
+    );
+    demand.start_build(ms(1_500));
+    demand.finished(Some(2), ms(2_200));
+    assert_eq!(
+        demand.last_build_took,
+        std::time::Duration::from_millis(700)
+    );
+    // Writes every 500 ms never stand still that long: no build in the backoff.
+    let mut builds = 0;
+    for step in 0..100_u64 {
+        let now = ms(3_000 + 500 * step);
+        demand.walked(3 + step, now);
+        if demand.walked(3 + step, now + std::time::Duration::from_millis(1)) {
+            builds += 1;
+        }
+    }
+    assert_eq!(builds, 0, "a write every 500 ms keeps the backoff");
+}
+
+/// `TrailKernelFeedback`: eight refusals in a row skip the kernel, one query
+/// in sixteen still tries it, and one proof resumes it.
+#[cfg(feature = "opencypher")]
+#[test]
+fn trail_kernel_feedback_skips_after_refusals_and_probes() {
+    use crate::core::state::{
+        TrailKernelFeedback, TRAIL_KERNEL_PROBE_EVERY, TRAIL_KERNEL_REFUSALS_BEFORE_SKIP,
+    };
+    let feedback = TrailKernelFeedback::default();
+    for _ in 0..TRAIL_KERNEL_REFUSALS_BEFORE_SKIP {
+        assert!(feedback.should_try());
+        feedback.record(false);
+    }
+    let tries = (0..TRAIL_KERNEL_PROBE_EVERY * 4)
+        .filter(|_| feedback.should_try())
+        .count();
+    assert_eq!(tries, 4, "one probe in {TRAIL_KERNEL_PROBE_EVERY}");
+    feedback.record(true);
+    assert!(
+        (0..100).all(|_| feedback.should_try()),
+        "a proof resumes the kernel"
+    );
+    // A proof between refusals keeps the kernel.
+    for _ in 0..100 {
+        feedback.record(false);
+        feedback.record(true);
+    }
+    assert!(feedback.should_try());
+}
+
+/// A cyclic type's variable-length queries stop paying the refused kernel and
+/// answer the same: counts, ordered pages and ids, before and after the skip.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn trail_kernel_skip_answers_as_the_refused_kernel() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = Arc::new(open_test_shard("graph/trail-kernel-skip", object_store).await);
+    let cell = "reddit-home";
+    // A ring with chords and a self-loop: every walk revisits vertices.
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "seed"),
+            "UNWIND range(1, 12) AS i CREATE (:R {id: i})",
+        )
+        .await
+        .unwrap();
+    shard
+        .execute_cypher(
+            QueryContext::new(cell, "edges"),
+            "UNWIND [[1,2],[2,3],[3,4],[4,5],[5,6],[6,7],[7,8],[8,9],[9,10],[10,11],[11,12],[12,1],\
+             [1,5],[5,9],[9,1],[3,3],[2,7],[7,2]] AS e \
+             MATCH (a:R {id: e[0]}), (b:R {id: e[1]}) CREATE (a)-[:C]->(b)",
+        )
+        .await
+        .unwrap();
+    let queries = [
+        "MATCH (a {id: 1})-[:C*1..4]->(b) RETURN count(*)",
+        "MATCH (a {id: 2})-[:C*1..3]->(b) RETURN b.id ORDER BY b.id",
+        "MATCH (a {id: 3})-[:C*1..3]->(b) RETURN DISTINCT b.id ORDER BY b.id LIMIT 4",
+        "MATCH (a {id: 7})-[:C*2..3]->(b) RETURN b.id ORDER BY b.id DESC LIMIT 5",
+    ];
+    let mut key = 0;
+    let mut answers = Vec::new();
+    for query in queries {
+        key += 1;
+        answers.push(
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, format!("a{key}")), query)
+                .await
+                .unwrap()
+                .rows,
+        );
+    }
+    let skips = || shard.graph_operational_metrics().query_kernel_trail_skips;
+    for round in 0..12 {
+        for (query, expected) in queries.iter().zip(&answers) {
+            key += 1;
+            let rows = shard
+                .execute_cypher_rows(QueryContext::new(cell, format!("r{key}")), query)
+                .await
+                .unwrap()
+                .rows;
+            assert_eq!(&rows, expected, "round {round}: {query}");
+        }
+    }
+    assert!(skips() > 0, "refusals in a row skip the kernel");
+    // Kept per hop range: a range whose walks the kernel proves is not
+    // skipped for the refusals of deeper ones.
+    let before = skips();
+    for round in 0..20 {
+        key += 1;
+        let rows = shard
+            .execute_cypher_rows(
+                QueryContext::new(cell, format!("one-{key}")),
+                "MATCH (a {id: 1})-[:C*1..1]->(b) RETURN count(*)",
+            )
+            .await
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows,
+            vec![QueryRow::new(vec![QueryValue::Count(2)])],
+            "round {round}"
+        );
+    }
+    assert_eq!(skips(), before, "another hop range keeps the kernel");
+    // Only refusals add feedback: queries naming types that do not exist (a
+    // client could send any number) leave the map as it was.
+    let types = |shard: &GraphShard| {
+        shard
+            .trail_kernel_feedback
+            .load()
+            .get(cell)
+            .map_or(0, |types| types.len())
+    };
+    let known = types(&shard);
+    for i in 0..50 {
+        let query = format!("MATCH (a {{id: 1}})-[:Missing{i}*1..3]->(b) RETURN count(*)");
+        let rows = shard
+            .execute_cypher_rows(QueryContext::new(cell, format!("missing-{i}")), &query)
+            .await
+            .unwrap()
+            .rows;
+        assert_eq!(rows, vec![QueryRow::new(vec![QueryValue::Count(0)])]);
+    }
+    assert_eq!(types(&shard), known, "no entry per type name");
+    // The answers are the trail enumerator's, as with the kernel off.
+    let page = shard
+        .execute_cypher_rows_page(
+            QueryContext::new(cell, "page"),
+            "MATCH (a {id: 2})-[:C*1..3]->(b) RETURN b.id ORDER BY b.id",
+            None,
+            3,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.rows, answers[1][..3].to_vec());
+}
+
+/// A compiled topology is keyed by `adjacency_generation`, so every write
+/// that changes a type's stored adjacency must move it: one that did not
+/// would leave reads on a topology missing the change. Each edge-writing API
+/// and Cypher form, run in turn, checked against the stored adjacency itself.
+#[cfg(feature = "opencypher")]
+#[tokio::test]
+async fn every_edge_write_moves_the_adjacency_generation() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = open_test_shard("graph/adjacency-generation", object_store).await;
+    let cell = "reddit-home";
+    let state = || async {
+        let mut stored = Vec::new();
+        for prefix in keys::out_type_prefixes(cell, "T") {
+            let mut iter = shard.scan_remote_prefix(&prefix).await.unwrap();
+            while let Some(kv) = iter.next().await.unwrap() {
+                stored.push((kv.key.to_vec(), kv.value.to_vec()));
+            }
+        }
+        let generation = shard
+            .read_counter(&keys::adjacency_generation(cell, "T"))
+            .await
+            .unwrap();
+        (stored, generation)
+    };
+    let mut checked = 0;
+    let mut last = state().await;
+    type Stored = Vec<(Vec<u8>, Vec<u8>)>;
+    let mut step = |name: &str, now: (Stored, u64)| {
+        if now.0 != last.0 {
+            assert!(
+                now.1 > last.1,
+                "{name} changed the adjacency, not its generation"
+            );
+            checked += 1;
+        }
+        last = now;
+    };
+    let cypher = |query: &'static str, key: String| {
+        let shard = &shard;
+        async move {
+            shard
+                .execute_cypher(QueryContext::new(cell, key), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"));
+        }
+    };
+    shard
+        .write_edge(typed_mutation(cell, "T", 1, 2, "w1"))
+        .await
+        .unwrap();
+    step("write_edge", state().await);
+    shard
+        .write_edge_mutations_batch(
+            cell,
+            [3, 4, 5].map(|dst| typed_mutation(cell, "T", 1, dst, &format!("b{dst}"))),
+        )
+        .await
+        .unwrap();
+    step("write_edge_mutations_batch", state().await);
+    shard
+        .delete_edge(typed_mutation(cell, "T", 1, 2, "d1"))
+        .await
+        .unwrap();
+    step("delete_edge", state().await);
+    shard
+        .delete_edges_batch(cell, "T", [(1, 3)], "d2")
+        .await
+        .unwrap();
+    step("delete_edges_batch", state().await);
+    shard
+        .delete_edge_mutations_batch(cell, [typed_mutation(cell, "T", 1, 4, "d3")])
+        .await
+        .unwrap();
+    step("delete_edge_mutations_batch", state().await);
+    let created = shard
+        .create_relationship(
+            typed_mutation(cell, "T", 6, 7, "r1"),
+            EdgeMetadata::default(),
+        )
+        .await
+        .unwrap();
+    step("create_relationship", state().await);
+    shard
+        .delete_relationship(
+            typed_mutation(cell, "T", 6, 7, "r2"),
+            created.relationship_id,
+        )
+        .await
+        .unwrap();
+    step("delete_relationship", state().await);
+    shard
+        .import_relationships_batch(
+            cell,
+            "T",
+            [RelationshipMutation {
+                cell_id: cell.to_string(),
+                edge_type: "T".to_string(),
+                src: 8,
+                dst: 9,
+                relationship_id: 9_001,
+                metadata: EdgeMetadata::default(),
+            }],
+            "i1",
+        )
+        .await
+        .unwrap();
+    step("import_relationships_batch", state().await);
+    for query in [
+        "CREATE (:N {k: 1})-[:T]->(:N {k: 2})",
+        "MATCH (a:N {k: 1}), (b:N {k: 2}) CREATE (a)-[:T]->(b)",
+        "MATCH (a:N {k: 1}), (b:N {k: 2}) MERGE (b)-[:T]->(a)",
+        "UNWIND range(10, 14) AS i CREATE (:N {k: i})-[:T]->(:N {k: i + 100})",
+        "MATCH (a:N {k: 10}) FOREACH (i IN range(1, 2) | CREATE (a)-[:T]->(:N {k: 200 + i}))",
+        "UNWIND range(11, 12) AS i CALL { WITH i MATCH (a:N {k: i}) CREATE (a)-[:T]->(a) } IN TRANSACTIONS OF 1 ROWS",
+        "MATCH (a:N {k: 1})-[r:T]->(b:N {k: 2}) WITH r LIMIT 1 DELETE r",
+        "MATCH (a:N {k: 13})-[r:T]->() SET r.w = 1",
+        "MATCH (a:N {k: 14}) DETACH DELETE a",
+        "MATCH ()-[r:T]->() DELETE r",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cypher(query.1, format!("c{}", query.0)).await;
+        step(query.1, state().await);
+    }
+    // All but three: a parallel relationship, and deleting one of two, leave
+    // the structural edge as it was (multiplicity is in relationship records,
+    // which the kernel's trail proof reads at the query's own snapshot), and
+    // a property SET changes no edge.
+    assert_eq!(checked, 15);
+}
+
+/// The shared-integer-id mark goes once no node stores an integer `id` apart
+/// from its vertex, and comes back with the next one; the answers are
+/// Neo4j's before, between and after.
+#[cfg(feature = "opencypher")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_shared_integer_id_mark_goes_with_the_last_shared_id() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = Arc::new(open_test_shard("graph/unmark-shared-ids", object_store).await);
+    shard.enable_topology_on_read();
+    let cell = "reddit-home";
+    let key = std::sync::atomic::AtomicU64::new(0);
+    let next = || {
+        format!(
+            "k{}",
+            key.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )
+    };
+    let run = |query: &'static str| {
+        let shard = Arc::clone(&shard);
+        let key = next();
+        async move {
+            shard
+                .execute_cypher_rows(QueryContext::new(cell, key), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"))
+                .rows
+        }
+    };
+    let write = |query: &'static str| {
+        let shard = Arc::clone(&shard);
+        let key = next();
+        async move {
+            shard
+                .execute_cypher(QueryContext::new(cell, key), query)
+                .await
+                .unwrap_or_else(|err| panic!("{query}: {err}"));
+        }
+    };
+    let count = |n: u64| vec![QueryRow::new(vec![QueryValue::Count(n)])];
+    for query in [
+        "CREATE (:A {id: 1})",
+        "CREATE (:B {id: 1})",
+        "CREATE (:A {id: 2})",
+        "CREATE (:B {id: 2})",
+        "CREATE (:S {id: 'text'})",
+        "CREATE (:L {id: 4611686018427387905})",
+    ] {
+        write(query).await;
+    }
+    assert!(shard.integer_ids_shared(cell).await.unwrap());
+    assert!(
+        !shard.unmark_shared_integer_ids(cell).await.unwrap(),
+        "two shared ids left"
+    );
+    write("MATCH (b:B {id: 1}) DELETE b").await;
+    assert!(
+        !shard.unmark_shared_integer_ids(cell).await.unwrap(),
+        "one shared id left"
+    );
+    assert_eq!(run("MATCH (n {id: 2}) RETURN count(*)").await, count(2));
+    write("MATCH (b:B {id: 2}) DELETE b").await;
+    // A text id and one past the vertex range are stored too, never shared.
+    assert!(shard.unmark_shared_integer_ids(cell).await.unwrap());
+    assert!(!shard.integer_ids_shared(cell).await.unwrap());
+    assert!(
+        !shard.unmark_shared_integer_ids(cell).await.unwrap(),
+        "already unmarked"
+    );
+    assert_eq!(run("MATCH (n {id: 1}) RETURN count(*)").await, count(1));
+    assert_eq!(
+        run("MATCH (n {id: 'text'}) RETURN count(*)").await,
+        count(1)
+    );
+    assert_eq!(
+        run("MATCH (n {id: 4611686018427387905}) RETURN count(*)").await,
+        count(1)
+    );
+    assert_eq!(run("MATCH (n) RETURN count(*)").await, count(4));
+    // The next shared id marks it again.
+    write("CREATE (:C {id: 1})").await;
+    assert!(shard.integer_ids_shared(cell).await.unwrap());
+    assert_eq!(run("MATCH (n {id: 1}) RETURN count(*)").await, count(2));
+
+    // In the background: a statement a second after the deletion starts the
+    // check, and the mark goes without a call.
+    write("MATCH (c:C {id: 1}) DELETE c").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    let mut unmarked = false;
+    for _ in 0..200 {
+        assert_eq!(run("MATCH (n {id: 1}) RETURN count(*)").await, count(1));
+        if !shard.integer_ids_shared(cell).await.unwrap() {
+            unmarked = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(unmarked, "the background check unmarked the cell");
+}
+
+/// An unmark racing a statement that stores a new shared id: whichever
+/// commits second fails (`seqnum = snapshot + 1`), so a stored shared id is
+/// never left without the mark.
+#[cfg(feature = "opencypher")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unmarking_never_races_past_a_new_shared_id() {
+    let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let shard = Arc::new(open_test_shard("graph/unmark-race", object_store).await);
+    let cell = "reddit-home";
+    let exec = |query: String, key: String| {
+        let shard = Arc::clone(&shard);
+        async move {
+            shard
+                .execute_cypher(QueryContext::new(cell, key), &query)
+                .await
+        }
+    };
+    exec("CREATE (:A {id: 1})".to_string(), "seed".to_string())
+        .await
+        .unwrap();
+    for round in 0..30 {
+        exec(
+            format!("CREATE (:R {{id: 1, round: {round}}})"),
+            format!("mark-{round}"),
+        )
+        .await
+        .unwrap();
+        exec(
+            format!("MATCH (r:R {{round: {round}}}) DELETE r"),
+            format!("del-{round}"),
+        )
+        .await
+        .unwrap();
+        // The cell is marked, no shared id is left: unmark races a new one.
+        let unmark = tokio::spawn({
+            let shard = Arc::clone(&shard);
+            async move { shard.unmark_shared_integer_ids(cell).await }
+        });
+        let create = tokio::spawn(exec(
+            format!("CREATE (:R {{id: 1, round: {round}}})"),
+            format!("again-{round}"),
+        ));
+        let _ = unmark.await.unwrap();
+        create.await.unwrap().unwrap();
+        // A shared id is stored now: the mark must be there.
+        assert!(
+            shard
+                .read_remote(&keys::shared_integer_ids(cell))
+                .await
+                .unwrap()
+                .is_some(),
+            "round {round}: a shared id without the mark"
+        );
+        exec(
+            format!("MATCH (r:R {{round: {round}}}) DELETE r"),
+            format!("clear-{round}"),
+        )
+        .await
+        .unwrap();
+    }
+    // The interleaving that would leave a shared id unmarked, forced: a
+    // write reads the mark (present, so it would not write it again), the
+    // unmark commits, then the write commits a shared id. It must fail.
+    let auto = crate::query::opencypher::AUTO_VERTEX_ID_BASE + 99;
+    let txn = shard
+        .db
+        .writer()
+        .unwrap()
+        .begin(slatedb::IsolationLevel::SerializableSnapshot)
+        .await
+        .unwrap();
+    assert!(
+        crate::codec::read_txn_remote(&txn, &keys::shared_integer_ids(cell))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(shard.unmark_shared_integer_ids(cell).await.unwrap());
+    txn.put(
+        keys::vertex_property_index(cell, "id", "i00000000000000000001", auto).as_bytes(),
+        crate::codec::encode_u64(auto).as_slice(),
+    )
+    .unwrap();
+    let late =
+        crate::codec::commit_txn_strict(crate::core::state::GraphTxn::Owned(txn, None), true).await;
+    assert!(
+        late.as_ref()
+            .is_err_and(crate::core::state::is_retryable_write_conflict),
+        "a write that read the mark committed after the unmark: {late:?}"
+    );
+}
+
 /// `has_room_for` admits only into spare capacity: never past the entry or
 /// byte bound, nor a tenant's quota, so an entry that must not displace
 /// another (a topology compiled on read) cannot evict one.
@@ -30989,13 +31680,16 @@ async fn kernel_parallel_trails_case(graph: &str, many_pairs: bool, structural_p
                 .collect::<Vec<_>>()
         }
     };
+    // Refused, or skipped after refusals in a row (`TrailKernelFeedback`):
+    // either way the trail enumerator answers.
     let refusals = || {
-        shard
-            .operation_metrics
-            .snapshot()
-            .query_kernel_trail_refusals
+        let metrics = shard.operation_metrics.snapshot();
+        metrics.query_kernel_trail_refusals + metrics.query_kernel_trail_skips
     };
-    for src in [1, 2, 3, 4, 10, 11, 20, 21, 23] {
+    // The sources whose walks the kernel answers first: after eight refusals
+    // in a row the type's queries skip it (`TrailKernelFeedback`) until a
+    // probe proves one again, so a provable walk there takes the enumerator.
+    for src in [20, 21, 23, 1, 2, 3, 4, 10, 11] {
         for max in 1..=4 {
             let kernel = [
                 format!("MATCH (x {{id: {src}}})-[:T*1..{max}]->(y) RETURN count(*)"),
@@ -31028,7 +31722,7 @@ async fn kernel_parallel_trails_case(graph: &str, many_pairs: bool, structural_p
                 if src >= 20 && !structural_properties {
                     assert!(
                         !refused,
-                        "the kernel refused a walk with no parallel pair: {statement}"
+                        "the kernel refused or skipped a walk with no parallel pair: {statement}"
                     );
                 }
                 // 3 -> 1 -> 2 is one walk per endpoint, but crosses the pair

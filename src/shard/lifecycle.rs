@@ -230,13 +230,13 @@ impl GraphShard {
             #[cfg(feature = "opencypher")]
             vertex_record_memo: std::sync::Mutex::new(Default::default()),
             #[cfg(feature = "opencypher")]
-            label_scan_memo: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            label_scan_memo: std::sync::Mutex::new(Default::default()),
             #[cfg(feature = "opencypher")]
-            degree_scan_memo: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            degree_scan_memo: std::sync::Mutex::new(Default::default()),
             #[cfg(feature = "opencypher")]
-            edge_index_memo: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            edge_index_memo: std::sync::Mutex::new(Default::default()),
             #[cfg(feature = "opencypher")]
-            seek_memo: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            seek_memo: std::sync::Mutex::new(Default::default()),
             #[cfg(feature = "opencypher")]
             seek_size_hints: std::sync::Mutex::new(std::collections::HashMap::new()),
             #[cfg(feature = "opencypher")]
@@ -246,7 +246,15 @@ impl GraphShard {
             #[cfg(feature = "opencypher")]
             shared_integer_ids_read: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "opencypher")]
+            shared_id_check_due: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(feature = "opencypher")]
+            shared_id_check_pending: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "opencypher")]
             unshared_integer_ids_at: arc_swap::ArcSwap::from_pointee(
+                std::collections::BTreeMap::new(),
+            ),
+            #[cfg(feature = "opencypher")]
+            trail_kernel_feedback: arc_swap::ArcSwap::from_pointee(
                 std::collections::BTreeMap::new(),
             ),
             #[cfg(feature = "opencypher")]

@@ -690,7 +690,7 @@ impl GraphShard {
         if !memo.holds(cell_id, snapshot.seq()) {
             return;
         }
-        ids.retain(|id| match memo.entries.get(id) {
+        ids.retain(|id| match memo.get(id) {
             Some((metadata, held))
                 if match (held, keep) {
                     (None, _) => true,
@@ -730,15 +730,10 @@ impl GraphShard {
         }
         let held = keep.map(|keep| Arc::new(keep.clone()));
         for (id, metadata) in read {
-            if memo.entries.len() >= crate::core::state::VertexRecordMemo::MAX_ENTRIES {
+            if !matches!(memo.get(id), Some((_, None)))
+                && !memo.hold(*id, Arc::clone(metadata), held.clone())
+            {
                 break;
-            }
-            match (memo.entries.get(id), &held) {
-                (Some((_, None)), _) => {}
-                _ => {
-                    memo.entries
-                        .insert(*id, (Arc::clone(metadata), held.clone()));
-                }
             }
         }
     }
@@ -1170,8 +1165,8 @@ impl GraphShard {
     }
 
     /// Whether the cell holds a node whose integer `id` is stored apart from
-    /// the vertex it names (`keys::shared_integer_ids`). The mark is never
-    /// removed, so a cell seen marked is not read again.
+    /// the vertex it names (`keys::shared_integer_ids`). A cell seen marked is
+    /// not read again (see `GraphShard::shared_integer_id_cells`).
     ///
     /// The mark is usually absent, and a point read of an absent key asks
     /// every L0 SST in turn, newest first: on a cold cache, one object-store
@@ -1189,6 +1184,7 @@ impl GraphShard {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(cell_id)
         {
+            self.schedule_shared_id_check(cell_id);
             return Ok(true);
         }
         let key = keys::shared_integer_ids(cell_id);
@@ -1215,6 +1211,55 @@ impl GraphShard {
                 .insert(cell_id.to_string());
         }
         Ok(shared)
+    }
+
+    /// Starts `unmark_shared_integer_ids` in the background for `cell_id` once
+    /// a node storing a shared integer `id` was deleted there at least
+    /// `SHARED_ID_CHECK_DELAY` ago (so the deleting statement has committed):
+    /// one check per deletion burst. A check that finds the mark still needed,
+    /// fails or never runs leaves it, which only keeps the general path.
+    #[cfg(feature = "opencypher")]
+    fn schedule_shared_id_check(&self, cell_id: &str) {
+        if !self
+            .shared_id_check_pending
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        {
+            let mut due = self
+                .shared_id_check_due
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match due.get(cell_id) {
+                Some(at) if at.elapsed() >= SHARED_ID_CHECK_DELAY => {
+                    due.remove(cell_id);
+                }
+                _ => return,
+            }
+            if due.is_empty() {
+                self.shared_id_check_pending
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let Some(shard) = self.topology_self.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let cell = cell_id.to_string();
+        runtime.spawn(async move {
+            match shard.unmark_shared_integer_ids(&cell).await {
+                Ok(true) => {
+                    tracing::info!(cell_id = %cell, "no shared integer ids left: cell unmarked")
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::debug!(%error, cell_id = %cell, "shared integer id check failed")
+                }
+            }
+        });
     }
 
     /// Whether `key` exists, read once per query: a 5-id lookup read the two
@@ -3394,6 +3439,11 @@ impl GraphShard {
         let Some(request) = graph_kernel_row_query_request(query) else {
             return Ok(None);
         };
+        if request.trails
+            && self.skip_trail_kernel(cell_id, &request.edge.edge_type, request.hop_range)
+        {
+            return Ok(None);
+        }
         if request.projection == GraphKernelProjection::CountAll && request.edge.dst.id.is_none() {
             let (count, edge_visits) = self
                 .reachable_count_in_hop_range_at(
@@ -3453,9 +3503,10 @@ impl GraphShard {
             };
             self.ensure_query_scan_edges("cypher_graph_kernel_window_edge_visits", edge_visits)?;
             self.ensure_query_intermediate_rows("cypher_graph_kernel_window_rows", vertices.len())?;
-            let Some(rows) = graph_kernel_node_id_rows(vertices, budget)? else {
+            let Some(ids) = VertexNumbers::checked(&vertices) else {
                 return Ok(None);
             };
+            let rows = graph_kernel_node_id_rows(ids, budget)?;
             return Ok(Some(QueryResultSet::new(query.columns.clone(), rows)));
         }
 
@@ -3494,10 +3545,10 @@ impl GraphShard {
 
         let projected = match request.projection {
             GraphKernelProjection::NodeId => {
-                let Some(rows) = graph_kernel_node_id_rows(vertices, budget)? else {
+                let Some(ids) = VertexNumbers::checked(&vertices) else {
                     return Ok(None);
                 };
-                rows
+                graph_kernel_node_id_rows(ids, budget)?
             }
             .into_iter()
             .map(|row| ProjectedQueryRow {
@@ -3616,11 +3667,10 @@ impl GraphShard {
             .source_relationship_dsts_at(cell_id, edge, src, read_epoch, budget)
             .await?;
         // Destinations are projected and ordered by vertex number.
-        if !graph_kernel_ids_are_vertices(&dsts) {
+        let Some(ids) = VertexNumbers::checked(&dsts) else {
             return Ok(None);
-        }
-        let mut bindings =
-            source_relationship_id_bindings_from_dsts(edge, src, dsts.as_slice(), self, budget)?;
+        };
+        let mut bindings = source_relationship_id_bindings_from_dsts(edge, src, ids, self, budget)?;
         self.ensure_query_intermediate_rows("cypher_source_relationship_id_rows", bindings.len())?;
         let mut projected = Vec::with_capacity(bindings.len());
         for binding in bindings.drain(..) {
@@ -3713,8 +3763,9 @@ impl GraphShard {
             .await?;
         let mut dsts = cached.as_ref().clone();
         dsts.sort_unstable();
-        // The page is cut from destinations ordered by vertex number.
-        if !graph_kernel_sorted_ids_are_vertices(&dsts) {
+        // The page is cut from destinations ordered by vertex number: decided
+        // over all of them, so every page takes one path.
+        if VertexNumbers::checked_sorted(&dsts).is_none() {
             return Ok(None);
         }
         if !ascending {
@@ -3733,8 +3784,10 @@ impl GraphShard {
             .collect::<Vec<_>>();
         let has_next = page_dsts.len() > page_size;
         let page_dsts = &page_dsts[..page_dsts.len().min(page_size)];
-        let bindings =
-            source_relationship_id_bindings_from_dsts(edge, src, page_dsts, self, &budget)?;
+        let Some(ids) = VertexNumbers::checked(page_dsts) else {
+            return Ok(None);
+        };
+        let bindings = source_relationship_id_bindings_from_dsts(edge, src, ids, self, &budget)?;
         let mut rows = Vec::with_capacity(bindings.len());
         for binding in bindings {
             budget.check("cypher_source_relationship_page_project")?;
@@ -10234,7 +10287,64 @@ impl GraphShard {
                 .query_kernel_trail_refusals
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        // Only a refusal adds an entry: one per type with cycles and hop range
+        // the kernel ran (bounded by the traversal hop limit), never one per
+        // type name a query spells.
+        if let Some(feedback) = self.trail_kernel_feedback(cell_id, edge_type, hop_range, !proven) {
+            feedback.record(proven);
+        }
         Ok(proven)
+    }
+
+    /// `edge_type`'s `TrailKernelFeedback` at `hop_range` in `cell_id`; added
+    /// when `add` and absent.
+    #[cfg(feature = "opencypher")]
+    fn trail_kernel_feedback(
+        &self,
+        cell_id: &str,
+        edge_type: &str,
+        hop_range: (u8, u8),
+        add: bool,
+    ) -> Option<Arc<crate::core::state::TrailKernelFeedback>> {
+        let find = |map: &crate::core::state::TrailKernelFeedbackMap| {
+            map.get(cell_id)
+                .and_then(|types| types.get(edge_type))
+                .and_then(|ranges| ranges.get(&hop_range))
+                .map(Arc::clone)
+        };
+        if let Some(feedback) = find(&self.trail_kernel_feedback.load()) {
+            return Some(feedback);
+        }
+        if !add {
+            return None;
+        }
+        self.trail_kernel_feedback.rcu(|current| {
+            let mut next = (**current).clone();
+            next.entry(cell_id.to_string())
+                .or_default()
+                .entry(edge_type.to_string())
+                .or_default()
+                .entry(hop_range)
+                .or_default();
+            next
+        });
+        find(&self.trail_kernel_feedback.load())
+    }
+
+    /// Whether a trail-semantics kernel query of `edge_type` over `hop_range`
+    /// should skip the kernel for the trail enumerator (`TrailKernelFeedback`).
+    #[cfg(feature = "opencypher")]
+    fn skip_trail_kernel(&self, cell_id: &str, edge_type: &str, hop_range: (u8, u8)) -> bool {
+        if self
+            .trail_kernel_feedback(cell_id, edge_type, hop_range, false)
+            .is_none_or(|feedback| feedback.should_try())
+        {
+            return false;
+        }
+        self.operation_metrics
+            .query_kernel_trail_skips
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
     }
 
     /// Whether no walk of a proven kernel reach from `src` (each endpoint
@@ -12852,7 +12962,7 @@ impl GraphShard {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if memo.holds(cell_id, sequence) {
-                if let Some((metadata, None)) = memo.entries.get(&vertex_id) {
+                if let Some((metadata, None)) = memo.get(&vertex_id) {
                     return Ok((**metadata).clone());
                 }
             }
@@ -12876,12 +12986,8 @@ impl GraphShard {
                     .vertex_record_memo
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if memo.holds(cell_id, sequence)
-                    || memo.admit(cell_id, sequence)
-                        && memo.entries.len() < crate::core::state::VertexRecordMemo::MAX_ENTRIES
-                {
-                    memo.entries
-                        .insert(vertex_id, (Arc::new(metadata.clone()), None));
+                if memo.holds(cell_id, sequence) || memo.admit(cell_id, sequence) {
+                    memo.hold(vertex_id, Arc::new(metadata.clone()), None);
                 }
             }
         }
@@ -14794,8 +14900,8 @@ impl GraphShard {
         // the limit is reached: right only while vertex order is `id` order. A
         // vertex numbered from `AUTO_VERTEX_ID_BASE` has no integer `id`
         // naming it (a string sorts before numbers, a null after them), so
-        // the general path answers (`graph_kernel_ids_are_vertices`).
-        if !graph_kernel_sorted_ids_are_vertices(&by_e.keys().copied().collect::<Vec<_>>()) {
+        // the general path answers (`VertexNumbers`).
+        if VertexNumbers::checked_sorted(&by_e.keys().copied().collect::<Vec<_>>()).is_none() {
             return Ok(None);
         }
         let by_e: Vec<_> = by_e.into_iter().collect();
@@ -17500,6 +17606,11 @@ impl GraphShard {
         let Some(request) = graph_kernel_row_query_request(query) else {
             return Ok(None);
         };
+        if request.trails
+            && self.skip_trail_kernel(&context.cell_id, &request.edge.edge_type, request.hop_range)
+        {
+            return Ok(None);
+        }
         let page_context = self.query_page_context(context.clone(), cursor_offset, page_size)?;
         let page_window = page_context.result_window;
         if page_window.limit == Some(0) {
@@ -17542,9 +17653,10 @@ impl GraphShard {
                     )?;
                     let has_next = vertices.len() > page_size;
                     vertices.truncate(page_size);
-                    let Some(rows) = graph_kernel_node_id_rows(vertices, &budget)? else {
+                    let Some(ids) = VertexNumbers::checked(&vertices) else {
                         return Ok(None);
                     };
+                    let rows = graph_kernel_node_id_rows(ids, &budget)?;
                     return Ok(Some(QueryResultPage::new(
                         query.columns.clone(),
                         rows,
@@ -17707,7 +17819,7 @@ impl GraphShard {
             .await?;
         // Pages are cut in vertex order and project vertex numbers: decided
         // over all the source's neighbors, so every page takes one path.
-        if !graph_kernel_ids_are_vertices(&neighbors) {
+        if VertexNumbers::checked(&neighbors).is_none() {
             return Ok(None);
         }
         let mut vertices = self.apply_query_window(neighbors, page_window)?;
@@ -18477,7 +18589,7 @@ impl GraphShard {
         } {
             self.cache_metrics
                 .record_hit(GraphCacheKind::RelationshipRows);
-            if !graph_kernel_sorted_ids_are_vertices(&cached) {
+            if VertexNumbers::checked_sorted(&cached).is_none() {
                 return Ok(None);
             }
             return Ok(Some((
@@ -18519,7 +18631,7 @@ impl GraphShard {
             return Ok(None);
         }
         graph_kernel_order_vertices(&mut vertices, true);
-        if !graph_kernel_sorted_ids_are_vertices(&vertices) {
+        if VertexNumbers::checked_sorted(&vertices).is_none() {
             return Ok(None);
         }
         let cached = Arc::new(vertices);
@@ -18609,35 +18721,11 @@ impl GraphShard {
             let busy = demand.values().any(|entry| entry.building);
             let entry = demand
                 .entry((cell_id.to_string(), edge_type.to_string()))
-                .or_insert_with(|| crate::core::state::TopologyDemand {
-                    generation,
-                    walks: 0,
-                    building: false,
-                    built: None,
-                    not_before: now,
-                    backoff: TOPOLOGY_MIN_BACKOFF,
-                });
-            if entry.generation != generation {
-                // A write superseded the generation walked so far. A build of
-                // it that served for less than TOPOLOGY_MIN_USEFUL was wasted.
-                match entry.built {
-                    Some((built, at))
-                        if built == entry.generation
-                            && now.duration_since(at) < TOPOLOGY_MIN_USEFUL =>
-                    {
-                        entry.backoff = (entry.backoff * 2).min(TOPOLOGY_MAX_BACKOFF);
-                        entry.not_before = now + entry.backoff;
-                    }
-                    _ => entry.backoff = TOPOLOGY_MIN_BACKOFF,
-                }
-                entry.generation = generation;
-                entry.walks = 0;
-            }
-            entry.walks = entry.walks.saturating_add(1);
-            if busy || entry.walks < TOPOLOGY_WALKS_BEFORE_BUILD || now < entry.not_before {
+                .or_insert_with(|| crate::core::state::TopologyDemand::new(generation, now));
+            if !entry.walked(generation, now) || busy {
                 return;
             }
-            entry.building = true;
+            entry.start_build(now);
             entry.built.map(|(built, _)| built)
         };
         let (cell, ty) = (cell_id.to_string(), edge_type.to_string());
@@ -18655,23 +18743,26 @@ impl GraphShard {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(entry) = demand.get_mut(&(cell.clone(), ty.clone())) {
-                entry.building = false;
-                match built {
-                    Some(generation) => {
-                        entry.built = Some((generation, std::time::Instant::now()));
-                        drop(demand);
-                        // The superseded generation is read by no snapshot now.
-                        if let Some(old) = previous.filter(|old| *old != generation) {
-                            let key = MatrixCacheKey::new(&cell, &ty, old);
-                            if let Ok(mut cache) = shard.graphblas_cache.try_lock() {
-                                cache.remove(&key);
-                            }
-                        }
+                if let Some(generation) = built {
+                    let metrics = &shard.operation_metrics;
+                    metrics
+                        .topology_builds
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if entry.generation > generation {
+                        metrics
+                            .topology_builds_stale
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    // Too large, no room, or failed: not again before the backoff.
-                    None => {
-                        entry.backoff = (entry.backoff * 2).min(TOPOLOGY_MAX_BACKOFF);
-                        entry.not_before = std::time::Instant::now() + entry.backoff;
+                }
+                entry.finished(built, std::time::Instant::now());
+                if let Some(generation) = built {
+                    drop(demand);
+                    // The superseded generation is read by no snapshot now.
+                    if let Some(old) = previous.filter(|old| *old != generation) {
+                        let key = MatrixCacheKey::new(&cell, &ty, old);
+                        if let Ok(mut cache) = shard.graphblas_cache.try_lock() {
+                            cache.remove(&key);
+                        }
                     }
                 }
             }
@@ -20099,11 +20190,111 @@ struct RelationshipCursor {
 /// Storage walks of one relationship type at one `adjacency_generation`
 /// before its topology is compiled (`GraphShard::topology_on_read`).
 const TOPOLOGY_WALKS_BEFORE_BUILD: u32 = 2;
+/// How long after a shared-id node's deletion its cell is checked for the
+/// mark (`GraphShard::schedule_shared_id_check`).
+#[cfg(feature = "opencypher")]
+const SHARED_ID_CHECK_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 /// A compiled topology a write supersedes sooner than this was built for
 /// nothing: the type's next build waits twice as long, up to the maximum.
 const TOPOLOGY_MIN_USEFUL: std::time::Duration = std::time::Duration::from_secs(1);
 const TOPOLOGY_MIN_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
 const TOPOLOGY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(64);
+
+impl crate::core::state::TopologyDemand {
+    pub(crate) fn new(generation: StorageSequence, now: std::time::Instant) -> Self {
+        Self {
+            generation,
+            walks: 0,
+            building: false,
+            built: None,
+            not_before: now,
+            backoff: TOPOLOGY_MIN_BACKOFF,
+            since: now,
+            build_started: now,
+            last_build_took: std::time::Duration::ZERO,
+        }
+    }
+
+    pub(crate) fn start_build(&mut self, now: std::time::Instant) {
+        self.building = true;
+        self.build_started = now;
+    }
+
+    /// Counts a storage walk of `generation` at `now`; whether a build may be
+    /// scheduled: enough walks of it, and not backing off, or the generation
+    /// unmoved for `max(TOPOLOGY_MIN_USEFUL, 2 x the last build)`. The backoff
+    /// bounds what builds waste while writes outpace them; a generation that
+    /// stands still that long is no longer outpaced (a build of it is useful
+    /// unless the next write comes within half the wait), so reads after a
+    /// write burst wait about a second for their topology, not up to
+    /// `TOPOLOGY_MAX_BACKOFF`.
+    ///
+    /// The backoff only resets once a build served past `TOPOLOGY_MIN_USEFUL`:
+    /// a type written faster than its topology compiles never builds one that
+    /// a query reads, and it reset on every new generation, so one rebuild ran
+    /// after another (seven of ~200 ms each in 1.6 s, every one stale on
+    /// arrival, in a write-per-read loop over a 160k-edge type).
+    pub(crate) fn walked(
+        &mut self,
+        generation: crate::StorageSequence,
+        now: std::time::Instant,
+    ) -> bool {
+        if self.generation != generation {
+            // A write superseded the generation walked so far.
+            if let Some((built, at)) = self.built {
+                if built == self.generation {
+                    if now.duration_since(at) < TOPOLOGY_MIN_USEFUL {
+                        self.back_off(now);
+                    } else {
+                        self.backoff = TOPOLOGY_MIN_BACKOFF;
+                    }
+                }
+            }
+            self.generation = generation;
+            self.walks = 0;
+            self.since = now;
+        }
+        self.walks = self.walks.saturating_add(1);
+        let stable = now.duration_since(self.since)
+            >= TOPOLOGY_MIN_USEFUL.max(self.last_build_took.saturating_mul(2));
+        !self.building
+            && self.walks >= TOPOLOGY_WALKS_BEFORE_BUILD
+            && (now >= self.not_before || stable)
+    }
+
+    /// A build ended at `now`: `built` is the generation it compiled, `None`
+    /// when it compiled nothing (too large, no room, or failed). One already
+    /// superseded by a walked generation is stale on arrival: no query of the
+    /// current generation reads it.
+    pub(crate) fn finished(
+        &mut self,
+        built: Option<crate::StorageSequence>,
+        now: std::time::Instant,
+    ) {
+        self.building = false;
+        self.last_build_took = now.saturating_duration_since(self.build_started);
+        match built {
+            Some(generation) => {
+                self.built = Some((generation, now));
+                if self.generation > generation {
+                    self.back_off(now);
+                } else if self.generation < generation {
+                    // It compiled past the walked generation: it stands for
+                    // its own, which the next write's walk judges.
+                    self.generation = generation;
+                    self.walks = 0;
+                    self.since = now;
+                }
+            }
+            None => self.back_off(now),
+        }
+    }
+
+    fn back_off(&mut self, now: std::time::Instant) {
+        self.backoff = (self.backoff * 2).min(TOPOLOGY_MAX_BACKOFF);
+        self.not_before = now + self.backoff;
+    }
+}
 
 /// `GRAPH_TOPOLOGY_ON_READ=0` turns `GraphShard::topology_on_read` off: every
 /// traversal without a published matrix walks storage, as before it.
@@ -20582,45 +20773,54 @@ enum GraphKernelProjection {
 
 #[cfg(feature = "opencypher")]
 fn graph_kernel_node_id_rows(
-    vertices: Vec<VertexId>,
+    vertices: VertexNumbers<'_>,
     budget: &QueryBudget,
-) -> Result<Option<Vec<QueryRow>>> {
-    // Every caller passes vertices ordered (`graph_kernel_order_vertices`, or
-    // a window of a set so ordered), so the largest is at one end.
-    let minted = |vertex: &VertexId| *vertex >= crate::query::opencypher::AUTO_VERTEX_ID_BASE;
-    if vertices.first().is_some_and(minted) || vertices.last().is_some_and(minted) {
-        return Ok(None);
-    }
-    let mut rows = Vec::with_capacity(vertices.len());
-    for vertex in vertices {
+) -> Result<Vec<QueryRow>> {
+    let mut rows = Vec::with_capacity(vertices.as_slice().len());
+    for vertex in vertices.as_slice() {
         budget.check("cypher_graph_kernel_project")?;
-        let row = QueryRow::new(vec![QueryValue::VertexId(vertex)]);
+        let row = QueryRow::new(vec![QueryValue::VertexId(*vertex)]);
         budget.account_result_row(&row)?;
         rows.push(row);
     }
-    Ok(Some(rows))
+    Ok(rows)
 }
 
-/// Whether every vertex's `id` is the vertex itself, so a kernel answers
-/// `v.id` and its order with vertex numbers. A vertex numbered from
+/// Vertex numbers each of which is its vertex's `id`, so a kernel answers
+/// `v.id` and its order with them. A vertex numbered from
 /// `AUTO_VERTEX_ID_BASE` has no integer `id` naming it: its `id` is absent,
 /// a string, a float or a large integer, which a vertex number neither shows
-/// nor sorts like (strings sort before numbers, nulls last). The general
-/// path answers those.
+/// nor sorts like (strings sort before numbers, nulls last); the general path
+/// answers those. Made only by the checks below, so what projects vertex
+/// numbers as ids (`graph_kernel_node_id_rows`,
+/// `source_relationship_id_bindings_from_dsts`) cannot be handed unchecked
+/// ones: two fast paths did that before (answering a minted vertex's number).
 #[cfg(feature = "opencypher")]
-fn graph_kernel_ids_are_vertices(vertices: &[VertexId]) -> bool {
-    vertices
-        .iter()
-        .all(|vertex| *vertex < crate::query::opencypher::AUTO_VERTEX_ID_BASE)
-}
+#[derive(Clone, Copy)]
+struct VertexNumbers<'a>(&'a [VertexId]);
 
-/// `graph_kernel_ids_are_vertices` of a set sorted ascending: its largest
-/// vertex decides, so a cached page pays one comparison.
 #[cfg(feature = "opencypher")]
-fn graph_kernel_sorted_ids_are_vertices(vertices: &[VertexId]) -> bool {
-    vertices
-        .last()
-        .is_none_or(|vertex| *vertex < crate::query::opencypher::AUTO_VERTEX_ID_BASE)
+impl<'a> VertexNumbers<'a> {
+    fn checked(vertices: &'a [VertexId]) -> Option<Self> {
+        vertices
+            .iter()
+            .all(|vertex| *vertex < crate::query::opencypher::AUTO_VERTEX_ID_BASE)
+            .then_some(Self(vertices))
+    }
+
+    /// `checked` of a set sorted ascending: its largest vertex decides, so a
+    /// cached set pays one comparison.
+    fn checked_sorted(vertices: &'a [VertexId]) -> Option<Self> {
+        debug_assert!(vertices.is_sorted());
+        vertices
+            .last()
+            .is_none_or(|vertex| *vertex < crate::query::opencypher::AUTO_VERTEX_ID_BASE)
+            .then_some(Self(vertices))
+    }
+
+    fn as_slice(self) -> &'a [VertexId] {
+        self.0
+    }
 }
 
 #[cfg(feature = "opencypher")]
@@ -20872,12 +21072,12 @@ fn source_relationship_id_page_order(
 fn source_relationship_id_bindings_from_dsts(
     edge: &RowEdgePattern,
     src: VertexId,
-    dsts: &[VertexId],
+    dsts: VertexNumbers<'_>,
     shard: &GraphShard,
     budget: &QueryBudget,
 ) -> Result<Vec<BindingRow>> {
-    let mut rows = Vec::with_capacity(dsts.len());
-    for dst in dsts {
+    let mut rows = Vec::with_capacity(dsts.as_slice().len());
+    for dst in dsts.as_slice() {
         budget.check("cypher_source_relationship_id_cached_rows")?;
         if let Some(row) = BindingRow::from_edge(edge, src, *dst) {
             rows.push(row);

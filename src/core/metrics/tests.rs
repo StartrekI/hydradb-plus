@@ -81,7 +81,7 @@ fn every_field_is_enumerated_exactly_once() {
     let histograms = snapshot.histogram_fields().count();
     let class_counters = snapshot.class_counter_fields().count();
 
-    assert_eq!(counters, 37);
+    assert_eq!(counters, 41);
     assert_eq!(histograms, 1);
     // One field, ten rows: the enumeration is already flattened by class.
     assert_eq!(class_counters, GraphError::CLASS_COUNT);

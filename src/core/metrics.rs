@@ -296,6 +296,17 @@ pub struct GraphOperationalMetricsSnapshot {
     /// Trail-semantics patterns the graph kernel reached but could not prove
     /// one row per endpoint for, answered by the trail enumerator instead.
     pub query_kernel_trail_refusals: u64,
+    /// Trail-semantics patterns sent straight to the trail enumerator because
+    /// the kernel's proof kept refusing their type (`TrailKernelFeedback`).
+    pub query_kernel_trail_skips: u64,
+    /// Topologies compiled from storage in the background
+    /// (`GraphShard::topology_on_read`), and those a newer generation had
+    /// already superseded when they landed (each doubles the type's backoff).
+    pub topology_builds: u64,
+    pub topology_builds_stale: u64,
+    /// Shared-integer-id marks removed once no shared id was left
+    /// (`GraphShard::unmark_shared_integer_ids`).
+    pub shared_id_unmarks: u64,
     /// Edge expansions read through batched cursors (many bound vertices, or
     /// one with many edges) instead of a point read per row.
     pub query_batched_expansions: u64,
@@ -339,6 +350,10 @@ snapshot_fields!(GraphOperationalMetricsSnapshot {
         query_graphblas_rebuilt_snapshots,
         query_rust_sparse_fallbacks,
         query_kernel_trail_refusals,
+        query_kernel_trail_skips,
+        topology_builds,
+        topology_builds_stale,
+        shared_id_unmarks,
         query_batched_expansions,
         graph_compute_tasks,
         graph_compute_queue_us,
@@ -391,6 +406,10 @@ pub(crate) struct GraphOperationalMetrics {
     pub(crate) query_graphblas_rebuilt_snapshots: AtomicU64,
     pub(crate) query_rust_sparse_fallbacks: AtomicU64,
     pub(crate) query_kernel_trail_refusals: AtomicU64,
+    pub(crate) query_kernel_trail_skips: AtomicU64,
+    pub(crate) topology_builds: AtomicU64,
+    pub(crate) topology_builds_stale: AtomicU64,
+    pub(crate) shared_id_unmarks: AtomicU64,
     pub(crate) query_batched_expansions: AtomicU64,
     pub(crate) graph_compute_tasks: AtomicU64,
     pub(crate) graph_compute_queue_us: AtomicU64,
@@ -452,6 +471,10 @@ impl GraphOperationalMetrics {
                 .load(Ordering::Relaxed),
             query_rust_sparse_fallbacks: self.query_rust_sparse_fallbacks.load(Ordering::Relaxed),
             query_kernel_trail_refusals: self.query_kernel_trail_refusals.load(Ordering::Relaxed),
+            query_kernel_trail_skips: self.query_kernel_trail_skips.load(Ordering::Relaxed),
+            topology_builds: self.topology_builds.load(Ordering::Relaxed),
+            topology_builds_stale: self.topology_builds_stale.load(Ordering::Relaxed),
+            shared_id_unmarks: self.shared_id_unmarks.load(Ordering::Relaxed),
             query_batched_expansions: self.query_batched_expansions.load(Ordering::Relaxed),
             graph_compute_tasks: self.graph_compute_tasks.load(Ordering::Relaxed),
             graph_compute_queue_us: self.graph_compute_queue_us.load(Ordering::Relaxed),

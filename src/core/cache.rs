@@ -218,8 +218,16 @@ pub(crate) fn source_relationship_rows_resident_bytes(
 
 #[cfg(feature = "opencypher")]
 fn edge_metadata_heap_bytes(metadata: &EdgeMetadata) -> usize {
+    property_map_heap_bytes(&metadata.properties)
+}
+
+/// The heap a property map holds: entries, names and values.
+#[cfg(feature = "opencypher")]
+pub(crate) fn property_map_heap_bytes(
+    properties: &std::collections::BTreeMap<String, VertexPropertyValue>,
+) -> usize {
     const BTREE_ENTRY_OVERHEAD_WORDS: usize = 4;
-    metadata.properties.iter().fold(0, |bytes, (name, value)| {
+    properties.iter().fold(0, |bytes, (name, value)| {
         let value_heap_bytes = match value {
             VertexPropertyValue::String(value) => value.capacity(),
             VertexPropertyValue::List(values) => {

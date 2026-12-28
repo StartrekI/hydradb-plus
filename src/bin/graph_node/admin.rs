@@ -409,6 +409,26 @@ pub const PROMETHEUS_COUNTERS: &[PrometheusCounter] = &[
     },
     PrometheusCounter {
         source: CounterSource::Shard,
+        field: "query_kernel_trail_skips",
+        export: PrometheusCounterExport::PerCell("graph_query_kernel_trail_skips"),
+    },
+    PrometheusCounter {
+        source: CounterSource::Shard,
+        field: "topology_builds",
+        export: PrometheusCounterExport::PerCell("graph_topology_builds"),
+    },
+    PrometheusCounter {
+        source: CounterSource::Shard,
+        field: "topology_builds_stale",
+        export: PrometheusCounterExport::PerCell("graph_topology_builds_stale"),
+    },
+    PrometheusCounter {
+        source: CounterSource::Shard,
+        field: "shared_id_unmarks",
+        export: PrometheusCounterExport::PerCell("graph_shared_id_unmarks"),
+    },
+    PrometheusCounter {
+        source: CounterSource::Shard,
         field: "query_batched_expansions",
         export: PrometheusCounterExport::PerCell("graph_query_batched_expansions"),
     },
@@ -666,8 +686,10 @@ async fn readiness(State(state): State<AdminState>) -> StatusCode {
 
 async fn metrics(State(state): State<AdminState>) -> Response {
     let mut output = format!(
-        "# TYPE graph_runtime_ready gauge\ngraph_runtime_ready {}\n",
+        "# TYPE graph_runtime_ready gauge\ngraph_runtime_ready {}\n\
+         # TYPE graph_query_memo_bytes gauge\ngraph_query_memo_bytes {}\n",
         u8::from(state.ready.is_ready()),
+        slatedb_graph_kernel::query_memo_bytes(),
     );
     let query = state.query.metrics();
     // The five pre-existing client series come out of this loop, under their

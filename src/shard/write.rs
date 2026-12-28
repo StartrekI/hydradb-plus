@@ -533,6 +533,93 @@ impl GraphShard {
                 .is_some())
     }
 
+    /// Notes the deletion of a node that stored a shared integer `id` (one
+    /// below the automatic range, on a vertex from it: `NodeIdentities`), so
+    /// its cell is checked for the mark (`schedule_shared_id_check`).
+    #[cfg(feature = "opencypher")]
+    fn note_shared_id_node_deleted(
+        &self,
+        cell_id: &str,
+        vertex_id: VertexId,
+        previous: &VertexMetadata,
+    ) {
+        if vertex_id < AUTO_VERTEX_ID_BASE
+            || !matches!(
+                previous.properties.get("id"),
+                Some(VertexPropertyValue::Integer(id)) if *id < AUTO_VERTEX_ID_BASE
+            )
+        {
+            return;
+        }
+        self.shared_id_check_due
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(cell_id.to_string(), std::time::Instant::now());
+        self.shared_id_check_pending
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Removes the cell's shared-integer-id mark (`keys::shared_integer_ids`)
+    /// once no node stores an integer `id` below the automatic range, so its
+    /// statements take the pinned paths again; `true` when it did.
+    ///
+    /// A node's `id` never changes (`SET` gives it again, `REMOVE` refuses),
+    /// so such nodes only go by deletion, and only they store such an `id`
+    /// (`NodeIdentities::claim` stores none for a node at its own vertex): the
+    /// first `id` index key below `i{AUTO_VERTEX_ID_BASE}` decides. Verified,
+    /// not counted: a count every write path kept would remove the mark under
+    /// a remaining node if any one path missed it. One transaction reads and
+    /// deletes, at `seqnum = snapshot + 1`, so a write landing in between
+    /// fails its commit and the mark stays.
+    #[cfg(feature = "opencypher")]
+    pub(crate) async fn unmark_shared_integer_ids(&self, cell_id: &str) -> Result<bool> {
+        const OPERATION: &str = "unmark_shared_integer_ids";
+        validate_component("cell_id", cell_id)?;
+        self.ensure_write_authority(cell_id, OPERATION)?;
+        let _permit = self.acquire_graph_write_permit(OPERATION).await?;
+        let _writer = self.lock_writer_lane(cell_id).await;
+        let lock = self.acquire_local_write_guard(cell_id, OPERATION).await?;
+        let result = async {
+            let txn = self.db.begin_txn().await?;
+            self.validate_write_fence_txn(&txn, cell_id, OPERATION)
+                .await?;
+            // As a statement transaction: an early-released commit still in
+            // flight is in the snapshot once durable.
+            crate::core::state::wait_until_durable(&self.db.writer()?, txn.seqnum()).await?;
+            let mark = keys::shared_integer_ids(cell_id);
+            if read_txn_remote(&txn, &mark).await?.is_none() {
+                return Ok(false);
+            }
+            let prefix = format!(
+                "{}i",
+                keys::vertex_property_index_property_prefix(cell_id, "id")
+            );
+            let below_auto = format!("{prefix}{AUTO_VERTEX_ID_BASE:020}");
+            let mut ids = txn.scan_prefix(prefix.as_bytes(), ..).await?;
+            if let Some(kv) = ids.next().await? {
+                if kv.key.as_ref() < below_auto.as_bytes() {
+                    return Ok(false);
+                }
+            }
+            drop(ids);
+            txn.counted_delete(mark.as_bytes())?;
+            commit_txn_strict(txn, self.await_durable_writes).await?;
+            Ok(true)
+        }
+        .await;
+        let unmarked = finish_local_write(lock, result).await?;
+        if unmarked {
+            self.shared_integer_id_cells
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(cell_id);
+            self.operation_metrics
+                .shared_id_unmarks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(unmarked)
+    }
+
     /// Recounts each edge type's `parallel_relationship_count` from the
     /// cell's relationship records and marks the counts exact, once per cell.
     /// A cell whose first records were written without the mark (by Cypher
@@ -1522,6 +1609,8 @@ impl GraphShard {
         };
         if vertex_deleted {
             crate::core::state::count_write(|counters| counters.nodes_deleted += 1);
+            #[cfg(feature = "opencypher")]
+            self.note_shared_id_node_deleted(cell_id, vertex_id, &previous);
         }
 
         let result = VertexDeleteResult {

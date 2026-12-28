@@ -58,7 +58,7 @@ pub use core::config::{
     DEFAULT_META_CACHE_BYTES, DEFAULT_TRUSTED_APPEND_CHUNK_EDGES,
 };
 pub use core::error::{GraphError, Result};
-pub use core::state::set_general_path_only;
+pub use core::state::{query_memo_bytes, set_general_path_only};
 pub use core::storage_metrics::{storage_metrics, StorageMetric};
 // Widen this as H1 converts the remaining client duration counters. It is no
 // longer feature-gated: `GraphOperationalMetrics::query_rows_latency` is a

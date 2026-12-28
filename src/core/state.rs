@@ -76,41 +76,160 @@ pub(crate) const MEMO_BYTES: usize = 128 << 20;
 #[cfg(feature = "opencypher")]
 pub(crate) const MEMO_ENTRIES: usize = 32;
 
+/// Every memo of the process together (the four sequence memos and the
+/// vertex-record memo of every open shard): each was bounded on its own, so
+/// `GRAPH_MAX_OPEN_SCOPES` (32) shards could hold 32 x 640 MiB. Sized as one
+/// shard's memos full, so a single store behaves as before; more shards share
+/// it. A memo that cannot reserve room evicts its own oldest entries, then
+/// holds nothing new: a miss reads storage, as without the memo.
+#[cfg(feature = "opencypher")]
+pub(crate) const PROCESS_MEMO_BYTES: usize = 5 * MEMO_BYTES;
+
+#[cfg(feature = "opencypher")]
+pub(crate) static PROCESS_MEMO_POOL: MemoPool = MemoPool::new(PROCESS_MEMO_BYTES);
+
+/// Bytes memos share: `PROCESS_MEMO_POOL` (a test makes its own).
+#[cfg(feature = "opencypher")]
+pub(crate) struct MemoPool {
+    held: std::sync::atomic::AtomicUsize,
+    limit: usize,
+}
+
+#[cfg(feature = "opencypher")]
+impl MemoPool {
+    pub(crate) const fn new(limit: usize) -> Self {
+        Self {
+            held: std::sync::atomic::AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    /// Takes `bytes`, or nothing when they do not fit.
+    fn reserve(&self, bytes: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.held
+            .fetch_update(Relaxed, Relaxed, |held| {
+                held.checked_add(bytes).filter(|after| *after <= self.limit)
+            })
+            .is_ok()
+    }
+
+    /// Gives `bytes` back. Saturating: an accounting slip must not wrap the
+    /// count and leave every memo refusing.
+    fn release(&self, bytes: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _ = self.held.fetch_update(Relaxed, Relaxed, |held| {
+            debug_assert!(held >= bytes, "memo pool released {bytes} of {held}");
+            Some(held.saturating_sub(bytes))
+        });
+    }
+
+    /// What its memos hold now.
+    pub(crate) fn held(&self) -> usize {
+        self.held.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// A sequence memo (`label_scan_memo`, `degree_scan_memo`, `edge_index_memo`,
+/// `seek_memo`): key to the values read at one storage sequence, with the
+/// bytes it holds of `PROCESS_MEMO_BYTES`, given back when it is dropped.
+/// Changed only by `memo_insert`; read through `Deref`.
+#[cfg(feature = "opencypher")]
+pub(crate) struct SequenceMemo<K, T> {
+    entries: std::collections::BTreeMap<K, (crate::StorageSequence, Arc<Vec<T>>)>,
+    held: usize,
+    pool: &'static MemoPool,
+}
+
+#[cfg(feature = "opencypher")]
+impl<K, T> SequenceMemo<K, T> {
+    pub(crate) fn in_pool(pool: &'static MemoPool) -> Self {
+        Self {
+            entries: std::collections::BTreeMap::new(),
+            held: 0,
+            pool,
+        }
+    }
+}
+
+#[cfg(feature = "opencypher")]
+impl<K, T> Default for SequenceMemo<K, T> {
+    fn default() -> Self {
+        Self::in_pool(&PROCESS_MEMO_POOL)
+    }
+}
+
+#[cfg(feature = "opencypher")]
+impl<K, T> std::ops::Deref for SequenceMemo<K, T> {
+    type Target = std::collections::BTreeMap<K, (crate::StorageSequence, Arc<Vec<T>>)>;
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+#[cfg(feature = "opencypher")]
+impl<K, T> Drop for SequenceMemo<K, T> {
+    fn drop(&mut self) {
+        self.pool.release(self.held);
+    }
+}
+
 /// Holds `value` for `key` at `sequence` in a sequence memo: entries of an
 /// older sequence go first (a memo answers only its current one), a value
 /// larger than a quarter of `MEMO_BYTES` is not held, and the oldest keys
-/// make room past the byte or entry budget.
+/// make room past the memo's byte or entry budget, or the process's.
 #[cfg(feature = "opencypher")]
 pub(crate) fn memo_insert<K: Ord, T>(
-    memo: &mut std::collections::BTreeMap<K, (crate::StorageSequence, Arc<Vec<T>>)>,
+    memo: &mut SequenceMemo<K, T>,
     key: K,
     sequence: crate::StorageSequence,
     value: Arc<Vec<T>>,
 ) {
     let bytes = |values: &Vec<T>| values.len().saturating_mul(std::mem::size_of::<T>());
-    memo.retain(|_, (at, _)| *at == sequence);
-    memo.remove(&key);
-    let size = bytes(&value);
-    if size > MEMO_BYTES / 4 {
-        return;
+    let mut freed = 0_usize;
+    memo.entries.retain(|_, (at, values)| {
+        let keep = *at == sequence;
+        if !keep {
+            freed = freed.saturating_add(bytes(values));
+        }
+        keep
+    });
+    if let Some((_, old)) = memo.entries.remove(&key) {
+        freed = freed.saturating_add(bytes(&old));
     }
-    let mut held = memo
-        .values()
-        .map(|(_, values)| bytes(values))
-        .sum::<usize>();
-    while held.saturating_add(size) > MEMO_BYTES || memo.len() >= MEMO_ENTRIES {
-        let Some((_, (_, evicted))) = memo.pop_first() else {
+    let size = bytes(&value);
+    let fits = size <= MEMO_BYTES / 4;
+    loop {
+        let over_memo = memo.held.saturating_sub(freed).saturating_add(size) > MEMO_BYTES
+            || memo.entries.len() >= MEMO_ENTRIES;
+        if fits && !over_memo {
+            // Give back what left before reserving, so the memo's own
+            // evictions make room for it in the process budget too.
+            memo.pool.release(freed);
+            memo.held = memo.held.saturating_sub(freed);
+            freed = 0;
+            if memo.pool.reserve(size) {
+                memo.held = memo.held.saturating_add(size);
+                memo.entries.insert(key, (sequence, value));
+                return;
+            }
+        }
+        if !fits {
+            break;
+        }
+        let Some((_, (_, evicted))) = memo.entries.pop_first() else {
             break;
         };
-        held = held.saturating_sub(bytes(&evicted));
+        freed = freed.saturating_add(bytes(&evicted));
     }
-    memo.insert(key, (sequence, value));
+    memo.pool.release(freed);
+    memo.held = memo.held.saturating_sub(freed);
 }
 
 #[cfg(all(test, feature = "opencypher"))]
 #[test]
 fn sequence_memos_keep_to_their_budget() {
-    let mut memo = std::collections::BTreeMap::<u32, (u64, Arc<Vec<u64>>)>::new();
+    let mut memo = SequenceMemo::<u32, u64>::default();
     memo_insert(&mut memo, 1, 5, Arc::new(vec![0; 10]));
     memo_insert(&mut memo, 2, 6, Arc::new(vec![0; 10]));
     // The entry of sequence 5 can never be read at 6.
@@ -128,33 +247,116 @@ fn sequence_memos_keep_to_their_budget() {
     }
     let held: usize = memo.values().map(|(_, values)| values.len() * 8).sum();
     assert!(held <= MEMO_BYTES, "{held}");
+    assert_eq!(memo.held, held, "the count is what it holds");
+}
+
+/// Memos sharing a pool keep to it together: a memo that cannot reserve
+/// evicts its own oldest entries, then holds nothing new; every eviction,
+/// replacement and drop gives its bytes back.
+#[cfg(all(test, feature = "opencypher"))]
+#[test]
+fn memos_keep_to_their_shared_pool() {
+    let pool: &'static MemoPool = Box::leak(Box::new(MemoPool::new(1_000)));
+    let held = |memo: &SequenceMemo<u32, u64>| -> usize {
+        memo.values().map(|(_, values)| values.len() * 8).sum()
+    };
+    let mut a = SequenceMemo::<u32, u64>::in_pool(pool);
+    let mut b = SequenceMemo::<u32, u64>::in_pool(pool);
+    memo_insert(&mut a, 1, 1, Arc::new(vec![0; 50])); // 400 bytes
+    memo_insert(&mut a, 2, 1, Arc::new(vec![0; 50])); // 800
+    memo_insert(&mut b, 1, 1, Arc::new(vec![0; 50])); // no room; b holds nothing to evict
+    assert!(b.is_empty());
+    assert_eq!(pool.held(), 800);
+    memo_insert(&mut a, 3, 1, Arc::new(vec![0; 50])); // a evicts its oldest for it
+    assert_eq!(a.keys().copied().collect::<Vec<_>>(), [2, 3]);
+    assert_eq!(pool.held(), 800);
+    memo_insert(&mut a, 3, 1, Arc::new(vec![0; 10])); // a replacement gives back the old
+    assert_eq!(pool.held(), 480);
+    memo_insert(&mut b, 1, 1, Arc::new(vec![0; 50]));
+    assert_eq!(pool.held(), 880);
+    memo_insert(&mut a, 9, 2, Arc::new(vec![0; 1])); // a new sequence drops a's old entries
+    assert_eq!(pool.held(), 408);
+    assert_eq!(held(&a) + held(&b), pool.held());
+    // Too large to hold at a new sequence: the old entries still go back.
+    memo_insert(&mut b, 1, 3, Arc::new(vec![0; MEMO_BYTES / 8 / 4 + 1]));
+    assert!(b.is_empty());
+    assert_eq!(pool.held(), 8);
+    drop(a);
+    drop(b);
+    assert_eq!(pool.held(), 0, "dropped memos give everything back");
+
+    // The vertex-record memo shares it the same way.
+    let mut records = VertexRecordMemo::in_pool(pool);
+    let record = |bytes: usize| {
+        let mut metadata = crate::VertexMetadata::default();
+        metadata.properties.insert(
+            "p".to_string(),
+            crate::VertexPropertyValue::String("x".repeat(bytes)),
+        );
+        Arc::new(metadata)
+    };
+    assert!(records.hold(1, record(100), None));
+    let one = pool.held();
+    assert!(one > 100);
+    assert!(!records.hold(2, record(2_000), None), "past the pool");
+    assert!(records.hold(1, record(100), None), "a replacement");
+    assert_eq!(pool.held(), one);
+    // A replacement takes or gives back only the difference.
+    assert!(records.hold(1, record(40), None));
+    assert_eq!(pool.held(), one - 60);
+    assert!(records.hold(1, record(100), None));
+    assert_eq!(pool.held(), one);
+    assert_eq!(records.held, one);
+    assert!(records.admit("c", 7) || records.admit("c", 7));
+    assert_eq!(pool.held(), 0, "a new sequence gives the old entries back");
+    assert!(records.hold(1, record(100), None));
+    drop(records);
+    assert_eq!(pool.held(), 0);
 }
 
 /// See `GraphShard::label_scan_memo`: (cell, label) to the members read at
 /// a sequence.
 #[cfg(feature = "opencypher")]
-pub(crate) type LabelScanMemo =
-    std::collections::BTreeMap<(String, String), (crate::StorageSequence, Arc<Vec<VertexId>>)>;
+pub(crate) type LabelScanMemo = SequenceMemo<(String, String), VertexId>;
 
 /// See `GraphShard::degree_scan_memo`: (cell, type, outgoing) to the
 /// degree counters read at a sequence.
 #[cfg(feature = "opencypher")]
-pub(crate) type DegreeScanMemo = std::collections::BTreeMap<
-    (String, String, bool),
-    (crate::StorageSequence, Arc<Vec<(VertexId, u64)>>),
->;
+pub(crate) type DegreeScanMemo = SequenceMemo<(String, String, bool), (VertexId, u64)>;
 
 /// See `GraphShard::edge_index_memo`.
 #[cfg(feature = "opencypher")]
-pub(crate) type EdgeIndexMemo = std::collections::BTreeMap<
-    (String, String, String, String),
-    (crate::StorageSequence, Arc<Vec<(VertexId, VertexId)>>),
->;
+pub(crate) type EdgeIndexMemo =
+    SequenceMemo<(String, String, String, String), (VertexId, VertexId)>;
+
+/// One vertex-record memo entry's bytes: the entry, the record and its heap.
+/// A projection's property set is shared by its entries and not counted.
+#[cfg(feature = "opencypher")]
+fn vertex_record_bytes(metadata: &crate::VertexMetadata) -> usize {
+    const BTREE_ENTRY_OVERHEAD_WORDS: usize = 4;
+    let labels = metadata.labels.iter().fold(0_usize, |bytes, label| {
+        bytes
+            .saturating_add(std::mem::size_of::<String>())
+            .saturating_add(BTREE_ENTRY_OVERHEAD_WORDS * std::mem::size_of::<usize>())
+            .saturating_add(label.capacity())
+    });
+    std::mem::size_of::<(
+        VertexId,
+        (
+            Arc<crate::VertexMetadata>,
+            Option<Arc<std::collections::BTreeSet<String>>>,
+        ),
+    )>()
+    .saturating_add(2 * std::mem::size_of::<usize>() + std::mem::size_of::<crate::VertexMetadata>())
+    .saturating_add(labels)
+    .saturating_add(crate::core::cache::property_map_heap_bytes(
+        &metadata.properties,
+    ))
+}
 
 /// See `GraphShard::vertex_record_memo`. Only filled from snapshots without
 /// pending writes, whose reads are exactly their sequence's state.
 #[cfg(feature = "opencypher")]
-#[derive(Default)]
 pub(crate) struct VertexRecordMemo {
     pub(crate) cell: String,
     pub(crate) sequence: crate::StorageSequence,
@@ -164,20 +366,89 @@ pub(crate) struct VertexRecordMemo {
     /// read will hit.
     pub(crate) seen: Option<(String, crate::StorageSequence, usize)>,
     #[allow(clippy::type_complexity)]
-    pub(crate) entries: std::collections::HashMap<
+    entries: std::collections::HashMap<
         VertexId,
         (
             Arc<crate::VertexMetadata>,
             Option<Arc<std::collections::BTreeSet<String>>>,
         ),
     >,
+    /// The bytes `entries` hold of `pool`.
+    held: usize,
+    pool: &'static MemoPool,
+}
+
+#[cfg(feature = "opencypher")]
+impl Default for VertexRecordMemo {
+    fn default() -> Self {
+        Self::in_pool(&PROCESS_MEMO_POOL)
+    }
+}
+
+#[cfg(feature = "opencypher")]
+impl Drop for VertexRecordMemo {
+    fn drop(&mut self) {
+        self.pool.release(self.held);
+    }
 }
 
 #[cfg(feature = "opencypher")]
 impl VertexRecordMemo {
-    /// ponytail: the per-query cache's cap (~50 MB of small property maps);
-    /// a byte budget if vertices carry large properties.
-    pub(crate) const MAX_ENTRIES: usize = 1 << 17;
+    /// Its byte cap. It replaces an entry cap of 2^17, which bounded nothing
+    /// (2^17 records of 1 MiB were 128 GiB) and which point reads went past
+    /// anyway; enforced, it held 131k of a 300k-vertex scale graph's records
+    /// where ~105 MB holds them all (2-hop queries read each neighbour from
+    /// storage again: 3.5 → 5.7 ms).
+    pub(crate) const MAX_BYTES: usize = MEMO_BYTES;
+
+    pub(crate) fn in_pool(pool: &'static MemoPool) -> Self {
+        Self {
+            cell: String::new(),
+            sequence: 0,
+            seen: None,
+            entries: std::collections::HashMap::new(),
+            held: 0,
+            pool,
+        }
+    }
+
+    /// The record held for `id`, and the projection it is (`None`: whole).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn get(
+        &self,
+        id: &VertexId,
+    ) -> Option<&(
+        Arc<crate::VertexMetadata>,
+        Option<Arc<std::collections::BTreeSet<String>>>,
+    )> {
+        self.entries.get(id)
+    }
+
+    /// Holds `metadata` for `id` (the whole record, or its projection on
+    /// `projected`); `false` when it does not fit under `MAX_BYTES` or the
+    /// process's memo budget. A replacement takes only the difference.
+    pub(crate) fn hold(
+        &mut self,
+        id: VertexId,
+        metadata: Arc<crate::VertexMetadata>,
+        projected: Option<Arc<std::collections::BTreeSet<String>>>,
+    ) -> bool {
+        let size = vertex_record_bytes(&metadata);
+        let old = self
+            .entries
+            .get(&id)
+            .map_or(0, |(old, _)| vertex_record_bytes(old));
+        let after = self.held.saturating_sub(old).saturating_add(size);
+        if after > Self::MAX_BYTES || (size > old && !self.pool.reserve(size - old)) {
+            return false;
+        }
+        if old > size {
+            self.pool.release(old - size);
+        }
+        self.entries.insert(id, (metadata, projected));
+        self.held = after;
+        true
+    }
 
     /// Whether it holds `cell` at `sequence`.
     pub(crate) fn holds(&self, cell: &str, sequence: crate::StorageSequence) -> bool {
@@ -209,6 +480,7 @@ impl VertexRecordMemo {
             }
         }
         let old = std::mem::take(&mut self.entries);
+        self.pool.release(std::mem::take(&mut self.held));
         if !old.is_empty() {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 runtime.spawn_blocking(move || drop(old));
@@ -425,6 +697,67 @@ pub(crate) type EdgeTypeCatalog = (crate::StorageSequence, Arc<Vec<String>>);
 #[cfg(feature = "opencypher")]
 pub(crate) type RelationshipRecordPresence = (crate::StorageSequence, bool);
 
+/// One relationship type's (at one hop range) record of the graph kernel's trail proof
+/// (`GraphShard::kernel_reach_counts_trails`): a type whose walks revisit
+/// vertices (any cycle) refuses every time, after the kernel already ran
+/// (~0.23 of a 0.76 ms 3-hop count over 160k edges). Past
+/// `TRAIL_KERNEL_REFUSALS_BEFORE_SKIP` refusals in a row its queries go
+/// straight to the trail enumerator, except one in `TRAIL_KERNEL_PROBE_EVERY`,
+/// which tries the kernel again; one proof resumes it for all. Only the route
+/// changes: a skipped query is answered as a refused one is.
+#[cfg(feature = "opencypher")]
+#[derive(Debug, Default)]
+pub(crate) struct TrailKernelFeedback {
+    refused_in_row: std::sync::atomic::AtomicU32,
+    skipped: std::sync::atomic::AtomicU32,
+}
+
+#[cfg(feature = "opencypher")]
+pub(crate) const TRAIL_KERNEL_REFUSALS_BEFORE_SKIP: u32 = 8;
+#[cfg(feature = "opencypher")]
+pub(crate) const TRAIL_KERNEL_PROBE_EVERY: u32 = 16;
+
+#[cfg(feature = "opencypher")]
+impl TrailKernelFeedback {
+    /// Whether the next query should try the kernel.
+    pub(crate) fn should_try(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.refused_in_row.load(Relaxed) < TRAIL_KERNEL_REFUSALS_BEFORE_SKIP {
+            return true;
+        }
+        self.skipped.fetch_add(1, Relaxed) % TRAIL_KERNEL_PROBE_EVERY
+            == TRAIL_KERNEL_PROBE_EVERY - 1
+    }
+
+    /// Records one proof's outcome.
+    pub(crate) fn record(&self, proven: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if proven {
+            if self.refused_in_row.load(Relaxed) != 0 {
+                self.refused_in_row.store(0, Relaxed);
+            }
+        } else {
+            let _ = self
+                .refused_in_row
+                .fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_add(1)));
+        }
+    }
+}
+
+/// Per cell, relationship type and hop range: `TrailKernelFeedback`, read
+/// without a lock. By hop range because the proof fails with depth (a random
+/// graph's 3-hop walks revisit vertices, its 2-hop walks rarely do): kept per
+/// type, the 3-hop refusals of a scale run skipped the kernel for its 2-hop
+/// queries too, which it would have answered (+60% on those).
+#[cfg(feature = "opencypher")]
+pub(crate) type TrailKernelFeedbackMap = std::collections::BTreeMap<
+    String,
+    std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<(u8, u8), Arc<TrailKernelFeedback>>,
+    >,
+>;
+
 /// One relationship type's demand for a compiled topology built from storage
 /// (`GraphShard::topology_on_read`).
 #[derive(Debug)]
@@ -442,6 +775,12 @@ pub(crate) struct TopologyDemand {
     /// a type written faster than it is read stops being rebuilt.
     pub(crate) not_before: std::time::Instant,
     pub(crate) backoff: std::time::Duration,
+    /// When `generation` was first walked: a generation no write has moved
+    /// for long enough is built even inside the backoff.
+    pub(crate) since: std::time::Instant,
+    /// When the running build started, and how long the last one took.
+    pub(crate) build_started: std::time::Instant,
+    pub(crate) last_build_took: std::time::Duration,
 }
 
 pub struct GraphShard {
@@ -538,10 +877,21 @@ pub struct GraphShard {
     #[cfg(feature = "opencypher")]
     pub(crate) seek_size_hints: StdMutex<std::collections::HashMap<(String, String), usize>>,
     /// Cells known to hold a node whose integer `id` is stored apart from the
-    /// vertex it names (`keys::shared_integer_ids`). The mark is never
-    /// removed, so once seen it is kept; an unmarked cell is re-read.
+    /// vertex it names (`keys::shared_integer_ids`). Once seen it is kept: the
+    /// mark goes only once no such node is left (`unmark_shared_integer_ids`),
+    /// and a handle that still thinks a cell marked only takes the general
+    /// path, which answers either way. An unmarked cell is re-read.
     #[cfg(feature = "opencypher")]
     pub(crate) shared_integer_id_cells: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Cells where a node storing a shared integer `id` was deleted, and when:
+    /// the next statement there at least `SHARED_ID_CHECK_DELAY` later checks
+    /// in the background whether the mark can go. `shared_id_check_pending`
+    /// keeps the statements of other cells off the lock.
+    #[cfg(feature = "opencypher")]
+    pub(crate) shared_id_check_due:
+        std::sync::Mutex<std::collections::BTreeMap<String, std::time::Instant>>,
+    #[cfg(feature = "opencypher")]
+    pub(crate) shared_id_check_pending: std::sync::atomic::AtomicBool,
     /// Whether this handle has read a `shared_integer_ids` mark yet. The first
     /// read is a range read: see `GraphShard::integer_ids_shared`.
     #[cfg(feature = "opencypher")]
@@ -552,6 +902,9 @@ pub struct GraphShard {
     /// store (`reads_durable_store`).
     #[cfg(feature = "opencypher")]
     pub(crate) unshared_integer_ids_at: arc_swap::ArcSwap<std::collections::BTreeMap<String, u64>>,
+    /// See `TrailKernelFeedback`.
+    #[cfg(feature = "opencypher")]
+    pub(crate) trail_kernel_feedback: arc_swap::ArcSwap<TrailKernelFeedbackMap>,
     /// Per (cell, relationship type): whether any relationship record exists,
     /// as of a storage sequence. A type written only as structural edges has
     /// none, and its edges need no per-edge record scan.
@@ -1326,6 +1679,14 @@ tokio::task_local! {
 
 /// The same, for the whole process (`GRAPH_GENERAL_PATH_ONLY`).
 static PROCESS_GENERAL_PATH_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// What the process's query memos hold now (`PROCESS_MEMO_POOL`), in bytes.
+pub fn query_memo_bytes() -> u64 {
+    #[cfg(feature = "opencypher")]
+    return PROCESS_MEMO_POOL.held() as u64;
+    #[cfg(not(feature = "opencypher"))]
+    0
+}
 
 /// Runs every statement in this process on the general path: each fast path
 /// declines (`fast_paths_enabled`). For differential testing — a node run

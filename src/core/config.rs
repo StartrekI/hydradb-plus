@@ -548,6 +548,8 @@ struct SharedDbCache {
     db: Arc<dyn DbCache>,
     block: Arc<S3FifoCache>,
     meta: Arc<S3FifoCache>,
+    /// The block and metadata capacities it was made with: the first store's.
+    bytes: (u64, u64),
 }
 
 impl SharedDbCache {
@@ -569,11 +571,11 @@ impl SharedDbCache {
 pub const DEFAULT_META_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
 
 fn shared_db_cache(config: &GraphCacheConfig) -> &'static SharedDbCache {
-    SHARED_DB_CACHE.get_or_init(|| {
-        let block_bytes = config
-            .block_cache_bytes
-            .unwrap_or(DEFAULT_BLOCK_CACHE_CAPACITY);
-        let meta_bytes = config.meta_cache_bytes.unwrap_or(DEFAULT_META_CACHE_BYTES);
+    let block_bytes = config
+        .block_cache_bytes
+        .unwrap_or(DEFAULT_BLOCK_CACHE_CAPACITY);
+    let meta_bytes = config.meta_cache_bytes.unwrap_or(DEFAULT_META_CACHE_BYTES);
+    let shared = SHARED_DB_CACHE.get_or_init(|| {
         let block = Arc::new(S3FifoCache::new(
             block_bytes,
             cache_shards(block_bytes, BLOCK_CACHE_MIN_SHARD_BYTES),
@@ -590,8 +592,22 @@ fn shared_db_cache(config: &GraphCacheConfig) -> &'static SharedDbCache {
             )),
             block,
             meta,
+            bytes: (block_bytes, meta_bytes),
         }
-    })
+    });
+    // The first store's sizes hold for the process: a later store asking for
+    // others was silently given them.
+    if shared.bytes != (block_bytes, meta_bytes) {
+        tracing::warn!(
+            requested_block_cache_bytes = block_bytes,
+            requested_meta_cache_bytes = meta_bytes,
+            block_cache_bytes = shared.bytes.0,
+            meta_cache_bytes = shared.bytes.1,
+            "the process shares one block and metadata cache, sized by the first store opened: \
+             these sizes are ignored"
+        );
+    }
+    shared
 }
 
 /// One opened store's view of the shared cache. SlateDB keys every entry by

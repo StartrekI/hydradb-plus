@@ -808,6 +808,26 @@ pub const OTEL_COUNTERS: &[OtelCounter] = &[
     },
     OtelCounter {
         source: CounterSource::Shard,
+        field: "query_kernel_trail_skips",
+        export: OtelCounterExport::PerCell("hydradb.shard.query.kernel_trail_skips"),
+    },
+    OtelCounter {
+        source: CounterSource::Shard,
+        field: "topology_builds",
+        export: OtelCounterExport::PerCell("hydradb.shard.topology.builds"),
+    },
+    OtelCounter {
+        source: CounterSource::Shard,
+        field: "topology_builds_stale",
+        export: OtelCounterExport::PerCell("hydradb.shard.topology.builds_stale"),
+    },
+    OtelCounter {
+        source: CounterSource::Shard,
+        field: "shared_id_unmarks",
+        export: OtelCounterExport::PerCell("hydradb.shard.shared_id_unmarks"),
+    },
+    OtelCounter {
+        source: CounterSource::Shard,
         field: "query_batched_expansions",
         export: OtelCounterExport::PerCell("hydradb.shard.query.batched_expansions"),
     },
@@ -1715,8 +1735,8 @@ mod tests {
         let enumerated = enumerated_counter_fields();
         assert_eq!(
             enumerated.len(),
-            69,
-            "37 operational + 19 cache + 11 client counters, plus the two \
+            73,
+            "41 operational + 19 cache + 11 client counters, plus the two \
              error-class breakdowns: {enumerated:#?}"
         );
 
@@ -1860,7 +1880,7 @@ mod tests {
         let exported = enumerated_counter_fields();
         assert_eq!(
             exported.len() + TRANSPORT_ONLY_COUNTERS.len(),
-            69 + 23,
+            73 + 23,
             "every counter the kernel declares is either exported or pinned here"
         );
 
@@ -2290,7 +2310,7 @@ mod tests {
             .collect();
         assert_eq!(
             enumerated.len(),
-            37,
+            41,
             "the operational snapshot's scalar counters changed: {enumerated:#?}"
         );
 
